@@ -1,4 +1,3 @@
-use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::DecodePublicKey;
 use smith_core::{
     BoxFuture,
@@ -8,10 +7,7 @@ use smith_core::{
     },
     pinentry::PinentryEnv,
 };
-use x509_cert::{
-    Certificate,
-    der::{Decode, Encode},
-};
+use x509_cert::der::Encode;
 use zeroize::Zeroizing;
 
 use crate::error::AgeError;
@@ -160,89 +156,52 @@ impl AgePivBackend for PivCard {
 pub struct ParsedPivCertificate {
     /// Validated P-256 public key.
     pub public_key: p256::PublicKey,
-    /// Compressed 33-byte SEC-1 representation of `public_key`.
-    pub compressed_public_key: [u8; 33],
     /// Optional Common Name (`2.5.4.3`) from the certificate subject.
     pub common_name: Option<String>,
     /// Optional formatted subject DN string.
     pub subject: Option<String>,
 }
 
-/// Parse a DER-encoded X.509 certificate from a PIV slot, validating that its
-/// `SubjectPublicKeyInfo` is a NIST P-256 key and extracting optional subject metadata.
-///
-/// # Errors
-///
-/// Returns [`AgeError::InvalidCertificate`] if DER parsing fails or the key is not P-256.
-pub fn parse_piv_p256_certificate(cert_der: &[u8]) -> Result<ParsedPivCertificate, AgeError> {
-    let cert = Certificate::from_der(cert_der)
-        .map_err(|err| AgeError::InvalidCertificate(format!("DER decode failed: {err}")))?;
+impl TryFrom<&x509_cert::Certificate> for ParsedPivCertificate {
+    type Error = AgeError;
 
-    let spki_der = cert
-        .tbs_certificate()
-        .subject_public_key_info()
-        .to_der()
-        .map_err(|err| AgeError::InvalidCertificate(format!("SPKI encode failed: {err}")))?;
+    fn try_from(value: &x509_cert::Certificate) -> Result<Self, Self::Error> {
+        let spki_der = value
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .map_err(|err| AgeError::InvalidCertificate(format!("SPKI encode failed: {err}")))?;
 
-    let public_key = p256::PublicKey::from_public_key_der(&spki_der)
-        .map_err(|err| AgeError::InvalidCertificate(format!("not a P-256 public key: {err}")))?;
+        let public_key = p256::PublicKey::from_public_key_der(&spki_der).map_err(|err| {
+            AgeError::InvalidCertificate(format!("not a P-256 public key: {err}"))
+        })?;
 
-    let encoded = public_key.to_sec1_point(true);
-    let compressed_public_key: [u8; 33] = encoded
-        .as_bytes()
-        .try_into()
-        .map_err(|_| AgeError::InvalidCertificate("unexpected compressed point length".into()))?;
+        let subject_rdn = value.tbs_certificate().subject();
+        let common_name = subject_rdn
+            .common_name()
+            .ok()
+            .flatten()
+            .map(|cn| cn.value().into_owned());
 
-    let subject_rdn = cert.tbs_certificate().subject();
-    let common_name = subject_rdn
-        .common_name()
-        .ok()
-        .flatten()
-        .map(|cn| cn.value().into_owned());
+        let subject_str = subject_rdn.to_string();
+        let subject = if subject_str.is_empty() {
+            None
+        } else {
+            Some(subject_str)
+        };
 
-    let subject_str = subject_rdn.to_string();
-    let subject = if subject_str.is_empty() {
-        None
-    } else {
-        Some(subject_str)
-    };
-
-    Ok(ParsedPivCertificate {
-        public_key,
-        compressed_public_key,
-        common_name,
-        subject,
-    })
+        Ok(ParsedPivCertificate {
+            public_key,
+            common_name,
+            subject,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use p256::{SecretKey, pkcs8::EncodePublicKey};
-    use x509_cert::{
-        der::{Encode, asn1::BitString, oid::ObjectIdentifier},
-        name::Name,
-        serial_number::SerialNumber,
-        spki::AlgorithmIdentifierOwned,
-        time::{Time, Validity},
-    };
 
     use super::*;
-
-    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag];
-        let len = content.len();
-        if len < 0x80 {
-            out.push(u8::try_from(len).unwrap());
-        } else if len <= 0xFF {
-            out.push(0x81);
-            out.push(u8::try_from(len).unwrap());
-        } else {
-            out.push(0x82);
-            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
-        }
-        out.extend_from_slice(content);
-        out
-    }
 
     #[test]
     fn retired_slots_cover_0x82_through_0x95() {
@@ -264,69 +223,5 @@ mod tests {
         assert_eq!(retired_slot_from_byte(0x81), None);
         assert_eq!(retired_slot_from_byte(0x96), None);
         assert_eq!(retired_slot_from_byte(0x9A), None);
-    }
-
-    #[test]
-    fn parse_piv_p256_certificate_extracts_key_and_cn() {
-        let mut raw = [0u8; 32];
-        raw[31] = 17;
-        let sk = SecretKey::from_slice(&raw).unwrap();
-        let pk = sk.public_key();
-        let spki_der = pk.to_public_key_der().unwrap();
-
-        let subject: Name = "CN=smith-age-test".parse().unwrap();
-        let alg_id = AlgorithmIdentifierOwned {
-            oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
-            parameters: None,
-        };
-        let validity = Validity::<x509_cert::certificate::Rfc5280>::new(
-            Time::UtcTime(
-                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
-                    1_700_000_000,
-                ))
-                .unwrap(),
-            ),
-            Time::UtcTime(
-                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_hours(
-                    500_000,
-                ))
-                .unwrap(),
-            ),
-        );
-
-        let mut tbs_body = Vec::new();
-        // [0] EXPLICIT Version::V3 (INTEGER 2)
-        tbs_body.extend_from_slice(&[0xA0, 0x03, 0x02, 0x01, 0x02]);
-        tbs_body.extend_from_slice(
-            &SerialNumber::<x509_cert::certificate::Rfc5280>::new(&[1])
-                .unwrap()
-                .to_der()
-                .unwrap(),
-        );
-        tbs_body.extend_from_slice(&alg_id.to_der().unwrap());
-        tbs_body.extend_from_slice(&subject.to_der().unwrap());
-        tbs_body.extend_from_slice(&validity.to_der().unwrap());
-        tbs_body.extend_from_slice(&subject.to_der().unwrap());
-        tbs_body.extend_from_slice(spki_der.as_bytes());
-        let tbs_der = der_tlv(0x30, &tbs_body);
-
-        let mut cert_body = tbs_der;
-        cert_body.extend_from_slice(&alg_id.to_der().unwrap());
-        cert_body.extend_from_slice(&BitString::from_bytes(&[0u8; 64]).unwrap().to_der().unwrap());
-        let cert_der = der_tlv(0x30, &cert_body);
-
-        let parsed = parse_piv_p256_certificate(&cert_der).expect("valid P-256 cert");
-        assert_eq!(parsed.public_key, pk);
-        assert_eq!(
-            parsed.compressed_public_key,
-            pk.to_sec1_point(true).as_bytes()
-        );
-        assert_eq!(parsed.common_name.as_deref(), Some("smith-age-test"));
-        assert_eq!(parsed.subject.as_deref(), Some("CN=smith-age-test"));
-
-        assert!(matches!(
-            parse_piv_p256_certificate(&[0x30, 0x00]),
-            Err(AgeError::InvalidCertificate(_))
-        ));
     }
 }

@@ -17,7 +17,7 @@ use smith_core::card::CardOperationOutcome;
 use subtle::ConstantTimeEq;
 
 use crate::{
-    backend::{AgePivBackend, parse_piv_p256_certificate},
+    backend::{AgePivBackend, ParsedPivCertificate},
     p256tag::Recipient,
     stub::{PLUGIN_NAME, Stub, StubBinding},
 };
@@ -102,7 +102,7 @@ impl RecipientPluginV1 for AgeRecipientPlugin {
                 message: err.to_string(),
             })?;
 
-        let cert = match outcome {
+        let cert_info = match outcome {
             CardOperationOutcome::Completed(cert) => cert,
             CardOperationOutcome::NotFound => {
                 return Err(recipient::Error::Identity {
@@ -118,12 +118,13 @@ impl RecipientPluginV1 for AgeRecipientPlugin {
             }
         };
 
-        let parsed = parse_piv_p256_certificate(&cert.cert_der).map_err(|err| {
+        let parsed = ParsedPivCertificate::try_from(&cert_info.cert).map_err(|err| {
             recipient::Error::Identity {
                 index,
                 message: err.to_string(),
             }
         })?;
+
         let recipient = Recipient::from_public_key(parsed.public_key);
 
         if !bool::from(recipient.pk_sha256().ct_eq(&expected_tag)) {

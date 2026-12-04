@@ -195,7 +195,7 @@ mod tests {
     use age_core::format::{FILE_KEY_BYTES, FileKey, Stanza};
     use age_core::secrecy::ExposeSecret;
     use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-    use p256::{SecretKey, ecdh::diffie_hellman, pkcs8::EncodePublicKey};
+    use p256::{SecretKey, ecdh::diffie_hellman};
     use smith_core::{
         card::{
             CardOperationOutcome, PivCertificateInfo, PivPinPolicy as PinPolicy, PivSlot as Slot,
@@ -205,13 +205,7 @@ mod tests {
     };
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
-    use x509_cert::{
-        der::{Encode, asn1::BitString, oid::ObjectIdentifier},
-        name::Name,
-        serial_number::SerialNumber,
-        spki::AlgorithmIdentifierOwned,
-        time::{Time, Validity},
-    };
+    use x509_cert::builder::Builder;
     use zeroize::Zeroizing;
 
     use crate::p256tag::{Recipient, RecipientLine};
@@ -219,37 +213,19 @@ mod tests {
 
     use super::*;
 
-    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag];
-        let len = content.len();
-        if len < 0x80 {
-            out.push(u8::try_from(len).unwrap());
-        } else if len <= 0xFF {
-            out.push(0x81);
-            out.push(u8::try_from(len).unwrap());
-        } else {
-            out.push(0x82);
-            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
-        }
-        out.extend_from_slice(content);
-        out
-    }
-
-    fn build_p256_cert_der(public_key: &p256::PublicKey, cn: &str) -> Vec<u8> {
-        let spki_der = public_key.to_public_key_der().unwrap();
-        let subject: Name = format!("CN={cn}").parse().unwrap();
-        let alg_id = AlgorithmIdentifierOwned {
-            oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
-            parameters: None,
-        };
-        let validity = Validity::<x509_cert::certificate::Rfc5280>::new(
-            Time::UtcTime(
+    fn build_x509_cert(secret_key: &p256::SecretKey, cn: &str) -> x509_cert::Certificate {
+        let public_key = secret_key.public_key();
+        let subject: x509_cert::name::Name = format!("CN={cn},O=SomeOrg,C=CA")
+            .parse()
+            .expect("valid subject");
+        let validity = x509_cert::time::Validity::<x509_cert::certificate::Rfc5280>::new(
+            x509_cert::time::Time::UtcTime(
                 x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
                     1_700_000_000,
                 ))
                 .unwrap(),
             ),
-            Time::UtcTime(
+            x509_cert::time::Time::UtcTime(
                 x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_hours(
                     500_000,
                 ))
@@ -257,32 +233,25 @@ mod tests {
             ),
         );
 
-        let mut tbs_body = Vec::new();
-        tbs_body.extend_from_slice(&[0xA0, 0x03, 0x02, 0x01, 0x02]);
-        tbs_body.extend_from_slice(
-            &SerialNumber::<x509_cert::certificate::Rfc5280>::new(&[1])
-                .unwrap()
-                .to_der()
-                .unwrap(),
-        );
-        tbs_body.extend_from_slice(&alg_id.to_der().unwrap());
-        tbs_body.extend_from_slice(&subject.to_der().unwrap());
-        tbs_body.extend_from_slice(&validity.to_der().unwrap());
-        tbs_body.extend_from_slice(&subject.to_der().unwrap());
-        tbs_body.extend_from_slice(spki_der.as_bytes());
-        let tbs_der = der_tlv(0x30, &tbs_body);
-
-        let mut cert_body = tbs_der;
-        cert_body.extend_from_slice(&alg_id.to_der().unwrap());
-        cert_body.extend_from_slice(&BitString::from_bytes(&[0u8; 64]).unwrap().to_der().unwrap());
-        der_tlv(0x30, &cert_body)
+        x509_cert::builder::CertificateBuilder::new(
+            x509_cert::builder::profile::cabf::Root::new(false, subject).expect("valid root"),
+            x509_cert::serial_number::SerialNumber::new(&[0x01, 0x02, 0x03, 0x04])
+                .expect("valid serial"),
+            validity,
+            x509_cert::spki::SubjectPublicKeyInfo::from_key(&public_key).expect("valid spki"),
+        )
+        .expect("valid cert")
+        .build::<p256::ecdsa::SigningKey, p256::ecdsa::DerSignature>(
+            &p256::ecdsa::SigningKey::from(secret_key),
+        )
+        .expect("self signed")
     }
 
     struct MockSlot {
         serial: Serial,
         slot: Slot,
         secret_key: SecretKey,
-        cert_der: Vec<u8>,
+        cert: x509_cert::Certificate,
     }
 
     struct MockAgeBackend {
@@ -311,7 +280,7 @@ mod tests {
                 .map(|s| PivCertificateInfo {
                     slot: s.slot,
                     serial: s.serial,
-                    cert_der: s.cert_der.clone(),
+                    cert: s.cert.clone(),
                     pin_policy: Some(PinPolicy::Once),
                     touch_policy: Some(TouchPolicy::Never),
                 })
@@ -333,7 +302,7 @@ mod tests {
                 .map(|s| PivCertificateInfo {
                     slot: s.slot,
                     serial: s.serial,
-                    cert_der: s.cert_der.clone(),
+                    cert: s.cert.clone(),
                     pin_policy: Some(PinPolicy::Once),
                     touch_policy: Some(TouchPolicy::Never),
                 });
@@ -392,12 +361,12 @@ mod tests {
         let mut scalar = [0u8; 32];
         scalar[31] = seed;
         let secret_key = SecretKey::from_slice(&scalar).unwrap();
-        let cert_der = build_p256_cert_der(&secret_key.public_key(), cn);
+        let cert = build_x509_cert(&secret_key, cn);
         MockSlot {
             serial: Serial::new(serial_num).unwrap(),
             slot,
             secret_key,
-            cert_der,
+            cert,
         }
     }
 
