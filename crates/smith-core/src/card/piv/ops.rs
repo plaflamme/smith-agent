@@ -117,7 +117,73 @@ fn read_slot_key(
     let Some(cert) = session.read_certificate(slot)? else {
         return Ok(None);
     };
-    let (key_alg, public_key) = keyroost_piv::x509_parse::parse_certificate_public_key(&cert)?;
+
+    let cert = x509_cert::Certificate::from_der(&cert)?;
+    let spki = cert.tbs_certificate().subject_public_key_info();
+    let algorithm = &spki.algorithm;
+    let Some(public_key_bytes) = spki.subject_public_key.as_bytes() else {
+        return Ok(None);
+    };
+
+    let (key_alg, public_key) = match algorithm.oid {
+        x509_cert::der::oid::db::rfc5912::RSA_ENCRYPTION => {
+            use x509_cert::der::Reader;
+            let mut reader = x509_cert::der::SliceReader::new(public_key_bytes)?;
+            let (bits, public_key) = reader.sequence(|seq| {
+                let modulus: x509_cert::der::asn1::UintRef<'_> = seq.decode()?;
+                let exponent: x509_cert::der::asn1::UintRef<'_> = seq.decode()?;
+                let modulus = modulus.as_bytes().to_vec();
+                let bits = modulus.len() * 8;
+                let result: Result<_, x509_cert::der::Error> = Ok((
+                    bits,
+                    keyroost_piv::PublicKey::Rsa {
+                        modulus,
+                        exponent: exponent.as_bytes().to_vec(),
+                    },
+                ));
+                result
+            })?;
+
+            let key_alg = match bits {
+                1024 => KeyAlg::Rsa1024,
+                2048 => KeyAlg::Rsa2048,
+                3072 => KeyAlg::Rsa3072,
+                4096 => KeyAlg::Rsa4096,
+                _ => return Ok(None),
+            };
+
+            (key_alg, public_key)
+        }
+        x509_cert::der::oid::db::rfc5912::ID_EC_PUBLIC_KEY => {
+            let Some(params) = algorithm.parameters.as_ref() else {
+                return Ok(None);
+            };
+            let oid: x509_cert::der::oid::ObjectIdentifier = params.decode_as()?;
+            let public_key = keyroost_piv::PublicKey::Ecc {
+                point: public_key_bytes.to_vec(),
+            };
+            let key_alg = match oid {
+                x509_cert::der::oid::db::rfc5912::SECP_256_R_1 => KeyAlg::EccP256,
+                x509_cert::der::oid::db::rfc5912::SECP_384_R_1 => KeyAlg::EccP384,
+                x509_cert::der::oid::db::rfc5912::SECP_521_R_1 => KeyAlg::EccP521,
+                _ => return Ok(None),
+            };
+            (key_alg, public_key)
+        }
+        x509_cert::der::oid::db::rfc8410::ID_ED_25519 => (
+            KeyAlg::Ed25519,
+            keyroost_piv::PublicKey::Ecc {
+                point: public_key_bytes.to_vec(),
+            },
+        ),
+        x509_cert::der::oid::db::rfc8410::ID_X_25519 => (
+            KeyAlg::X25519,
+            keyroost_piv::PublicKey::Ecc {
+                point: public_key_bytes.to_vec(),
+            },
+        ),
+        _ => return Ok(None),
+    };
 
     Ok(Some(PivKeyInfo {
         slot,
@@ -346,8 +412,9 @@ fn sign_with_policy(
 #[cfg(test)]
 mod tests {
     use super::{
-        PivSigner, PivSlotSession, key_agree_in_session, read_certificate_in_session,
-        read_certificates_in_session, sign_raw_in_session, sign_with_policy,
+        PivSigner, PivSlotSession, key_agree_in_session, list_keys_in_session,
+        read_certificate_in_session, read_certificates_in_session, sign_raw_in_session,
+        sign_with_policy,
     };
     use crate::{
         card::{
@@ -488,10 +555,10 @@ mod tests {
         }
     }
 
-    fn build_x509_cert(cn: &str) -> x509_cert::Certificate {
-        use x509_cert::builder::Builder;
-        let secret_key = p256::SecretKey::generate();
-        let public_key = secret_key.public_key();
+    fn build_x509_cert<T: x509_cert::spki::EncodePublicKey>(
+        cn: &str,
+        public_key: &T,
+    ) -> x509_cert::builder::CertificateBuilder<x509_cert::builder::profile::cabf::Root> {
         let subject: x509_cert::name::Name = format!("CN={cn},O=SomeOrg,C=CA")
             .parse()
             .expect("valid subject");
@@ -515,15 +582,28 @@ mod tests {
             x509_cert::serial_number::SerialNumber::new(&[0x01, 0x02, 0x03, 0x04])
                 .expect("valid serial"),
             validity,
-            x509_cert::spki::SubjectPublicKeyInfo::from_key(&public_key).expect("valid spki"),
+            x509_cert::spki::SubjectPublicKeyInfo::from_key(public_key).expect("valid key"),
         )
         .expect("valid cert")
-        .build::<p256::ecdsa::SigningKey, p256::ecdsa::DerSignature>(
-            &p256::ecdsa::SigningKey::from(secret_key),
-        )
-        .expect("self signed")
     }
 
+    fn build_p256_x509_cert(cn: &str) -> x509_cert::Certificate {
+        use x509_cert::builder::Builder;
+        let secret_key = p256::SecretKey::generate();
+        build_x509_cert(cn, &secret_key.public_key())
+            .build::<_, p256::ecdsa::DerSignature>(&p256::ecdsa::SigningKey::from(secret_key))
+            .expect("self signed")
+    }
+
+    fn build_rsa_x509_cert(cn: &str) -> x509_cert::Certificate {
+        use x509_cert::builder::Builder;
+        let secret_key = rsa::PrivateKey::generate();
+        build_x509_cert(cn, secret_key.as_public_key())
+            .build::<_, _>(&rsa::pkcs1v15::SigningKey::<sha2::Sha256>::from(
+                secret_key.clone(),
+            ))
+            .expect("self signed")
+    }
     #[test]
     fn never_policy_signs_without_prompting_or_verifying() {
         let mut signer = MockSigner::new(false, vec![1, 2, 3]);
@@ -1256,8 +1336,8 @@ mod tests {
     #[test]
     fn read_certificates_skips_empty_slots_and_returns_der_and_policies() {
         let mut session = MockSlotSession::new(true, vec![]);
-        let retired_1_cert = build_x509_cert("retired-1");
-        let retired_3_cert = build_x509_cert("retired-3");
+        let retired_1_cert = build_p256_x509_cert("retired-1");
+        let retired_3_cert = build_rsa_x509_cert("retired-3");
         session
             .certs
             .insert(Slot::Retired(1).key_ref(), retired_1_cert.clone());
@@ -1320,6 +1400,19 @@ mod tests {
                 pin_policy: Some(PinPolicy::Once),
                 touch_policy: Some(TouchPolicy::Never),
             })
+        );
+
+        assert_eq!(
+            list_keys_in_session(
+                &[Slot::Retired(1), Slot::Retired(2), Slot::Retired(3)],
+                &mut session,
+                serial(42)
+            )
+            .expect("list keys")
+            .into_iter()
+            .map(|info| info.slot)
+            .collect::<Vec<_>>(),
+            vec![Slot::Retired(1), Slot::Retired(3)]
         );
     }
 }

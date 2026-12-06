@@ -10,8 +10,6 @@ pub enum Error {
     Transport(TransportError),
     /// A PIV X.509 certificate error.
     X509(x509_cert::der::Error),
-    /// A PIV X.509 certificate parsing error.
-    X509Parse(keyroost_piv::x509_parse::X509ParseError), // TODO: consolidate with X509
     /// A pinentry invocation or protocol error.
     Pinentry(String),
     /// A smart-card session, worker, or protocol error.
@@ -37,7 +35,6 @@ impl Display for Error {
         match self {
             Self::Transport(error) => write!(f, "{error}"),
             Self::X509(error) => write!(f, "{error}"),
-            Self::X509Parse(error) => write!(f, "{error}"),
             Self::Pinentry(msg) | Self::Card(msg) => f.write_str(msg),
         }
     }
@@ -48,7 +45,6 @@ impl std::error::Error for Error {
         match self {
             Self::Transport(err) => Some(err),
             Self::X509(err) => Some(err),
-            Self::X509Parse(err) => Some(err),
             Self::Pinentry(_) | Self::Card(_) => None,
         }
     }
@@ -63,12 +59,6 @@ impl From<TransportError> for Error {
 impl From<x509_cert::der::Error> for Error {
     fn from(value: x509_cert::der::Error) -> Self {
         Self::X509(value)
-    }
-}
-
-impl From<keyroost_piv::x509_parse::X509ParseError> for Error {
-    fn from(value: keyroost_piv::x509_parse::X509ParseError) -> Self {
-        Self::X509Parse(value)
     }
 }
 
