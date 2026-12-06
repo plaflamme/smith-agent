@@ -1,6 +1,5 @@
 use std::fmt::Display;
 
-use keyroost_piv::{x509::X509Error, x509_parse::X509ParseError};
 use keyroost_transport::TransportError;
 
 /// Core error type for smart-card and pinentry operations.
@@ -10,9 +9,9 @@ pub enum Error {
     /// A smart-card PC/SC transport or APDU error.
     Transport(TransportError),
     /// A PIV X.509 certificate error.
-    X509(X509Error),
+    X509(x509_cert::der::Error),
     /// A PIV X.509 certificate parsing error.
-    X509Parse(X509ParseError),
+    X509Parse(keyroost_piv::x509_parse::X509ParseError), // TODO: consolidate with X509
     /// A pinentry invocation or protocol error.
     Pinentry(String),
     /// A smart-card session, worker, or protocol error.
@@ -61,14 +60,14 @@ impl From<TransportError> for Error {
     }
 }
 
-impl From<X509Error> for Error {
-    fn from(value: X509Error) -> Self {
+impl From<x509_cert::der::Error> for Error {
+    fn from(value: x509_cert::der::Error) -> Self {
         Self::X509(value)
     }
 }
 
-impl From<X509ParseError> for Error {
-    fn from(value: X509ParseError) -> Self {
+impl From<keyroost_piv::x509_parse::X509ParseError> for Error {
+    fn from(value: keyroost_piv::x509_parse::X509ParseError) -> Self {
         Self::X509Parse(value)
     }
 }

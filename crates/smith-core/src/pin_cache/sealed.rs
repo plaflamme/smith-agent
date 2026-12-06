@@ -142,7 +142,8 @@ impl LockedPrekey {
     pub(super) fn derive_key(&self) -> Zeroizing<[u8; 32]> {
         let mut key = Zeroizing::new([0u8; 32]);
         Sha256::new_with_prefix(self.backing.as_slice()).finalize_into(
-            sha2::digest::generic_array::GenericArray::from_mut_slice(key.as_mut()),
+            sha2::digest::array::Array::slice_as_mut_array(key.as_mut())
+                .expect("array has proper size"),
         );
         key
     }

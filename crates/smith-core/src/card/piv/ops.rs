@@ -1,5 +1,6 @@
 use keyroost_piv::{KeyAlg, PinPolicy, Slot};
 use keyroost_transport::TransportError;
+use x509_cert::der::Decode;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -94,6 +95,7 @@ fn read_slot_certificate(
     let Some(cert_der) = session.read_certificate(slot)? else {
         return Ok(None);
     };
+    let cert = x509_cert::Certificate::from_der(&cert_der)?;
     let (pin_policy, touch_policy) = match session.slot_policy(slot) {
         Some((pin, touch)) => (Some(pin), Some(touch)),
         None => (None, None),
@@ -101,7 +103,7 @@ fn read_slot_certificate(
     Ok(Some(PivCertificateInfo {
         slot,
         serial,
-        cert_der,
+        cert,
         pin_policy,
         touch_policy,
     }))
@@ -115,7 +117,6 @@ fn read_slot_key(
     let Some(cert) = session.read_certificate(slot)? else {
         return Ok(None);
     };
-
     let (key_alg, public_key) = keyroost_piv::x509_parse::parse_certificate_public_key(&cert)?;
 
     Ok(Some(PivKeyInfo {
@@ -361,10 +362,12 @@ mod tests {
     };
     use keyroost_piv::{KeyAlg, PinPolicy, Slot, TouchPolicy};
     use keyroost_transport::TransportError;
+    use p256::elliptic_curve::Generate;
     use secrecy::SecretBox;
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::time::Duration;
+    use x509_cert::der::Encode;
     use zeroize::Zeroizing;
 
     struct SequencePinentry {
@@ -483,6 +486,42 @@ mod tests {
             }
             Ok(self.key_agree_result.clone())
         }
+    }
+
+    fn build_x509_cert(cn: &str) -> x509_cert::Certificate {
+        use x509_cert::builder::Builder;
+        let secret_key = p256::SecretKey::generate();
+        let public_key = secret_key.public_key();
+        let subject: x509_cert::name::Name = format!("CN={cn},O=SomeOrg,C=CA")
+            .parse()
+            .expect("valid subject");
+        let validity = x509_cert::time::Validity::<x509_cert::certificate::Rfc5280>::new(
+            x509_cert::time::Time::UtcTime(
+                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
+                    1_700_000_000,
+                ))
+                .unwrap(),
+            ),
+            x509_cert::time::Time::UtcTime(
+                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_hours(
+                    500_000,
+                ))
+                .unwrap(),
+            ),
+        );
+
+        x509_cert::builder::CertificateBuilder::new(
+            x509_cert::builder::profile::cabf::Root::new(false, subject).expect("valid root"),
+            x509_cert::serial_number::SerialNumber::new(&[0x01, 0x02, 0x03, 0x04])
+                .expect("valid serial"),
+            validity,
+            x509_cert::spki::SubjectPublicKeyInfo::from_key(&public_key).expect("valid spki"),
+        )
+        .expect("valid cert")
+        .build::<p256::ecdsa::SigningKey, p256::ecdsa::DerSignature>(
+            &p256::ecdsa::SigningKey::from(secret_key),
+        )
+        .expect("self signed")
     }
 
     #[test]
@@ -839,7 +878,7 @@ mod tests {
         refreshes: usize,
         cert_reads: usize,
         refreshed_serial: Serial,
-        certs: HashMap<u8, Vec<u8>>,
+        certs: HashMap<u8, x509_cert::Certificate>,
         policy: Option<(PinPolicy, TouchPolicy)>,
         slot_policies: HashMap<u8, (PinPolicy, TouchPolicy)>,
     }
@@ -890,7 +929,11 @@ mod tests {
 
         fn read_certificate(&mut self, slot: Slot) -> Result<Option<Vec<u8>>, TransportError> {
             self.cert_reads += 1;
-            Ok(self.certs.get(&slot.key_ref()).cloned())
+            Ok(self
+                .certs
+                .get(&slot.key_ref())
+                .cloned()
+                .map(|c| c.to_der().unwrap()))
         }
 
         fn slot_policy(&mut self, slot: Slot) -> Option<(PinPolicy, TouchPolicy)> {
@@ -1213,12 +1256,14 @@ mod tests {
     #[test]
     fn read_certificates_skips_empty_slots_and_returns_der_and_policies() {
         let mut session = MockSlotSession::new(true, vec![]);
+        let retired_1_cert = build_x509_cert("retired-1");
+        let retired_3_cert = build_x509_cert("retired-3");
         session
             .certs
-            .insert(Slot::Retired(1).key_ref(), vec![0x30, 0x82, 0x01]);
+            .insert(Slot::Retired(1).key_ref(), retired_1_cert.clone());
         session
             .certs
-            .insert(Slot::Retired(3).key_ref(), vec![0x30, 0x82, 0x02]);
+            .insert(Slot::Retired(3).key_ref(), retired_3_cert.clone());
         session.slot_policies.insert(
             Slot::Retired(1).key_ref(),
             (PinPolicy::Once, TouchPolicy::Never),
@@ -1241,14 +1286,14 @@ mod tests {
                 PivCertificateInfo {
                     slot: Slot::Retired(1),
                     serial: serial(42),
-                    cert_der: vec![0x30, 0x82, 0x01],
+                    cert: retired_1_cert.clone(),
                     pin_policy: Some(PinPolicy::Once),
                     touch_policy: Some(TouchPolicy::Never),
                 },
                 PivCertificateInfo {
                     slot: Slot::Retired(3),
                     serial: serial(42),
-                    cert_der: vec![0x30, 0x82, 0x02],
+                    cert: retired_3_cert,
                     pin_policy: Some(PinPolicy::Always),
                     touch_policy: Some(TouchPolicy::Always),
                 },
@@ -1271,7 +1316,7 @@ mod tests {
             CardOperationOutcome::Completed(PivCertificateInfo {
                 slot: Slot::Retired(1),
                 serial: serial(42),
-                cert_der: vec![0x30, 0x82, 0x01],
+                cert: retired_1_cert,
                 pin_policy: Some(PinPolicy::Once),
                 touch_policy: Some(TouchPolicy::Never),
             })

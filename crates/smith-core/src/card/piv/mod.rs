@@ -49,7 +49,7 @@ pub struct PivKeyInfo {
 pub struct PivCertificateInfo {
     pub slot: Slot,
     pub serial: Serial,
-    pub cert_der: Vec<u8>,
+    pub cert: x509_cert::Certificate,
     pub pin_policy: Option<PinPolicy>,
     pub touch_policy: Option<TouchPolicy>,
 }
@@ -532,10 +532,12 @@ mod tests {
     };
     use keyroost_piv::{KeyAlg, PinPolicy, Slot};
     use keyroost_transport::TransportError;
+    use p256::pkcs8::EncodePublicKey;
     use std::{
         sync::{Arc, Mutex},
         time::Duration,
     };
+    use x509_cert::der::Encode;
 
     #[test]
     fn piv_card_new_defaults_and_deduplicates_explicit_slots() {
@@ -574,23 +576,45 @@ mod tests {
         );
     }
 
-    fn test_ed25519_cert(pubkey_byte: u8) -> Vec<u8> {
-        let mut spki = vec![
-            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-        ];
-        spki.extend_from_slice(&[pubkey_byte; 32]);
-        let subject = keyroost_piv::x509::SubjectName::parse("CN=Test").unwrap();
-        let tbs = keyroost_piv::x509::tbs_certificate(
-            &[0x01],
-            KeyAlg::Ed25519,
-            &subject,
-            1_700_000_000,
-            1_800_000_000,
-            &spki,
-            None,
+    fn test_ed25519_cert(cn: &str) -> x509_cert::Certificate {
+        use x509_cert::builder::Builder;
+        let signing_key =
+            ed25519_dalek::SigningKey::from_bytes(&ed25519_dalek::SecretKey::default());
+        let subject: x509_cert::name::Name = format!("CN={cn},O=SomeOrg,C=CA")
+            .parse()
+            .expect("valid subject");
+        let validity = x509_cert::time::Validity::<x509_cert::certificate::Rfc5280>::new(
+            x509_cert::time::Time::UtcTime(
+                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
+                    1_700_000_000,
+                ))
+                .unwrap(),
+            ),
+            x509_cert::time::Time::UtcTime(
+                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_hours(
+                    500_000,
+                ))
+                .unwrap(),
+            ),
+        );
+
+        x509_cert::builder::CertificateBuilder::new(
+            x509_cert::builder::profile::cabf::Root::new(false, subject).expect("valid root"),
+            x509_cert::serial_number::SerialNumber::new(&[0x01, 0x02, 0x03, 0x04])
+                .expect("valid serial"),
+            validity,
+            x509_cert::spki::SubjectPublicKeyInfo::try_from(
+                signing_key
+                    .verifying_key()
+                    .to_public_key_der()
+                    .expect("valid public key")
+                    .as_bytes(),
+            )
+            .expect("valid spki"),
         )
-        .unwrap();
-        keyroost_piv::x509::assemble(&tbs, KeyAlg::Ed25519, &[0x42; 64]).unwrap()
+        .expect("valid cert")
+        .build(&signing_key)
+        .expect("self signed")
     }
 
     #[derive(Clone)]
@@ -774,10 +798,10 @@ mod tests {
         }
     }
 
-    fn mock_piv_entry(s: u128, pubkey_byte: u8, sig_byte: u8) -> MockPivReaderEntry {
+    fn mock_piv_entry(s: u128, cn: &str, sig_byte: u8) -> MockPivReaderEntry {
         MockPivReaderEntry {
             serial: serial(s),
-            cert_9a: Some(test_ed25519_cert(pubkey_byte)),
+            cert_9a: Some(test_ed25519_cert(cn).to_der().expect("valid cert")),
             signature: vec![sig_byte; 64],
             pin_policy: PinPolicy::Once,
             expected_pin: Some("123456"),
@@ -790,22 +814,22 @@ mod tests {
         let opener = Arc::new(MockPivOpener::new(vec![
             (
                 "Yubico YubiKey CCID 00 00".to_owned(),
-                mock_piv_entry(1001, 0x11, 0xAA),
+                mock_piv_entry(1001, "cert-1", 0xAA),
             ),
             (
                 "Other Reader 01 00".to_owned(),
-                mock_piv_entry(9999, 0x99, 0xFF),
+                mock_piv_entry(9999, "cert-2", 0xFF),
             ),
             (
                 "Yubico YubiKey FIDO Only 02 00".to_owned(),
                 MockPivReaderEntry {
                     no_piv_applet: true,
-                    ..mock_piv_entry(3003, 0x33, 0xCC)
+                    ..mock_piv_entry(3003, "cert-3", 0xCC)
                 },
             ),
             (
                 "Yubico YubiKey CCID 03 00".to_owned(),
-                mock_piv_entry(2002, 0x22, 0xBB),
+                mock_piv_entry(2002, "cert-4", 0xBB),
             ),
         ]));
 
@@ -826,8 +850,8 @@ mod tests {
 
     #[tokio::test]
     async fn multi_card_sign_routes_by_expected_serial_and_recovers_from_reader_drift() {
-        let entry_a = mock_piv_entry(1001, 0x11, 0xAA);
-        let entry_b = mock_piv_entry(2002, 0x22, 0xBB);
+        let entry_a = mock_piv_entry(1001, "entry-a", 0xAA);
+        let entry_b = mock_piv_entry(2002, "entry-b", 0xBB);
         let opener = Arc::new(MockPivOpener::new(vec![
             ("Yubico YubiKey CCID 00 00".to_owned(), entry_a.clone()),
             ("Yubico YubiKey CCID 01 00".to_owned(), entry_b.clone()),
@@ -893,8 +917,8 @@ mod tests {
 
     #[tokio::test]
     async fn multi_card_unplugged_expected_serial_returns_not_found_without_pin_prompt_or_leak() {
-        let entry_a = mock_piv_entry(1001, 0x11, 0xAA);
-        let entry_b = mock_piv_entry(2002, 0x22, 0xBB);
+        let entry_a = mock_piv_entry(1001, "entry-a", 0xAA);
+        let entry_b = mock_piv_entry(2002, "entry-b", 0xBB);
         let opener = Arc::new(MockPivOpener::new(vec![
             ("Yubico YubiKey CCID 00 00".to_owned(), entry_a.clone()),
             ("Yubico YubiKey CCID 01 00".to_owned(), entry_b),
@@ -944,11 +968,11 @@ mod tests {
         let opener = Arc::new(MockPivOpener::new(vec![
             (
                 "Yubico YubiKey CCID 00 00".to_owned(),
-                mock_piv_entry(1001, 0x11, 0xAA),
+                mock_piv_entry(1001, "entry-a", 0xAA),
             ),
             (
                 "Yubico YubiKey CCID 01 00".to_owned(),
-                mock_piv_entry(2002, 0x22, 0xBB),
+                mock_piv_entry(2002, "entry-b", 0xBB),
             ),
         ]));
 
@@ -1007,8 +1031,8 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_serial_filters_keys_rejects_other_cards_and_follows_drift() {
-        let entry_a = mock_piv_entry(1001, 0x11, 0xAA);
-        let entry_b = mock_piv_entry(2002, 0x22, 0xBB);
+        let entry_a = mock_piv_entry(1001, "entry-a", 0xAA);
+        let entry_b = mock_piv_entry(2002, "entry-b", 0xBB);
         let opener = Arc::new(MockPivOpener::new(vec![
             ("Yubico YubiKey CCID 00 00".to_owned(), entry_a.clone()),
             ("Yubico YubiKey CCID 01 00".to_owned(), entry_b.clone()),
@@ -1090,24 +1114,24 @@ mod tests {
 
     #[tokio::test]
     async fn read_certificates_and_key_agree_route_across_cards() {
-        let cert_a = test_ed25519_cert(0x11);
-        let cert_b = test_ed25519_cert(0x22);
+        let cert_a = test_ed25519_cert("cert-a");
+        let cert_b = test_ed25519_cert("cert-b");
         let opener = Arc::new(MockPivOpener::new(vec![
             ("Yubico YubiKey CCID 00 00".to_owned(), {
-                let mut e = mock_piv_entry(1001, 0x11, 0xAA);
-                e.cert_9a = Some(cert_a.clone());
+                let mut e = mock_piv_entry(1001, "entry-a", 0xAA);
+                e.cert_9a = Some(cert_a.to_der().unwrap());
                 e
             }),
             (
                 "Yubico YubiKey FIDO Only 01 00".to_owned(),
                 MockPivReaderEntry {
                     no_piv_applet: true,
-                    ..mock_piv_entry(3003, 0x33, 0xCC)
+                    ..mock_piv_entry(3003, "entry-b", 0xCC)
                 },
             ),
             ("Yubico YubiKey CCID 02 00".to_owned(), {
-                let mut e = mock_piv_entry(2002, 0x22, 0xBB);
-                e.cert_9a = Some(cert_b.clone());
+                let mut e = mock_piv_entry(2002, "entry-c", 0xBB);
+                e.cert_9a = Some(cert_b.to_der().unwrap());
                 e
             }),
         ]));
@@ -1130,14 +1154,14 @@ mod tests {
                 super::PivCertificateInfo {
                     slot: Slot::Authentication,
                     serial: serial(1001),
-                    cert_der: cert_a.clone(),
+                    cert: cert_a.clone(),
                     pin_policy: Some(PinPolicy::Once),
                     touch_policy: Some(keyroost_piv::TouchPolicy::Never),
                 },
                 super::PivCertificateInfo {
                     slot: Slot::Authentication,
                     serial: serial(2002),
-                    cert_der: cert_b,
+                    cert: cert_b,
                     pin_policy: Some(PinPolicy::Once),
                     touch_policy: Some(keyroost_piv::TouchPolicy::Never),
                 },
@@ -1151,7 +1175,7 @@ mod tests {
             CardOperationOutcome::Completed(super::PivCertificateInfo {
                 slot: Slot::Authentication,
                 serial: serial(1001),
-                cert_der: cert_a,
+                cert: cert_a,
                 pin_policy: Some(PinPolicy::Once),
                 touch_policy: Some(keyroost_piv::TouchPolicy::Never),
             })

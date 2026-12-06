@@ -17,7 +17,7 @@ use smith_core::card::{CardOperationOutcome, Serial};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    backend::{AgePivBackend, parse_piv_p256_certificate, retired_slot_to_byte},
+    backend::{AgePivBackend, ParsedPivCertificate, retired_slot_to_byte},
     error::AgeError,
     p256tag::{Recipient, RecipientLine, STANZA_TAG},
     piv_pk::{PivDhP256HkdfSha256, PivKemPrivateKey},
@@ -65,16 +65,21 @@ impl AgeIdentityPlugin {
             .rt
             .block_on(self.backend.read_certificate(stub.serial, stub.slot))
         {
-            Ok(CardOperationOutcome::Completed(cert)) => parse_piv_p256_certificate(&cert.cert_der)
-                .map(|parsed| Recipient::from_public_key(parsed.public_key))
-                .map_err(|err| err.to_string())
-                .and_then(|recipient| {
-                    if bool::from(recipient.pk_sha256().ct_eq(&expected_tag)) {
-                        Ok(recipient)
-                    } else {
-                        Err("PIV slot certificate public key does not match identity stub".into())
-                    }
-                }),
+            Ok(CardOperationOutcome::Completed(cert_info)) => {
+                ParsedPivCertificate::try_from(&cert_info.cert)
+                    .map(|parsed| Recipient::from_public_key(parsed.public_key))
+                    .map_err(|err| err.to_string())
+                    .and_then(|recipient| {
+                        if bool::from(recipient.pk_sha256().ct_eq(&expected_tag)) {
+                            Ok(recipient)
+                        } else {
+                            Err(
+                                "PIV slot certificate public key does not match identity stub"
+                                    .into(),
+                            )
+                        }
+                    })
+            }
             Ok(CardOperationOutcome::NotFound) => Err("smart card or PIV slot not found".into()),
             Ok(CardOperationOutcome::UserCancelled) => Err("PIN entry cancelled by user".into()),
             Err(err) => Err(err.to_string()),

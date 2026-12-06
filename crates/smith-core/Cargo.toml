@@ -15,7 +15,7 @@ keyroost-openpgp = { version = "0.14.0" }
 keyroost-piv = { version = "0.14.0" }
 keyroost-transport = { version = "0.14.0" }
 secrecy = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1", default-features = false, features = [
     "macros",
     "net",
@@ -24,6 +24,7 @@ tokio = { version = "1", default-features = false, features = [
     "time",
 ] }
 tracing = "0.1"
+x509-cert = "0.3"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -31,10 +32,13 @@ memmap2 = "0.9"
 
 [dev-dependencies]
 pcsc = "2.9"
+p256 = "0.14"
+ed25519-dalek = { version = "3", features = ["alloc", "pkcs8", "rand_core"] }
 tokio = { version = "1", default-features = false, features = [
     "macros",
     "rt-multi-thread",
 ] }
+x509-cert = { version = "0.3", features = ["builder"] }
 
 [lints]
 workspace = true

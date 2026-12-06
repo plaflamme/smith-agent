@@ -4,10 +4,7 @@ use smith_core::card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot
 use tracing::debug;
 
 use crate::{
-    backend::{
-        AgePivBackend, ParsedPivCertificate, parse_piv_p256_certificate, retired_slot_from_byte,
-        retired_slot_to_byte,
-    },
+    backend::{AgePivBackend, ParsedPivCertificate, retired_slot_from_byte, retired_slot_to_byte},
     error::AgeError,
     p256tag::Recipient,
     stub::{Stub, StubBinding},
@@ -82,7 +79,7 @@ pub async fn list_recipients(
         if !include_all && retired_slot_to_byte(cert.slot).is_none() {
             continue;
         }
-        let parsed = match parse_piv_p256_certificate(&cert.cert_der) {
+        let parsed = match ParsedPivCertificate::try_from(&cert.cert) {
             Ok(parsed) => parsed,
             Err(err) => {
                 debug!(
@@ -149,7 +146,7 @@ pub async fn export_identities(
         if retired_slot_to_byte(cert.slot).is_none() {
             continue;
         }
-        let parsed = match parse_piv_p256_certificate(&cert.cert_der) {
+        let parsed = match ParsedPivCertificate::try_from(&cert.cert) {
             Ok(parsed) => parsed,
             Err(err) => {
                 debug!(
