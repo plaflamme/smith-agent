@@ -47,6 +47,7 @@ impl Protocol {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
             .iter()
