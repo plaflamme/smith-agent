@@ -160,14 +160,6 @@
             docs = pkgs.callPackage ./nix/docs.nix {
               inherit optionsDoc rustdoc;
             };
-            smith-agent-debug = craneLib.buildPackage (
-              config.rust-project.crates.smith-agent.crane.args
-              // {
-                inherit src;
-                pname = "smith-agent-debug";
-                CARGO_PROFILE = "dev";
-              }
-            );
           };
 
           checks =
