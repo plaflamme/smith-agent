@@ -1,41 +1,28 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::io::FromRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::IntoRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::net::UnixListener;
 
 use crate::protocol::Protocol;
 
-pub enum SocketSource {
-    Cli(BTreeMap<Protocol, PathBuf>),
-    Activated(BTreeMap<Protocol, UnixListener>),
+fn bind_unix_socket(path: &Path) -> std::io::Result<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
-impl SocketSource {
-    pub fn enabled_protocols(&self) -> BTreeSet<Protocol> {
-        match self {
-            Self::Cli(sockets) => sockets.keys().copied().collect(),
-            Self::Activated(listeners) => listeners.keys().copied().collect(),
-        }
-    }
-}
-
-pub fn resolve_socket_source(
+pub fn bind_sockets(
     sockets: BTreeMap<Protocol, PathBuf>,
-) -> Result<SocketSource, Box<dyn std::error::Error>> {
-    if !sockets.is_empty() {
-        Ok(SocketSource::Cli(sockets))
-    } else if let Some(listeners) = activated_listeners()? {
-        Ok(SocketSource::Activated(listeners))
-    } else {
-        Err(
-            "Either --ssh-socket, --gpg-socket, --age-socket, or systemd (LISTEN_FDS) / launchd socket activation is required."
-                .into(),
-        )
-    }
+) -> std::io::Result<BTreeMap<Protocol, UnixListener>> {
+    sockets
+        .into_iter()
+        .map(|(protocol, path)| Ok((protocol, bind_unix_socket(&path)?)))
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -156,19 +143,19 @@ fn launchd_listeners()
 }
 
 #[cfg(target_os = "linux")]
-fn activated_listeners()
+pub fn activated_listeners()
 -> Result<Option<BTreeMap<Protocol, UnixListener>>, Box<dyn std::error::Error>> {
     systemd_listeners()
 }
 
 #[cfg(target_os = "macos")]
-fn activated_listeners()
+pub fn activated_listeners()
 -> Result<Option<BTreeMap<Protocol, UnixListener>>, Box<dyn std::error::Error>> {
     launchd_listeners()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn activated_listeners()
+pub fn activated_listeners()
 -> Result<Option<BTreeMap<Protocol, UnixListener>>, Box<dyn std::error::Error>> {
     Ok(None)
 }

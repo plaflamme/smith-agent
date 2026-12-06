@@ -5,14 +5,16 @@ mod parse;
 mod protocol;
 mod runtime;
 
+use std::collections::BTreeSet;
+
 use clap::Parser;
 use smith_core::PinCacheStrategy;
 
-use crate::activation::{SocketSource, resolve_socket_source};
 use crate::cli::{
     AppletSelection, Cli, PinCacheMode, harden_process_memory, resolve_pin_cache, resolve_piv_slots,
 };
 use crate::config::{probe_readers, resolve_config, select_readers};
+use crate::protocol::Protocol;
 use crate::runtime::{AgentOptions, OpenPgpOptions, PivOptions};
 
 #[tokio::main]
@@ -30,8 +32,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         harden_process_memory();
     }
 
-    let source = resolve_socket_source(opts.protocol_sockets())?;
-    let enabled = source.enabled_protocols();
+    let cli_sockets = opts.protocol_sockets();
+    let (activated, enabled): (_, BTreeSet<Protocol>) = if cli_sockets.is_empty() {
+        let listeners = activation::activated_listeners()?.ok_or(
+            "Either --ssh-socket, --gpg-socket, --age-socket, or systemd (LISTEN_FDS) / launchd socket activation is required.",
+        )?;
+        let enabled = listeners.keys().copied().collect();
+        (Some(listeners), enabled)
+    } else {
+        let enabled = cli_sockets.keys().copied().collect();
+        (None, enabled)
+    };
     let readers = select_readers(opts.reader.as_deref())?;
     let reader_names: Vec<&str> = readers
         .iter()
@@ -91,32 +102,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let exit_on_idle = activated.is_some();
+    let listeners = match activated {
+        Some(listeners) => listeners,
+        None => activation::bind_sockets(cli_sockets)?,
+    };
+
     let agent_options = AgentOptions {
         piv: resolved.use_piv.then_some(piv_options),
         openpgp: resolved.use_openpgp.then_some(openpgp_options),
         pinentry_binary: opts.pinentry,
         connection_mode: resolved.connection_mode,
         idle_timeout: (!opts.idle_timeout.is_zero()).then_some(opts.idle_timeout),
-        exit_on_idle: false,
+        exit_on_idle,
         pin_cache: pin_cache_strategy,
         gpg_version: opts.gpg_version,
     };
 
-    match source {
-        SocketSource::Cli(sockets) => {
-            runtime::run_protocols(sockets, agent_options).await?;
-        }
-        SocketSource::Activated(listeners) => {
-            runtime::run_with_listeners(
-                listeners,
-                AgentOptions {
-                    exit_on_idle: true,
-                    ..agent_options
-                },
-            )
-            .await?;
-        }
-    }
+    runtime::run(listeners, agent_options).await?;
 
     Ok(())
 }

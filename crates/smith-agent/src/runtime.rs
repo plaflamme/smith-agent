@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,12 +49,6 @@ pub struct AgentOptions {
     pub exit_on_idle: bool,
     pub pin_cache: PinCacheStrategy,
     pub gpg_version: Option<String>,
-}
-
-fn bind_unix_socket(path: &Path) -> Result<UnixListener, std::io::Error> {
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
 }
 
 fn listener_socket_name(listener: &UnixListener) -> Option<String> {
@@ -147,30 +139,7 @@ async fn run_with_idle_management(
     result
 }
 
-pub async fn run_protocols(
-    sockets: BTreeMap<Protocol, PathBuf>,
-    options: AgentOptions,
-) -> Result<(), std::io::Error> {
-    if sockets.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "at least one protocol socket must be provided",
-        ));
-    }
-    for protocol in sockets.keys() {
-        protocol.validate_options(&options)?;
-    }
-
-    let mut listeners = BTreeMap::new();
-    for (protocol, path) in sockets {
-        let listener = bind_unix_socket(&path)?;
-        listeners.insert(protocol, listener);
-    }
-
-    run_with_listeners(listeners, options).await
-}
-
-pub async fn run_with_listeners(
+pub async fn run(
     listeners: BTreeMap<Protocol, UnixListener>,
     options: AgentOptions,
 ) -> Result<(), std::io::Error> {
@@ -256,7 +225,7 @@ pub async fn run_with_listeners(
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentOptions, OpenPgpOptions, PivOptions, run_protocols, run_with_listeners};
+    use super::{AgentOptions, OpenPgpOptions, PivOptions, run};
     use crate::protocol::Protocol;
     use smith_core::{ConnectionMode, PinCacheStrategy};
     use std::collections::BTreeMap;
@@ -309,7 +278,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let result = run_with_listeners(
+        let result = run(
             BTreeMap::from([(Protocol::Ssh, listener)]),
             AgentOptions {
                 connection_mode: ConnectionMode::Persistent,
@@ -330,39 +299,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_protocols_and_run_with_listeners_reject_empty_protocols() {
-        let err = run_protocols(BTreeMap::new(), AgentOptions::default())
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-
-        let err = run_with_listeners(BTreeMap::new(), AgentOptions::default())
+    async fn run_rejects_empty_protocols() {
+        let err = run(BTreeMap::new(), AgentOptions::default())
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
-    async fn run_protocols_and_run_with_listeners_reject_gpg_without_openpgp() {
+    async fn run_rejects_gpg_without_openpgp() {
         let pid = std::process::id();
         let gpg_path = std::env::temp_dir().join(format!("smith-agent-gpg-noop-{pid}.sock"));
         let _ = std::fs::remove_file(&gpg_path);
         let _gpg_cleanup = RemoveFileOnDrop(gpg_path.clone());
 
-        let err = run_protocols(
-            BTreeMap::from([(Protocol::Gpg, gpg_path.clone())]),
-            AgentOptions::default(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(
-            !gpg_path.exists(),
-            "run_protocols should validate options before binding sockets"
-        );
-
         let gpg_listener = UnixListener::bind(&gpg_path).unwrap();
-        let err = run_with_listeners(
+        let err = run(
             BTreeMap::from([(Protocol::Gpg, gpg_listener)]),
             AgentOptions::default(),
         )
@@ -431,7 +383,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let result = run_with_listeners(
+        let result = run(
             BTreeMap::from([(Protocol::Ssh, ssh_listener), (Protocol::Gpg, gpg_listener)]),
             AgentOptions {
                 openpgp: Some(mock_openpgp()),
@@ -491,7 +443,7 @@ mod tests {
             assert!(line.starts_with("OK"));
         });
 
-        let result = run_with_listeners(
+        let result = run(
             BTreeMap::from([(Protocol::Gpg, gpg_listener)]),
             AgentOptions {
                 openpgp: Some(mock_openpgp()),
@@ -529,7 +481,7 @@ mod tests {
             assert!(stream.try_read(&mut buf).unwrap() >= 5);
         });
 
-        let result = run_with_listeners(
+        let result = run(
             BTreeMap::from([(Protocol::Ssh, persistent_listener)]),
             AgentOptions {
                 connection_mode: ConnectionMode::Persistent,
@@ -554,7 +506,7 @@ mod tests {
         let _ephemeral_cleanup = RemoveFileOnDrop(ephemeral_path.clone());
         let ephemeral_listener = UnixListener::bind(&ephemeral_path).unwrap();
 
-        let server_task = tokio::spawn(run_with_listeners(
+        let server_task = tokio::spawn(run(
             BTreeMap::from([(Protocol::Ssh, ephemeral_listener)]),
             AgentOptions {
                 connection_mode: ConnectionMode::Ephemeral,
@@ -591,7 +543,7 @@ mod tests {
         let _age_guard = RemoveFileOnDrop(age_path.clone());
         let age_listener = UnixListener::bind(&age_path).unwrap();
 
-        let err = run_with_listeners(
+        let err = run(
             BTreeMap::from([(Protocol::Age, age_listener)]),
             AgentOptions::default(),
         )
@@ -619,7 +571,7 @@ mod tests {
             stream.shutdown().await.unwrap();
         });
 
-        let result = run_with_listeners(
+        let result = run(
             BTreeMap::from([(Protocol::Age, age_listener)]),
             AgentOptions {
                 piv: Some(mock_piv()),
