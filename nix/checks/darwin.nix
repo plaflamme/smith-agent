@@ -61,7 +61,7 @@ let
               home-manager.backupFileExtension = "backup";
               home-manager.users.runner = {
                 imports = [ smithAgentModule ];
-                home.stateVersion = "24.11";
+                home.stateVersion = "26.11";
                 programs = {
                   bash.enable = true;
                 }
@@ -71,7 +71,6 @@ let
                 services.smith-agent =
                   agentConfig
                   // {
-                    package = self.packages.aarch64-darwin.smith-agent-debug;
                     pinentry.package = agentConfig.pinentry.package or mockPinentry;
                   }
                   // lib.optionalAttrs (agentConfig.gpg.enable or false) {

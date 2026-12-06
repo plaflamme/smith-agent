@@ -31,6 +31,10 @@ jobs:
           name: smith-agent
           extraPullNames: sftcrd
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+      - name: build
+        run: |
+          set -Eeu
+          nix build -L
       - run: |
           set -Eeu
           checks=$(nix flake show --json | jq -r '.checks["${{ matrix.system }}"] | keys | map(select(startswith("e2e-") | not) | ".#checks.${{ matrix.system }}." + .) | join(" ")')
