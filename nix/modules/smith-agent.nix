@@ -129,6 +129,11 @@ in
           absolute path is given).
         '';
       };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        description = "The age-plugin-smith-agent package to use.";
+      };
     };
 
     reader = lib.mkOption {
@@ -302,7 +307,7 @@ in
       cfg.pinentry.package.meta.mainProgram or "pinentry"
     );
 
-    home.packages = [ cfg.package ];
+    home.packages = [ cfg.package ] ++ lib.optional cfg.age.enable cfg.age.package;
 
     home.sessionVariables = lib.mkIf (cfg.age.enable && cfg.age.socket != "smithd/age.socket") {
       SMITH_AGE_SOCK =

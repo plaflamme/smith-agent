@@ -48,6 +48,9 @@
           services.smith-agent.package =
             lib.mkDefault
               inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.smith-agent;
+          services.smith-agent.age.package =
+            lib.mkDefault
+              inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.age-plugin-smith-agent;
         };
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
@@ -116,6 +119,7 @@
               RUSTDOCFLAGS = "-Z unstable-options --enable-index-page";
             }
           );
+          smith-agent = config.packages.smith-agent;
         in
         {
           formatter = pkgs.nixfmt-tree;
@@ -136,11 +140,6 @@
                 crane = {
                   args = {
                     meta.mainProgram = "smithd";
-                    postInstall = ''
-                      if [ -d "$out/bin" ]; then
-                        cp ${config.packages.age-plugin-smith-agent}/bin/age-plugin-smith-agent "$out/bin/"
-                      fi
-                    '';
                   };
                 };
               };
@@ -156,23 +155,14 @@
           };
 
           packages = {
-            default = config.packages.smith-agent;
+            default = smith-agent;
             docs = pkgs.callPackage ./nix/docs.nix {
               inherit optionsDoc rustdoc;
             };
-            smith-agent-debug = craneLib.buildPackage (
-              config.rust-project.crates.smith-agent.crane.args
-              // {
-                inherit src;
-                pname = "smith-agent-debug";
-                CARGO_PROFILE = "dev";
-              }
-            );
           };
 
           checks =
             let
-              smith-agent = config.packages.smith-agent-debug;
               ctx = inputs // {
                 inherit
                   self
@@ -193,8 +183,8 @@
                 self
                 nix-darwin
                 keyroostctl
+                smith-agent
                 ;
-              smith-agent = config.packages.smith-agent-debug;
             }
           );
 
