@@ -403,8 +403,7 @@ impl<P: Pinentry + Send + Sync> PinProvider for MemoryCachedPinProvider<P> {
             PinPromptOptions {
                 allow_external_cache: false,
                 error: None,
-                description: request.description,
-                env: request.env,
+                context: request.context,
             },
         )?
         else {
@@ -759,8 +758,7 @@ mod tests {
             applet: Applet::Piv,
             serial: s(1),
             allow_cache: true,
-            description: None,
-            env: None,
+            context: None,
         };
 
         // Miss -> prompt -> cache
@@ -837,8 +835,7 @@ mod tests {
                         applet: Applet::OpenPgp,
                         serial: s(5),
                         allow_cache: false,
-                        description: None,
-                        env: None,
+                        context: None,
                     },
                     &mut |pin| {
                         assert_eq!(pin, b"fresh");
@@ -863,8 +860,7 @@ mod tests {
                     applet: Applet::OpenPgp,
                     serial: s(5),
                     allow_cache: true,
-                    description: None,
-                    env: None,
+                    context: None,
                 },
                 &mut |_| Err(crate::Error::Card("blocked".into())),
             )

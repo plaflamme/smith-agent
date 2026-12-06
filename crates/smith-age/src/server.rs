@@ -180,12 +180,9 @@ mod tests {
     use age_core::secrecy::ExposeSecret;
     use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
     use p256::{SecretKey, ecdh::diffie_hellman};
-    use smith_core::{
-        card::{
-            CardOperationOutcome, PivCertificateInfo, PivPinPolicy as PinPolicy, PivSlot as Slot,
-            PivTouchPolicy as TouchPolicy, Serial,
-        },
-        pinentry::PinentryEnv,
+    use smith_core::card::{
+        CardOperationOutcome, PivCertificateInfo, PivPinPolicy as PinPolicy, PivSlot as Slot,
+        PivTouchPolicy as TouchPolicy, Serial,
     };
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -303,8 +300,7 @@ mod tests {
             serial: Serial,
             slot: Slot,
             peer_public_key: &[u8],
-            _prompt_desc: Option<&str>,
-            _prompt_env: Option<&PinentryEnv>,
+            _prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
         {
             self.key_agree_calls.fetch_add(1, Ordering::SeqCst);

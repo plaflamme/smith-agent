@@ -23,7 +23,7 @@ use crate::{
             serve_in_transaction,
         },
     },
-    pinentry::{PinProvider, PinentryEnv},
+    pinentry::{PinProvider, PromptContext},
 };
 
 use ops::{
@@ -79,8 +79,7 @@ enum PivRequest {
         key_alg: KeyAlg,
         expected_serial: Serial,
         prepared: Vec<u8>,
-        prompt_desc: Option<String>,
-        prompt_env: Option<Box<PinentryEnv>>,
+        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
     KeyAgree {
@@ -88,8 +87,7 @@ enum PivRequest {
         key_alg: KeyAlg,
         expected_serial: Serial,
         peer_public_key: Vec<u8>,
-        prompt_desc: Option<String>,
-        prompt_env: Option<Box<PinentryEnv>>,
+        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
     },
 }
@@ -156,8 +154,7 @@ fn execute_piv_request(
             key_alg,
             expected_serial,
             prepared,
-            prompt_desc,
-            prompt_env,
+            prompt,
             reply,
         } => {
             let result = sign_raw_in_session(
@@ -168,8 +165,7 @@ fn execute_piv_request(
                 expected_serial,
                 &prepared,
                 config.pin_provider.as_ref(),
-                prompt_desc.as_deref(),
-                prompt_env.as_deref(),
+                &prompt,
             )
             .map(|outcome| (*serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -179,8 +175,7 @@ fn execute_piv_request(
             key_alg,
             expected_serial,
             peer_public_key,
-            prompt_desc,
-            prompt_env,
+            prompt,
             reply,
         } => {
             let result = key_agree_in_session(
@@ -191,8 +186,7 @@ fn execute_piv_request(
                 expected_serial,
                 &peer_public_key,
                 config.pin_provider.as_ref(),
-                prompt_desc.as_deref(),
-                prompt_env.as_deref(),
+                &prompt,
             )
             .map(|outcome| (*serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -470,8 +464,7 @@ impl PivCard {
         key_alg: KeyAlg,
         expected_serial: Serial,
         prepared: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| PivRequest::SignRaw {
@@ -479,8 +472,7 @@ impl PivCard {
                 key_alg,
                 expected_serial: expected,
                 prepared: prepared.to_vec(),
-                prompt_desc: prompt_desc.map(ToOwned::to_owned),
-                prompt_env: prompt_env.cloned().map(Box::new),
+                prompt: Box::new(prompt.clone()),
                 reply,
             })
             .await
@@ -498,8 +490,7 @@ impl PivCard {
         key_alg: KeyAlg,
         expected_serial: Serial,
         peer_public_key: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| PivRequest::KeyAgree {
@@ -507,8 +498,7 @@ impl PivCard {
                 key_alg,
                 expected_serial: expected,
                 peer_public_key: peer_public_key.to_vec(),
-                prompt_desc: prompt_desc.map(ToOwned::to_owned),
-                prompt_env: prompt_env.cloned().map(Box::new),
+                prompt: Box::new(prompt.clone()),
                 reply,
             })
             .await
@@ -521,6 +511,7 @@ mod tests {
         CardOperationOutcome, PivCard, default_slots,
         ops::{PivSigner, PivSlotSession},
     };
+    use crate::pinentry::PromptContext;
     use crate::{
         ConnectionMode,
         card::{
@@ -876,8 +867,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg1",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -899,8 +889,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg2",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -952,8 +941,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -997,8 +985,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(1001),
                 b"msg-a",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -1008,8 +995,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg-b",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -1059,8 +1045,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(1001),
                 b"msg",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -1079,8 +1064,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -1102,8 +1086,7 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg2",
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -1193,8 +1176,7 @@ mod tests {
                 KeyAlg::EccP256,
                 serial(2002),
                 &[0x04; 65],
-                None,
-                None,
+                &PromptContext::default(),
             )
             .await
             .unwrap();

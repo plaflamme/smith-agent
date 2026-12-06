@@ -74,7 +74,12 @@ impl SshApplet for OpenPgpCard {
     ) -> Result<CardOperationOutcome<Signature>, SshError> {
         let prepared = prepare_sign_input(meta.attrs, data, rsa_sig_hash)?;
         match self
-            .sign_raw(meta.slot, meta.serial, &prepared, None, None)
+            .sign_raw(
+                meta.slot,
+                meta.serial,
+                &prepared,
+                &smith_core::pinentry::PromptContext::default(),
+            )
             .await?
         {
             CardOperationOutcome::Completed(raw_sig) => {

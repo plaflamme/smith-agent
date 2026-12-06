@@ -64,8 +64,8 @@ impl Pinentry for MockPinentry {
         self.calls.lock().unwrap().push(PromptCall {
             allow_external_cache: options.allow_external_cache,
             error: options.error.map(ToOwned::to_owned),
-            description: options.description.map(ToOwned::to_owned),
-            env: options.env.cloned(),
+            description: options.context.and_then(|ctx| ctx.description.clone()),
+            env: options.context.and_then(|ctx| ctx.env.clone()),
         });
         Ok(self
             .default_pin

@@ -8,7 +8,7 @@ use keyroost_openpgp::KeyCrt;
 use smith_core::{
     Error,
     card::{CardOperationOutcome, OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
-    pinentry::PinentryEnv,
+    pinentry::PromptContext,
 };
 
 use crate::backend::GpgCardBackend;
@@ -18,8 +18,7 @@ pub(super) struct MockCallRecord {
     pub(super) slot: Option<KeyCrt>,
     pub(super) expected_serial: Serial,
     pub(super) input: Vec<u8>,
-    pub(super) prompt_desc: Option<String>,
-    pub(super) prompt_env: Option<PinentryEnv>,
+    pub(super) prompt: PromptContext,
 }
 
 struct MockCardState {
@@ -177,8 +176,7 @@ impl GpgCardBackend for MockCard {
         slot: KeyCrt,
         expected_serial: Serial,
         data: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send
     {
         let mut st = self.state.lock().unwrap();
@@ -186,8 +184,7 @@ impl GpgCardBackend for MockCard {
             slot: Some(slot),
             expected_serial,
             input: data.to_vec(),
-            prompt_desc: prompt_desc.map(ToOwned::to_owned),
-            prompt_env: prompt_env.cloned(),
+            prompt: prompt.clone(),
         });
         std::future::ready(
             st.sign_responses
@@ -200,8 +197,7 @@ impl GpgCardBackend for MockCard {
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send
     {
         let mut st = self.state.lock().unwrap();
@@ -209,8 +205,7 @@ impl GpgCardBackend for MockCard {
             slot: None,
             expected_serial,
             input: cryptogram.to_vec(),
-            prompt_desc: prompt_desc.map(ToOwned::to_owned),
-            prompt_env: prompt_env.cloned(),
+            prompt: prompt.clone(),
         });
         std::future::ready(
             st.rsa_decrypt_responses
@@ -223,8 +218,7 @@ impl GpgCardBackend for MockCard {
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send
     {
         let mut st = self.state.lock().unwrap();
@@ -232,8 +226,7 @@ impl GpgCardBackend for MockCard {
             slot: None,
             expected_serial,
             input: ephemeral_point.to_vec(),
-            prompt_desc: prompt_desc.map(ToOwned::to_owned),
-            prompt_env: prompt_env.cloned(),
+            prompt: prompt.clone(),
         });
         std::future::ready(
             st.ecdh_decrypt_responses

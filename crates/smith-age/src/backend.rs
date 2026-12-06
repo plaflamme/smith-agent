@@ -5,7 +5,7 @@ use smith_core::{
         CardOperationOutcome, PivCard, PivCertificateInfo, PivKeyAlg as KeyAlg, PivSlot as Slot,
         Serial,
     },
-    pinentry::PinentryEnv,
+    pinentry::PromptContext,
 };
 use x509_cert::der::Encode;
 use zeroize::Zeroizing;
@@ -79,8 +79,7 @@ pub trait AgePivBackend: Send + Sync {
         serial: Serial,
         slot: Slot,
         peer_public_key: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>;
 
     /// Tear down any cached card sessions when idle.
@@ -109,22 +108,13 @@ impl AgePivBackend for PivCard {
         serial: Serial,
         slot: Slot,
         peer_public_key: &[u8],
-        prompt_desc: Option<&str>,
-        prompt_env: Option<&PinentryEnv>,
+        prompt: &PromptContext,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>> {
         let peer_public_key = peer_public_key.to_vec();
-        let prompt_desc = prompt_desc.map(ToOwned::to_owned);
-        let prompt_env = prompt_env.cloned();
+        let prompt = prompt.clone();
         Box::pin(async move {
             match self
-                .key_agree(
-                    slot,
-                    KeyAlg::EccP256,
-                    serial,
-                    &peer_public_key,
-                    prompt_desc.as_deref(),
-                    prompt_env.as_ref(),
-                )
+                .key_agree(slot, KeyAlg::EccP256, serial, &peer_public_key, &prompt)
                 .await?
             {
                 CardOperationOutcome::Completed(dh) => {

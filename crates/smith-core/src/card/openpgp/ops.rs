@@ -6,7 +6,7 @@ use crate::{
         CardOperationOutcome, Serial,
         openpgp::{OpenPgpKeyInfo, session::OpenPgpStatusView},
     },
-    pinentry::{Applet, PinProvider, PinRequest, PinVerifyResult, PinentryEnv},
+    pinentry::{Applet, PinProvider, PinRequest, PinVerifyResult, PromptContext},
 };
 
 pub(super) trait OpenPgpOps {
@@ -152,8 +152,7 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
     pw_ref: u8,
     serial: Serial,
     pin_provider: &dyn PinProvider,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
     mut op: impl FnMut(&mut S) -> Result<Vec<u8>, TransportError>,
 ) -> Result<Option<Vec<u8>>, crate::Error> {
     match op(ops) {
@@ -168,8 +167,7 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
                     applet: Applet::OpenPgp,
                     serial,
                     allow_cache: true,
-                    description: prompt_desc,
-                    env: prompt_env,
+                    context: Some(prompt),
                 },
                 &mut |pin| classify_openpgp_verify(ops.verify_pin(pw_ref, pin)),
             )? {
@@ -181,15 +179,13 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn execute_checked<S: OpenPgpOps + ?Sized>(
     ops: &mut S,
     pw_ref: u8,
     current_serial: Serial,
     expected_serial: Serial,
     pin_provider: &dyn PinProvider,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
     op: impl FnMut(&mut S) -> Result<Vec<u8>, TransportError>,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     if current_serial != expected_serial {
@@ -201,15 +197,7 @@ fn execute_checked<S: OpenPgpOps + ?Sized>(
         return Ok(CardOperationOutcome::NotFound);
     }
 
-    match execute_with_pin(
-        ops,
-        pw_ref,
-        current_serial,
-        pin_provider,
-        prompt_desc,
-        prompt_env,
-        op,
-    ) {
+    match execute_with_pin(ops, pw_ref, current_serial, pin_provider, prompt, op) {
         Ok(Some(output)) => Ok(CardOperationOutcome::Completed(output)),
         Ok(None) => Ok(CardOperationOutcome::UserCancelled),
         Err(err) if is_openpgp_stale_apdu_error(&err) => {
@@ -220,7 +208,6 @@ fn execute_checked<S: OpenPgpOps + ?Sized>(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn sign_raw_in_session(
     ops: &mut (impl OpenPgpOps + ?Sized),
     slot: KeyCrt,
@@ -228,8 +215,7 @@ pub(super) fn sign_raw_in_session(
     expected_serial: Serial,
     data: &[u8],
     pin_provider: &dyn PinProvider,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     let pw_ref = match slot {
         KeyCrt::Sign => PW1_SIGN,
@@ -247,8 +233,7 @@ pub(super) fn sign_raw_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        prompt_desc,
-        prompt_env,
+        prompt,
         |s| match slot {
             KeyCrt::Sign => s.sign(data),
             KeyCrt::Auth => s.internal_authenticate(data),
@@ -263,8 +248,7 @@ pub(super) fn decrypt_rsa_in_session(
     expected_serial: Serial,
     cryptogram: &[u8],
     pin_provider: &dyn PinProvider,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     execute_checked(
         ops,
@@ -272,8 +256,7 @@ pub(super) fn decrypt_rsa_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        prompt_desc,
-        prompt_env,
+        prompt,
         |s| s.decrypt(cryptogram),
     )
 }
@@ -284,8 +267,7 @@ pub(super) fn decrypt_ecdh_in_session(
     expected_serial: Serial,
     ephemeral_point: &[u8],
     pin_provider: &dyn PinProvider,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     execute_checked(
         ops,
@@ -293,8 +275,7 @@ pub(super) fn decrypt_ecdh_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        prompt_desc,
-        prompt_env,
+        prompt,
         |s| s.decrypt_ecdh(ephemeral_point),
     )
 }
@@ -312,7 +293,7 @@ mod tests {
             test_support::{MockPinentry, PromptCall, serial},
         },
         pin_cache::MemoryCachedPinProvider,
-        pinentry::{DirectPinProvider, PinProvider, PinentryEnv},
+        pinentry::{DirectPinProvider, PinProvider, PinentryEnv, PromptContext},
     };
     use keyroost_openpgp::{
         AlgorithmAttributes, Curve, EccKind, KeyCrt, PW1_OTHER, PW1_SIGN, PublicKey,
@@ -457,8 +438,7 @@ mod tests {
             pw_ref,
             serial,
             pin_provider,
-            None,
-            None,
+            &PromptContext::default(),
             |s| match slot {
                 KeyCrt::Sign => s.sign(prepared),
                 KeyCrt::Auth => s.internal_authenticate(prepared),
@@ -802,8 +782,7 @@ mod tests {
             serial(77),
             b"challenge",
             &provider,
-            None,
-            None,
+            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(mismatch, CardOperationOutcome::NotFound);
@@ -823,8 +802,7 @@ mod tests {
             serial(77),
             b"challenge",
             &provider,
-            None,
-            None,
+            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(stale, CardOperationOutcome::NotFound);
@@ -839,8 +817,7 @@ mod tests {
             serial(77),
             b"challenge",
             &cancel_provider,
-            None,
-            None,
+            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(cancelled, CardOperationOutcome::UserCancelled);
@@ -862,8 +839,10 @@ mod tests {
             serial(42),
             b"rsa-cryptogram",
             &provider,
-            Some("Decrypt message"),
-            Some(&env),
+            &PromptContext {
+                description: Some("Decrypt message".to_owned()),
+                env: Some(env.clone()),
+            },
         )
         .unwrap();
 
@@ -898,8 +877,7 @@ mod tests {
                 serial(42),
                 b"ct",
                 &provider,
-                None,
-                None
+                &PromptContext::default()
             )
             .unwrap(),
             CardOperationOutcome::NotFound
@@ -919,8 +897,7 @@ mod tests {
                 serial(42),
                 b"ct",
                 &provider,
-                None,
-                None
+                &PromptContext::default()
             )
             .unwrap(),
             CardOperationOutcome::NotFound
@@ -935,8 +912,7 @@ mod tests {
                 serial(42),
                 b"ct",
                 &cancel_provider,
-                None,
-                None,
+                &PromptContext::default(),
             )
             .unwrap(),
             CardOperationOutcome::UserCancelled
@@ -958,8 +934,10 @@ mod tests {
             serial(77),
             &[0x40; 33],
             &provider,
-            Some("Decrypt ECDH"),
-            None,
+            &PromptContext {
+                description: Some("Decrypt ECDH".to_owned()),
+                env: None,
+            },
         )
         .unwrap();
 
@@ -986,8 +964,10 @@ mod tests {
             serial(77),
             &[0x41; 33],
             &provider,
-            Some("Decrypt ECDH"),
-            None,
+            &PromptContext {
+                description: Some("Decrypt ECDH".to_owned()),
+                env: None,
+            },
         )
         .unwrap();
         assert_eq!(outcome2, CardOperationOutcome::Completed(vec![0x66; 32]));

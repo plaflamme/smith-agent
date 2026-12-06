@@ -17,7 +17,7 @@ use smith_core::{
     assuan::{GPG_ERR_INV_DATA, GPG_ERR_UNKNOWN_COMMAND},
     card::OpenPgpCard,
     idle::ActivityListener,
-    pinentry::{PinProvider, PinentryEnv},
+    pinentry::{PinProvider, PinentryEnv, PromptContext},
 };
 
 use crate::{
@@ -210,18 +210,17 @@ impl ConnectionState {
         self.key_desc = None;
     }
 
-    pub(super) fn pinentry_env_opt(&self) -> Option<&PinentryEnv> {
+    pub(super) fn prompt_context(&self) -> PromptContext {
         let env = &self.pinentry_env;
-        if env.ttyname.is_some()
+        let has_env = env.ttyname.is_some()
             || env.ttytype.is_some()
             || env.display.is_some()
             || env.xauthority.is_some()
             || env.lc_ctype.is_some()
-            || env.lc_messages.is_some()
-        {
-            Some(env)
-        } else {
-            None
+            || env.lc_messages.is_some();
+        PromptContext {
+            description: self.key_desc.clone(),
+            env: has_env.then(|| env.clone()),
         }
     }
 }
