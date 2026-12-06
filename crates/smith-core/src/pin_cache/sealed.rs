@@ -134,7 +134,7 @@ impl LockedPrekey {
     /// Allocates a new 16 KiB prekey buffer and fills it with OS CSPRNG bytes.
     pub(super) fn generate() -> Result<Self, getrandom::Error> {
         let mut backing = PrekeyBacking::allocate();
-        getrandom::getrandom(backing.as_mut_slice())?;
+        getrandom::fill(backing.as_mut_slice())?;
         Ok(Self { backing })
     }
 
@@ -223,7 +223,7 @@ impl SealedPin {
         let pin_len = u16::try_from(pin.len()).map_err(|_| SealError::PinTooLong(pin.len()))?;
 
         let mut nonce_bytes = Zeroizing::new([0u8; NONCE_LEN]);
-        getrandom::getrandom(nonce_bytes.as_mut()).map_err(SealError::Random)?;
+        getrandom::fill(nonce_bytes.as_mut()).map_err(SealError::Random)?;
 
         let key = prekey.derive_key();
         let cipher = Aes256Gcm::new_from_slice(key.as_slice()).map_err(|_| SealError::Cipher)?;

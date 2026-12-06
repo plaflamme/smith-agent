@@ -9,8 +9,8 @@ default = []
 test-support = []
 
 [dependencies]
-aes-gcm = { version = "0.10", features = ["zeroize"] }
-getrandom = { version = "0.2", features = ["std"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+getrandom = { version = "0.4", features = ["std"] }
 keyroost-openpgp = { version = "0.14.0" }
 keyroost-piv = { version = "0.14.0" }
 keyroost-transport = { version = "0.14.0" }
