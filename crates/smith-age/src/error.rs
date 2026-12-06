@@ -15,6 +15,8 @@ pub enum AgeError {
     InvalidStanza(String),
     /// Invalid or non-P-256 X.509 certificate in a PIV slot.
     InvalidCertificate(String),
+    /// Malformed C2SP `piv-data` or Cardholder Iris Images (`0x5fc121`) object.
+    InvalidPivData(String),
     /// The stanza's 4-byte `p256tagv2` tag did not match the candidate identity.
     TagMismatch,
     /// HPKE / ECDH / AEAD cryptographic failure.
@@ -33,6 +35,7 @@ impl fmt::Display for AgeError {
             Self::InvalidRecipient(msg) => write!(f, "invalid recipient: {msg}"),
             Self::InvalidStanza(msg) => write!(f, "invalid p256tagv2 stanza: {msg}"),
             Self::InvalidCertificate(msg) => write!(f, "invalid PIV certificate: {msg}"),
+            Self::InvalidPivData(msg) => write!(f, "invalid PIV data object: {msg}"),
             Self::TagMismatch => write!(f, "p256tagv2 tag mismatch"),
             Self::Crypto(msg) => write!(f, "cryptographic error: {msg}"),
             Self::UserCancelled => write!(f, "PIN entry cancelled by user"),
