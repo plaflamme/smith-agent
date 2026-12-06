@@ -13,7 +13,7 @@ use smith_core::{
 };
 
 use crate::{
-    GpgCardBackend,
+    backend::GpgCardBackend,
     keygrip::compute_keygrip,
     server::{
         GPG_OPENPGP_SLOTS, ServerContext, map_card_error, send_data_bytes, send_err, split_command,
@@ -620,12 +620,11 @@ mod tests {
             GPG_ERR_UNKNOWN_COMMAND, gpg_err_make, percent_decode,
         },
         card::{OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
-        idle::IdleTracker,
         pinentry::{DirectPinProvider, SystemPinentry},
     };
 
     use crate::{
-        GpgKeyCache,
+        backend::GpgKeyCache,
         keygrip::{Keygrip, compute_keygrip},
         server::{DEFAULT_AGENT_VERSION, serve_connection},
         sexp::Sexp,
@@ -787,7 +786,6 @@ mod tests {
             let _ = serve_connection(
                 server_stream,
                 card,
-                IdleTracker::new(),
                 Arc::new(DirectPinProvider::new(SystemPinentry::default())),
                 GpgKeyCache::new(),
                 None,

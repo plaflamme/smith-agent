@@ -5,12 +5,11 @@ use std::time::Duration;
 use smith_core::{
     AgentContext, ConnectionMode, PinCacheStrategy, ProtocolAgent,
     card::{self, OpenPgpCard, PivCard, PivSlot, Serial},
-    idle::{AbortOnDrop, IdleTracker, run_idle_disconnect_loop, run_with_idle_exit},
+    idle::{AbortOnDrop, ActivityListener, IdleTracker, run_with_idle, run_with_idle_once},
     pin_cache, pinentry,
 };
 use tokio::net::UnixListener;
 use tokio::task::JoinSet;
-use tracing::debug;
 
 use crate::protocol::{DEFAULT_GPG_VERSION, Protocol};
 
@@ -46,7 +45,7 @@ pub struct AgentOptions {
     pub pinentry_binary: Option<String>,
     pub connection_mode: ConnectionMode,
     pub idle_timeout: Option<Duration>,
-    pub exit_on_idle: bool,
+    pub return_on_idle: bool,
     pub pin_cache: PinCacheStrategy,
     pub gpg_version: Option<String>,
 }
@@ -69,7 +68,7 @@ async fn disconnect_all(
 }
 
 async fn serve_protocols(
-    servers: Vec<(UnixListener, Arc<dyn ProtocolAgent>)>,
+    servers: Vec<(ActivityListener, Arc<dyn ProtocolAgent>)>,
 ) -> Result<(), std::io::Error> {
     if servers.is_empty() {
         return Err(std::io::Error::new(
@@ -95,48 +94,37 @@ async fn serve_protocols(
 }
 
 async fn run_with_idle_management(
-    servers: Vec<(UnixListener, Arc<dyn ProtocolAgent>)>,
+    servers: Vec<(ActivityListener, Arc<dyn ProtocolAgent>)>,
     pin_provider: Arc<dyn pinentry::PinProvider>,
     idle_tracker: IdleTracker,
     active_timeout: Option<Duration>,
-    exit_on_idle: bool,
+    return_on_idle: bool,
 ) -> Result<(), std::io::Error> {
-    let agents: Arc<[Arc<dyn ProtocolAgent>]> =
-        servers.iter().map(|(_, agent)| Arc::clone(agent)).collect();
-
     let Some(timeout) = active_timeout else {
         return serve_protocols(servers).await;
     };
 
-    if exit_on_idle {
-        let server = serve_protocols(servers);
-        return run_with_idle_exit(server, &idle_tracker, timeout, move || async move {
-            disconnect_all(&agents, pin_provider.as_ref()).await;
-        })
-        .await;
+    let agents: Arc<[Arc<dyn ProtocolAgent>]> =
+        servers.iter().map(|(_, agent)| Arc::clone(agent)).collect();
+    if return_on_idle {
+        let result = run_with_idle_once(serve_protocols(servers), &idle_tracker, timeout).await;
+        disconnect_all(&agents, pin_provider.as_ref()).await;
+        return result;
     }
 
-    let idle_agents = Arc::clone(&agents);
-    let idle_pin_provider = Arc::clone(&pin_provider);
-    let _idle_guard = AbortOnDrop(tokio::spawn(run_idle_disconnect_loop(
-        idle_tracker,
+    run_with_idle(
+        serve_protocols(servers),
+        &idle_tracker,
         timeout,
         move || {
-            let idle_agents = Arc::clone(&idle_agents);
-            let idle_pin_provider = Arc::clone(&idle_pin_provider);
+            let agents = Arc::clone(&agents);
+            let pin_provider = Arc::clone(&pin_provider);
             async move {
-                debug!(
-                    ?timeout,
-                    "idle timeout elapsed; disconnecting persistent session"
-                );
-                disconnect_all(&idle_agents, idle_pin_provider.as_ref()).await;
+                disconnect_all(&agents, pin_provider.as_ref()).await;
             }
         },
-    )));
-
-    let result = serve_protocols(servers).await;
-    disconnect_all(&agents, pin_provider.as_ref()).await;
-    result
+    )
+    .await
 }
 
 pub async fn run(
@@ -156,7 +144,7 @@ pub async fn run(
         pinentry_binary,
         connection_mode,
         idle_timeout,
-        exit_on_idle,
+        return_on_idle,
         pin_cache,
         gpg_version,
     } = options;
@@ -193,7 +181,6 @@ pub async fn run(
             OpenPgpCard::new(filter, Arc::clone(&pin_provider), connection_mode)
         }),
         pin_provider: Arc::clone(&pin_provider),
-        idle_tracker: idle_tracker.clone(),
         gpg_version: gpg_version.unwrap_or_else(|| DEFAULT_GPG_VERSION.to_owned()),
     };
 
@@ -201,7 +188,7 @@ pub async fn run(
     for (protocol, listener) in listeners {
         let socket_name = listener_socket_name(&listener);
         let agent = protocol.build(&ctx, socket_name)?;
-        servers.push((listener, agent));
+        servers.push((ActivityListener::new(listener, idle_tracker.clone()), agent));
     }
 
     let active_timeout = if connection_mode == ConnectionMode::Persistent {
@@ -215,7 +202,7 @@ pub async fn run(
         pin_provider,
         idle_tracker,
         active_timeout,
-        exit_on_idle,
+        return_on_idle,
     )
     .await
 }

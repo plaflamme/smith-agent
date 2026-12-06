@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let exit_on_idle = activated.is_some();
+    let return_on_idle = activated.is_some();
     let listeners = match activated {
         Some(listeners) => listeners,
         None => activation::bind_sockets(cli_sockets)?,
@@ -108,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pinentry_binary: opts.pinentry,
         connection_mode: resolved.connection_mode,
         idle_timeout: (!opts.idle_timeout.is_zero()).then_some(opts.idle_timeout),
-        exit_on_idle,
+        return_on_idle,
         pin_cache: pin_cache_strategy,
         gpg_version: opts.gpg_version,
     };

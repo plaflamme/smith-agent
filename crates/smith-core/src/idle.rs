@@ -1,10 +1,15 @@
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener, UnixStream, unix::SocketAddr};
 use tokio::sync::Notify;
-use tracing::info;
+use tracing::{debug, info};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct IdleTracker {
     activity: Arc<Notify>,
 }
@@ -26,6 +31,153 @@ impl IdleTracker {
     }
 }
 
+/// A [`UnixListener`] wrapper that records activity on an [`IdleTracker`] whenever a
+/// connection is accepted or non-empty data is read from or written to it.
+#[derive(Debug)]
+pub struct ActivityListener {
+    listener: UnixListener,
+    tracker: IdleTracker,
+}
+
+impl ActivityListener {
+    /// Wrap `listener` so accepted connections report I/O activity to `tracker`.
+    #[must_use]
+    pub const fn new(listener: UnixListener, tracker: IdleTracker) -> Self {
+        Self { listener, tracker }
+    }
+
+    /// Accept a new Unix-domain connection and record activity.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised by [`UnixListener::accept`].
+    pub async fn accept(&self) -> io::Result<(ActivityStream, SocketAddr)> {
+        let (stream, addr) = self.listener.accept().await?;
+        self.tracker.record_activity();
+        Ok((ActivityStream::new(stream, self.tracker.clone()), addr))
+    }
+}
+
+/// A [`UnixStream`] wrapper that records activity on an [`IdleTracker`] on non-empty reads and writes.
+#[derive(Debug)]
+pub struct ActivityStream {
+    stream: UnixStream,
+    tracker: IdleTracker,
+}
+
+impl ActivityStream {
+    /// Wrap `stream` so non-empty reads and writes report activity to `tracker`.
+    #[must_use]
+    pub const fn new(stream: UnixStream, tracker: IdleTracker) -> Self {
+        Self { stream, tracker }
+    }
+
+    /// Convert into a blocking [`StdActivityStream`] that continues recording activity.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised by [`UnixStream::into_std`].
+    pub fn into_std(self) -> io::Result<StdActivityStream> {
+        Ok(StdActivityStream {
+            stream: self.stream.into_std()?,
+            tracker: self.tracker,
+        })
+    }
+}
+
+/// Blocking [`std::os::unix::net::UnixStream`] wrapper produced by [`ActivityStream::into_std`]
+/// that records activity on an [`IdleTracker`] on non-empty reads and writes.
+#[derive(Debug)]
+pub struct StdActivityStream {
+    stream: std::os::unix::net::UnixStream,
+    tracker: IdleTracker,
+}
+
+impl StdActivityStream {
+    /// Moves this stream into or out of nonblocking mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised by [`std::os::unix::net::UnixStream::set_nonblocking`].
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.stream.set_nonblocking(nonblocking)
+    }
+
+    /// Shuts down the read, write, or both halves of this connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised by [`std::os::unix::net::UnixStream::shutdown`].
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.stream.shutdown(how)
+    }
+}
+
+impl io::Read for &StdActivityStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = (&self.stream).read(buf)?;
+        if n > 0 {
+            self.tracker.record_activity();
+        }
+        Ok(n)
+    }
+}
+
+impl io::Write for &StdActivityStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = (&self.stream).write(buf)?;
+        if n > 0 {
+            self.tracker.record_activity();
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&self.stream).flush()
+    }
+}
+
+impl AsyncRead for ActivityStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.tracker.record_activity();
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for ActivityStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            this.tracker.record_activity();
+        }
+        poll
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 pub struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -34,7 +186,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-pub async fn wait_for_idle_exit(tracker: &IdleTracker, timeout: Duration) {
+async fn wait_for_idle(tracker: &IdleTracker, timeout: Duration) {
     loop {
         tokio::select! {
             biased;
@@ -44,62 +196,72 @@ pub async fn wait_for_idle_exit(tracker: &IdleTracker, timeout: Duration) {
     }
 }
 
-pub async fn run_idle_disconnect_loop<F, Fut>(
-    tracker: IdleTracker,
-    timeout: Duration,
-    mut on_idle: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ()>,
-{
-    loop {
-        tracker.wait_for_activity().await;
-
-        loop {
-            tokio::select! {
-                biased;
-                () = tracker.wait_for_activity() => {}
-                () = tokio::time::sleep(timeout) => {
-                    on_idle().await;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Run `server` until it finishes or the idle timeout elapses, running `on_idle` on shutdown.
+/// Run `server` until it finishes or `timeout` elapses without activity.
 ///
 /// # Errors
 ///
 /// Returns any I/O error raised by `server`.
-pub async fn run_with_idle_exit<Fut, F, IdleFut>(
+pub async fn run_with_idle_once<Fut>(
     server: Fut,
     tracker: &IdleTracker,
     timeout: Duration,
-    on_idle: F,
-) -> Result<(), std::io::Error>
+) -> io::Result<()>
 where
-    Fut: Future<Output = Result<(), std::io::Error>>,
-    F: FnOnce() -> IdleFut,
-    IdleFut: Future<Output = ()>,
+    Fut: Future<Output = io::Result<()>>,
 {
     tokio::select! {
-        result = server => {
-            on_idle().await;
-            result
-        }
-        () = wait_for_idle_exit(tracker, timeout) => {
-            info!(?timeout, "idle timeout elapsed; disconnecting and exiting");
-            on_idle().await;
+        result = server => result,
+        () = wait_for_idle(tracker, timeout) => {
+            info!(?timeout, "idle timeout elapsed; returning");
             Ok(())
+        }
+    }
+}
+
+/// Run `server` until it finishes, invoking `on_idle` each time `timeout` elapses after activity
+/// (and once when `server` finishes).
+///
+/// # Errors
+///
+/// Returns any I/O error raised by `server`.
+pub async fn run_with_idle<Fut, F, IdleFut>(
+    server: Fut,
+    tracker: &IdleTracker,
+    timeout: Duration,
+    mut on_idle: F,
+) -> io::Result<()>
+where
+    Fut: Future<Output = io::Result<()>>,
+    F: FnMut() -> IdleFut,
+    IdleFut: Future<Output = ()>,
+{
+    tokio::pin!(server);
+    loop {
+        tokio::select! {
+            result = &mut server => {
+                on_idle().await;
+                return result;
+            }
+            () = tracker.wait_for_activity() => {}
+        }
+
+        tokio::select! {
+            result = &mut server => {
+                on_idle().await;
+                return result;
+            }
+            () = wait_for_idle(tracker, timeout) => {
+                debug!(?timeout, "idle timeout elapsed; disconnecting persistent session");
+                on_idle().await;
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AbortOnDrop, IdleTracker, run_idle_disconnect_loop, run_with_idle_exit};
+    use super::{AbortOnDrop, IdleTracker, run_with_idle, run_with_idle_once};
+    use std::io;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -107,21 +269,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[tokio::test]
-    async fn standalone_idle_loop_disconnects_once_and_rearms_after_activity() {
+    async fn run_with_idle_disconnects_once_and_rearms_after_activity() {
         let tracker = IdleTracker::new();
         let disconnects = Arc::new(AtomicUsize::new(0));
         let disconnects_clone = Arc::clone(&disconnects);
+        let task_tracker = tracker.clone();
 
-        let _guard = AbortOnDrop(tokio::spawn(run_idle_disconnect_loop(
-            tracker.clone(),
-            Duration::from_millis(60),
-            move || {
-                let disconnects_clone = Arc::clone(&disconnects_clone);
-                async move {
-                    disconnects_clone.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )));
+        let _guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = run_with_idle(
+                std::future::pending::<io::Result<()>>(),
+                &task_tracker,
+                Duration::from_millis(60),
+                move || {
+                    let disconnects_clone = Arc::clone(&disconnects_clone);
+                    async move {
+                        disconnects_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await;
+        }));
 
         // No activity yet: idle disconnect must not fire.
         tokio::time::sleep(Duration::from_millis(90)).await;
@@ -149,10 +316,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socket_activated_idle_exit_resets_on_activity_and_disconnects() {
+    async fn run_with_idle_once_returns_after_timeout_reset_by_activity() {
         let tracker = IdleTracker::new();
-        let disconnects = Arc::new(AtomicUsize::new(0));
-        let disconnects_clone = Arc::clone(&disconnects);
 
         let activity_tracker = tracker.clone();
         tokio::spawn(async move {
@@ -161,13 +326,10 @@ mod tests {
         });
 
         let start = Instant::now();
-        let result = run_with_idle_exit(
-            std::future::pending::<Result<(), std::io::Error>>(),
+        let result = run_with_idle_once(
+            std::future::pending::<io::Result<()>>(),
             &tracker,
             Duration::from_millis(70),
-            move || async move {
-                disconnects_clone.fetch_add(1, Ordering::SeqCst);
-            },
         )
         .await;
 
@@ -177,6 +339,46 @@ mod tests {
             "expected activity at 35ms to extend idle deadline, elapsed: {:?}",
             start.elapsed()
         );
-        assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn activity_stream_records_non_empty_reads_and_writes_but_not_eof() {
+        use super::ActivityStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+
+        let tracker = IdleTracker::new();
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut stream = ActivityStream::new(a, tracker.clone());
+
+        // Write from tracked stream records activity.
+        let waiter = tracker.wait_for_activity();
+        tokio::pin!(waiter);
+        stream.write_all(b"hi").await.unwrap();
+        let mut peer_buf = [0_u8; 2];
+        b.read_exact(&mut peer_buf).await.unwrap();
+        assert_eq!(&peer_buf, b"hi");
+        tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+            .await
+            .expect("write should record activity");
+
+        // Non-empty read on tracked stream records activity.
+        b.write_all(b"ok").await.unwrap();
+        let mut buf = [0_u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        tokio::time::timeout(Duration::from_millis(50), tracker.wait_for_activity())
+            .await
+            .expect("non-empty read should record activity");
+
+        // EOF (0-byte read) does not record activity.
+        drop(b);
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), tracker.wait_for_activity())
+                .await
+                .is_err(),
+            "EOF should not record activity"
+        );
     }
 }

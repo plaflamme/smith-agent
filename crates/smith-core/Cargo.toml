@@ -36,6 +36,7 @@ p256 = "0.14"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 ed25519-dalek = { version = "3", features = ["alloc", "pkcs8", "rand_core"] }
 tokio = { version = "1", default-features = false, features = [
+    "io-util",
     "macros",
     "rt-multi-thread",
 ] }
