@@ -102,13 +102,15 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
         );
 
         let enc_bytes = encapped_key.to_bytes();
-        let prompt_desc = sk_recip.stub.pin_prompt_description();
+        let prompt = smith_core::pinentry::PromptContext {
+            description: Some(sk_recip.stub.pin_prompt_description()),
+            env: None,
+        };
         let dh = match sk_recip.rt.block_on(sk_recip.backend.key_agree(
             sk_recip.stub.serial,
             sk_recip.stub.slot,
             enc_bytes.as_slice(),
-            Some(&prompt_desc),
-            None,
+            &prompt,
         )) {
             Ok(CardOperationOutcome::Completed(dh)) => dh,
             Ok(CardOperationOutcome::UserCancelled) => {
@@ -170,7 +172,6 @@ mod tests {
     use smith_core::{
         BoxFuture,
         card::{PivCertificateInfo, PivSlot as Slot, Serial},
-        pinentry::PinentryEnv,
     };
     use zeroize::Zeroizing;
 
@@ -223,12 +224,11 @@ mod tests {
             _serial: Serial,
             _slot: Slot,
             peer_public_key: &[u8],
-            prompt_desc: Option<&str>,
-            _prompt_env: Option<&PinentryEnv>,
+            prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
         {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_prompt_desc.lock().unwrap() = prompt_desc.map(ToOwned::to_owned);
+            *self.last_prompt_desc.lock().unwrap() = prompt.description.clone();
             let peer = peer_public_key.to_vec();
             let outcome = self.outcome;
             let scalar = self.secret_key.to_nonzero_scalar();

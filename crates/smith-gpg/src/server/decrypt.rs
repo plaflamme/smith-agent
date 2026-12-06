@@ -8,7 +8,7 @@ use smith_core::{
     Error,
     assuan::{GPG_ERR_CANCELED, GPG_ERR_INV_DATA, GPG_ERR_NO_SECKEY},
     card::{CardOperationOutcome, Serial},
-    pinentry::PinentryEnv,
+    pinentry::PromptContext,
 };
 
 use super::{
@@ -105,18 +105,10 @@ where
         "resolved key for PKDECRYPT"
     );
 
-    let prompt_desc = state.key_desc.as_deref();
-    let prompt_env = state.pinentry_env_opt();
+    let prompt = state.prompt_context();
 
     let (attrs, outcome) = match execute_decrypt(
-        &ctx.card,
-        ctx,
-        keygrip,
-        &cached,
-        from_cache,
-        &enc_val,
-        prompt_desc,
-        prompt_env,
+        &ctx.card, ctx, keygrip, &cached, from_cache, &enc_val, &prompt,
     )
     .await
     {
@@ -174,7 +166,6 @@ async fn respond_pkdecrypt_outcome<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn execute_decrypt<C: GpgCardBackend>(
     card: &C,
     ctx: &ServerContext<C>,
@@ -182,19 +173,10 @@ async fn execute_decrypt<C: GpgCardBackend>(
     cached: &GpgCachedKey,
     from_cache: bool,
     enc_val: &EncVal,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
 ) -> Result<(AlgorithmAttributes, CardOperationOutcome<Vec<u8>>), (u32, String)> {
     let expected_serial = cached.serial;
-    let first_attempt = run_decrypt_op(
-        card,
-        cached.attrs,
-        expected_serial,
-        enc_val,
-        prompt_desc,
-        prompt_env,
-    )
-    .await;
+    let first_attempt = run_decrypt_op(card, cached.attrs, expected_serial, enc_val, prompt).await;
 
     let should_rescan = from_cache
         && (matches!(&first_attempt, Ok(CardOperationOutcome::NotFound))
@@ -213,16 +195,9 @@ async fn execute_decrypt<C: GpgCardBackend>(
         return Ok((cached.attrs, CardOperationOutcome::NotFound));
     };
 
-    let outcome = run_decrypt_op(
-        card,
-        fresh.attrs,
-        fresh.serial,
-        enc_val,
-        prompt_desc,
-        prompt_env,
-    )
-    .await
-    .map_err(DecryptOpError::into_assuan)?;
+    let outcome = run_decrypt_op(card, fresh.attrs, fresh.serial, enc_val, prompt)
+        .await
+        .map_err(DecryptOpError::into_assuan)?;
     Ok((fresh.attrs, outcome))
 }
 
@@ -245,8 +220,7 @@ async fn run_decrypt_op<C: GpgCardBackend>(
     attrs: AlgorithmAttributes,
     expected_serial: Serial,
     enc_val: &EncVal,
-    prompt_desc: Option<&str>,
-    prompt_env: Option<&PinentryEnv>,
+    prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Vec<u8>>, DecryptOpError> {
     match (enc_val, attrs) {
         (EncVal::Rsa { a }, AlgorithmAttributes::Rsa(rsa)) => {
@@ -258,7 +232,7 @@ async fn run_decrypt_op<C: GpgCardBackend>(
                 ciphertext_len = cryptogram.len(),
                 "calling card decrypt_rsa"
             );
-            card.decrypt_rsa(expected_serial, &cryptogram, prompt_desc, prompt_env)
+            card.decrypt_rsa(expected_serial, &cryptogram, prompt)
                 .await
                 .map_err(DecryptOpError::Card)
         }
@@ -284,7 +258,7 @@ async fn run_decrypt_op<C: GpgCardBackend>(
                 point_len = point.len(),
                 "calling card decrypt_ecdh"
             );
-            card.decrypt_ecdh(expected_serial, point, prompt_desc, prompt_env)
+            card.decrypt_ecdh(expected_serial, point, prompt)
                 .await
                 .map_err(DecryptOpError::Card)
         }

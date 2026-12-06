@@ -56,12 +56,18 @@ pub struct PinentryEnv {
     pub lc_messages: Option<String>,
 }
 
+/// Optional client-supplied context (description and environment) for PIN prompts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptContext {
+    pub description: Option<String>,
+    pub env: Option<PinentryEnv>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PinPromptOptions<'a> {
     pub allow_external_cache: bool,
     pub error: Option<&'a str>,
-    pub description: Option<&'a str>,
-    pub env: Option<&'a PinentryEnv>,
+    pub context: Option<&'a PromptContext>,
 }
 
 pub trait Pinentry {
@@ -83,8 +89,7 @@ pub struct PinRequest<'a> {
     pub applet: Applet,
     pub serial: Serial,
     pub allow_cache: bool,
-    pub description: Option<&'a str>,
-    pub env: Option<&'a PinentryEnv>,
+    pub context: Option<&'a PromptContext>,
 }
 
 #[derive(Debug)]
@@ -136,8 +141,7 @@ impl<P: Pinentry + Send + Sync> PinProvider for DirectPinProvider<P> {
             PinPromptOptions {
                 allow_external_cache: false,
                 error: None,
-                description: request.description,
-                env: request.env,
+                context: request.context,
             },
         )?
         else {
@@ -180,8 +184,7 @@ impl<P: Pinentry + Send + Sync> PinProvider for ExternalCachedPinProvider<P> {
             PinPromptOptions {
                 allow_external_cache: use_external_cache,
                 error: None,
-                description: request.description,
-                env: request.env,
+                context: request.context,
             },
         )?
         else {
@@ -202,8 +205,7 @@ impl<P: Pinentry + Send + Sync> PinProvider for ExternalCachedPinProvider<P> {
                     PinPromptOptions {
                         allow_external_cache: false,
                         error: Some("Incorrect PIN"),
-                        description: request.description,
-                        env: request.env,
+                        context: request.context,
                     },
                 )?
                 else {
@@ -402,7 +404,7 @@ fn interact_assuan(
     }
 
     let result = (|| {
-        if let Some(env) = options.env {
+        if let Some(env) = options.context.and_then(|ctx| ctx.env.as_ref()) {
             for (key, value) in [
                 ("ttyname", env.ttyname.as_deref()),
                 ("ttytype", env.ttytype.as_deref()),
@@ -424,7 +426,7 @@ fn interact_assuan(
         }
 
         let formatted_serial = applet.format_serial(serial);
-        let description = match options.description {
+        let description = match options.context.and_then(|ctx| ctx.description.as_deref()) {
             Some(desc) => Cow::Borrowed(desc),
             None => Cow::Owned(format!("Please unlock {applet} card {formatted_serial}")),
         };
@@ -499,7 +501,7 @@ mod tests {
 
     use secrecy::ExposeSecret;
 
-    use super::{Applet, PinPromptOptions, PinentryEnv, interact_assuan};
+    use super::{Applet, PinPromptOptions, PinentryEnv, PromptContext, interact_assuan};
 
     fn run_assuan_with_options(
         server_responses: &str,
@@ -709,13 +711,17 @@ mod tests {
             "OK closing connection\n",
         );
 
+        let ctx = PromptContext {
+            description: Some("Sign commit\n100% verified".to_owned()),
+            env: None,
+        };
         let (res, commands) = run_assuan_with_options(
             responses,
             Applet::OpenPgp,
             42,
             false,
             PinPromptOptions {
-                description: Some("Sign commit\n100% verified"),
+                context: Some(&ctx),
                 ..Default::default()
             },
         );
@@ -757,13 +763,17 @@ mod tests {
             lc_messages: Some("C".to_owned()),
         };
 
+        let ctx = PromptContext {
+            description: None,
+            env: Some(env),
+        };
         let (res, commands) = run_assuan_with_options(
             responses,
             Applet::Piv,
             99,
             false,
             PinPromptOptions {
-                env: Some(&env),
+                context: Some(&ctx),
                 ..Default::default()
             },
         );
@@ -804,13 +814,17 @@ mod tests {
             ..Default::default()
         };
 
+        let ctx = PromptContext {
+            description: None,
+            env: Some(env),
+        };
         let (res, commands) = run_assuan_with_options(
             responses,
             Applet::Piv,
             7,
             false,
             PinPromptOptions {
-                env: Some(&env),
+                context: Some(&ctx),
                 ..Default::default()
             },
         );
@@ -868,8 +882,8 @@ mod tests {
                 serial,
                 allow_external_cache: options.allow_external_cache,
                 error: options.error.map(ToOwned::to_owned),
-                description: options.description.map(ToOwned::to_owned),
-                env: options.env.cloned(),
+                description: options.context.and_then(|ctx| ctx.description.clone()),
+                env: options.context.and_then(|ctx| ctx.env.clone()),
             });
             let pin = self.responses.lock().unwrap().pop_front().flatten();
             Ok(pin.map(|value| super::SecretBox::from(Box::<str>::from(value))))
@@ -887,6 +901,10 @@ mod tests {
         let provider =
             DirectPinProvider::new(StubPinentry::new([Some("123456"), Some("wrong"), None]));
 
+        let ctx = PromptContext {
+            description: Some("Sign".to_owned()),
+            env: Some(env.clone()),
+        };
         let mut seen = Vec::new();
         let accepted = provider
             .verify_pin(
@@ -894,8 +912,7 @@ mod tests {
                     applet: Applet::Piv,
                     serial: crate::card::Serial::new(42).unwrap(),
                     allow_cache: true,
-                    description: Some("Sign"),
-                    env: Some(&env),
+                    context: Some(&ctx),
                 },
                 &mut |pin| {
                     seen.push(pin.to_vec());
@@ -924,8 +941,7 @@ mod tests {
                     applet: Applet::OpenPgp,
                     serial: crate::card::Serial::new(99).unwrap(),
                     allow_cache: true,
-                    description: None,
-                    env: None,
+                    context: None,
                 },
                 &mut |_| {
                     Ok(PinVerifyResult::Rejected(crate::Error::Card(
@@ -945,8 +961,7 @@ mod tests {
                     applet: Applet::Piv,
                     serial: crate::card::Serial::new(1).unwrap(),
                     allow_cache: false,
-                    description: None,
-                    env: None,
+                    context: None,
                 },
                 &mut |_| {
                     verify_called = true;
@@ -966,14 +981,17 @@ mod tests {
             ExternalCachedPinProvider::new(StubPinentry::new([Some("stale"), Some("123456")]));
 
         let mut verified = Vec::new();
+        let ctx = PromptContext {
+            description: Some("Unlock".to_owned()),
+            env: None,
+        };
         let ok = provider
             .verify_pin(
                 PinRequest {
                     applet: Applet::Piv,
                     serial: crate::card::Serial::new(7).unwrap(),
                     allow_cache: true,
-                    description: Some("Unlock"),
-                    env: None,
+                    context: Some(&ctx),
                 },
                 &mut |pin| {
                     verified.push(pin.to_vec());
@@ -1025,8 +1043,7 @@ mod tests {
                     applet: Applet::OpenPgp,
                     serial: crate::card::Serial::new(11).unwrap(),
                     allow_cache: true,
-                    description: None,
-                    env: None,
+                    context: None,
                 },
                 &mut |_| {
                     Ok(PinVerifyResult::Rejected(crate::Error::Card(
@@ -1047,8 +1064,7 @@ mod tests {
                     applet: Applet::OpenPgp,
                     serial: crate::card::Serial::new(11).unwrap(),
                     allow_cache: true,
-                    description: None,
-                    env: None,
+                    context: None,
                 },
                 &mut |_| Err(crate::Error::Card("blocked".into())),
             )
@@ -1065,8 +1081,7 @@ mod tests {
                     applet: Applet::Piv,
                     serial: crate::card::Serial::new(11).unwrap(),
                     allow_cache: false,
-                    description: None,
-                    env: None,
+                    context: None,
                 },
                 &mut |_| {
                     Ok(PinVerifyResult::Rejected(crate::Error::Card(

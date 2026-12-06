@@ -71,7 +71,13 @@ impl SshApplet for PivCard {
             return Ok(CardOperationOutcome::NotFound);
         };
         match self
-            .sign_raw(meta.slot, meta.key_alg, meta.serial, &prepared, None, None)
+            .sign_raw(
+                meta.slot,
+                meta.key_alg,
+                meta.serial,
+                &prepared,
+                &smith_core::pinentry::PromptContext::default(),
+            )
             .await?
         {
             CardOperationOutcome::Completed(raw_sig) => {

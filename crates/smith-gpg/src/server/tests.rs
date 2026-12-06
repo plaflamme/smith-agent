@@ -485,11 +485,11 @@ async fn pksign_rsa_ecdsa_ed25519_and_inquire_data() {
     expected_rsa_in.extend_from_slice(&[0xAB; 32]);
     assert_eq!(calls[0].input, expected_rsa_in);
     assert_eq!(
-        calls[0].prompt_desc.as_deref(),
+        calls[0].prompt.description.as_deref(),
         Some("Sign commit\n100% ok+more")
     );
     assert_eq!(
-        calls[0].prompt_env,
+        calls[0].prompt.env,
         Some(PinentryEnv {
             ttyname: Some("/dev/pts/7".to_owned()),
             display: Some(":0".to_owned()),
@@ -934,9 +934,9 @@ async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
     assert_eq!(client.command("PKSIGN").await.2, "OK");
     let calls = card.sign_calls();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].prompt_desc, None);
+    assert_eq!(calls[0].prompt.description, None);
     assert_eq!(
-        calls[0].prompt_env,
+        calls[0].prompt.env,
         Some(PinentryEnv {
             ttyname: Some("/dev/pts/9".to_owned()),
             ..Default::default()
