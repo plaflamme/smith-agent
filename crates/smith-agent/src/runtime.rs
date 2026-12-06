@@ -149,9 +149,6 @@ pub async fn run(
             "at least one protocol listener must be provided",
         ));
     }
-    for protocol in listeners.keys() {
-        protocol.validate_options(&options)?;
-    }
 
     let AgentOptions {
         piv,

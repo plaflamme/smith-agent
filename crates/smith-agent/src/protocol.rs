@@ -8,8 +8,6 @@ use smith_ssh::{
     backend::{CachedSshBackend, SshBackend},
 };
 
-use crate::runtime::AgentOptions;
-
 /// Default GPG agent version reported for `GETINFO version` and `SCD GETINFO version`.
 pub const DEFAULT_GPG_VERSION: &str = smith_gpg::DEFAULT_AGENT_VERSION;
 
@@ -79,23 +77,6 @@ impl Protocol {
                 openpgp: false,
             },
         }
-    }
-
-    pub fn validate_options(self, options: &AgentOptions) -> Result<(), std::io::Error> {
-        let support = self.supported_applets();
-        if support.requires_piv() && options.piv.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} protocol requires PIV options", self.name()),
-            ));
-        }
-        if support.requires_openpgp() && options.openpgp.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} protocol requires OpenPGP options", self.name()),
-            ));
-        }
-        Ok(())
     }
 
     pub fn build(

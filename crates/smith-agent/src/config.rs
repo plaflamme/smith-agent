@@ -93,46 +93,53 @@ fn resolve_applets(
     let supports_openpgp = enabled
         .iter()
         .any(|proto| proto.supported_applets().openpgp);
-    let requires_piv_proto = enabled
+    let requires_piv = enabled
         .iter()
         .copied()
         .find(|proto| proto.supported_applets().requires_piv());
-    let requires_openpgp_proto = enabled
+    let requires_openpgp = enabled
         .iter()
         .copied()
         .find(|proto| proto.supported_applets().requires_openpgp());
 
+    if let Some(proto) = requires_piv {
+        if applet == AppletSelection::OpenPgp {
+            return Err(format!(
+                "{} protocol requires the PIV applet and cannot be used with --applet=openpgp.",
+                proto.name()
+            ));
+        }
+        if !presence.piv {
+            return Err(format!(
+                "{} protocol requires a PIV applet, but no PIV applet was found on the reader.",
+                proto.name()
+            ));
+        }
+    }
+    if let Some(proto) = requires_openpgp {
+        if applet == AppletSelection::Piv {
+            return Err(format!(
+                "{} protocol requires the OpenPGP applet and cannot be used with --applet=piv.",
+                proto.name()
+            ));
+        }
+        if !presence.openpgp {
+            return Err(format!(
+                "{} protocol requires an OpenPGP applet, but no OpenPGP applet was found on the reader.",
+                proto.name()
+            ));
+        }
+    }
+
     match applet {
-        AppletSelection::Piv => {
-            if let Some(proto) = requires_openpgp_proto {
-                return Err(format!(
-                    "{} protocol requires the OpenPGP applet and cannot be used with --applet=piv.",
-                    proto.name()
-                ));
-            }
-            if !presence.piv {
-                return Err(
-                    "PIV applet requested (--applet=piv), but no PIV applet was found on the reader."
-                        .to_owned(),
-                );
-            }
-            Ok((true, false))
-        }
-        AppletSelection::OpenPgp => {
-            if let Some(proto) = requires_piv_proto {
-                return Err(format!(
-                    "{} protocol requires the PIV applet and cannot be used with --applet=openpgp.",
-                    proto.name()
-                ));
-            }
-            if !presence.openpgp {
-                return Err(
-                    "OpenPGP applet requested (--applet=openpgp), but no OpenPGP applet was found on the reader."
-                        .to_owned(),
-                );
-            }
-            Ok((false, true))
-        }
+        AppletSelection::Piv => presence.piv.then_some((true, false)).ok_or_else(|| {
+            "PIV applet requested (--applet=piv), but no PIV applet was found on the reader."
+                .to_owned()
+        }),
+        AppletSelection::OpenPgp => presence.openpgp.then_some((false, true)).ok_or_else(|| {
+            "OpenPGP applet requested (--applet=openpgp), but no OpenPGP applet was found on the reader."
+                .to_owned()
+        }),
         AppletSelection::Both => match (presence.piv, presence.openpgp) {
             (true, true) => Ok((true, true)),
             (false, false) => Err(
@@ -149,23 +156,6 @@ fn resolve_applets(
             ),
         },
         AppletSelection::Auto => {
-            if let Some(proto) = requires_piv_proto
-                && !presence.piv
-            {
-                return Err(format!(
-                    "{} protocol requires a PIV applet, but no PIV applet was found on the reader.",
-                    proto.name()
-                ));
-            }
-            if let Some(proto) = requires_openpgp_proto
-                && !presence.openpgp
-            {
-                return Err(format!(
-                    "{} protocol requires an OpenPGP applet, but no OpenPGP applet was found on the reader.",
-                    proto.name()
-                ));
-            }
-
             let cand_piv = supports_piv && presence.piv;
             let cand_openpgp = supports_openpgp && presence.openpgp;
             if !cand_piv && !cand_openpgp {
@@ -174,12 +164,9 @@ fn resolve_applets(
 
             // Only probe keys when both applets are candidates and at least one is optional,
             // so we can stay in persistent mode when only one applet actually holds keys.
-            if cand_piv
-                && cand_openpgp
-                && (requires_piv_proto.is_none() || requires_openpgp_proto.is_none())
-            {
-                let use_piv = requires_piv_proto.is_some() || probe_piv_keys();
-                let use_openpgp = requires_openpgp_proto.is_some() || probe_openpgp_keys();
+            if cand_piv && cand_openpgp && (requires_piv.is_none() || requires_openpgp.is_none()) {
+                let use_piv = requires_piv.is_some() || probe_piv_keys();
+                let use_openpgp = requires_openpgp.is_some() || probe_openpgp_keys();
                 if use_piv || use_openpgp {
                     return Ok((use_piv, use_openpgp));
                 }
