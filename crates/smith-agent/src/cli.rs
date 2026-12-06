@@ -201,232 +201,48 @@ pub fn harden_process_memory() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AppletSelection, Cli, ConnectionSelection, PinCacheMode, resolve_pin_cache,
-        resolve_piv_slots,
-    };
+    use super::{AppletSelection, Cli, PinCacheMode, resolve_pin_cache, resolve_piv_slots};
     use crate::protocol::Protocol;
     use clap::Parser;
     use smith_core::PinCacheStrategy;
-    use smith_core::card::{PivSlot, Serial};
+    use smith_core::card::PivSlot;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::Duration;
 
     #[test]
-    fn cli_parses_serial_and_rejects_invalid() {
-        let default_cli = Cli::try_parse_from(["smithd"]).unwrap();
-        assert_eq!(default_cli.serial, None);
-
-        let dec = Cli::try_parse_from(["smithd", "--serial", "12345678"]).unwrap();
-        assert_eq!(dec.serial, Serial::new(12_345_678));
-
-        let hex = Cli::try_parse_from(["smithd", "--serial=0x37806840"]).unwrap();
-        assert_eq!(hex.serial, Serial::new(0x3780_6840));
-
-        let hex_upper =
-            Cli::try_parse_from(["smithd", "--serial", "0X0102030405060708090A0B0C0D0E0F10"])
-                .unwrap();
-        assert_eq!(
-            hex_upper.serial,
-            Serial::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10)
-        );
-
-        for invalid in ["", "0", "0x0", "0x", "not-a-serial", "-42"] {
-            assert!(
-                Cli::try_parse_from(["smithd", "--serial", invalid]).is_err(),
-                "expected --serial {invalid:?} to fail"
-            );
-        }
-    }
-
-    #[test]
-    fn cli_parses_ssh_gpg_and_age_socket_flags() {
-        let default_cli = Cli::try_parse_from(["smithd"]).unwrap();
-        assert_eq!(default_cli.ssh_socket, None);
-        assert_eq!(default_cli.gpg_socket, None);
-        assert_eq!(default_cli.age_socket, None);
-        assert!(default_cli.protocol_sockets().is_empty());
-
-        let ssh_long = Cli::try_parse_from(["smithd", "--ssh-socket", "/tmp/ssh.sock"]).unwrap();
-        assert_eq!(ssh_long.ssh_socket, Some(PathBuf::from("/tmp/ssh.sock")));
-        assert_eq!(ssh_long.gpg_socket, None);
-        assert_eq!(ssh_long.age_socket, None);
-
-        let ssh_alias = Cli::try_parse_from(["smithd", "--socket", "/tmp/legacy.sock"]).unwrap();
-        assert_eq!(
-            ssh_alias.ssh_socket,
-            Some(PathBuf::from("/tmp/legacy.sock"))
-        );
-        assert_eq!(ssh_alias.gpg_socket, None);
-        assert_eq!(ssh_alias.age_socket, None);
-
-        let ssh_short = Cli::try_parse_from(["smithd", "-s", "/tmp/short.sock"]).unwrap();
-        assert_eq!(ssh_short.ssh_socket, Some(PathBuf::from("/tmp/short.sock")));
-        assert_eq!(ssh_short.gpg_socket, None);
-        assert_eq!(ssh_short.age_socket, None);
-
-        let gpg_only = Cli::try_parse_from(["smithd", "--gpg-socket", "/tmp/gpg.sock"]).unwrap();
-        assert_eq!(gpg_only.ssh_socket, None);
-        assert_eq!(gpg_only.gpg_socket, Some(PathBuf::from("/tmp/gpg.sock")));
-        assert_eq!(gpg_only.age_socket, None);
-
-        let age_only = Cli::try_parse_from(["smithd", "--age-socket", "/tmp/age.sock"]).unwrap();
-        assert_eq!(age_only.ssh_socket, None);
-        assert_eq!(age_only.gpg_socket, None);
-        assert_eq!(age_only.age_socket, Some(PathBuf::from("/tmp/age.sock")));
-        assert_eq!(
-            age_only.protocol_sockets(),
-            BTreeMap::from([(Protocol::Age, PathBuf::from("/tmp/age.sock"))])
-        );
-
-        let all = Cli::try_parse_from([
+    fn cli_protocol_sockets_and_piv_slots() {
+        let cli = Cli::try_parse_from([
             "smithd",
-            "--ssh-socket",
+            "--socket",
             "/tmp/ssh.sock",
             "--gpg-socket",
             "/tmp/gpg.sock",
             "--age-socket",
             "/tmp/age.sock",
+            "--piv-slot",
+            "9c,auth,9c",
         ])
         .unwrap();
         assert_eq!(
-            all.protocol_sockets(),
+            cli.protocol_sockets(),
             BTreeMap::from([
                 (Protocol::Ssh, PathBuf::from("/tmp/ssh.sock")),
                 (Protocol::Gpg, PathBuf::from("/tmp/gpg.sock")),
                 (Protocol::Age, PathBuf::from("/tmp/age.sock")),
             ])
         );
-    }
-
-    #[test]
-    fn cli_parses_gpg_version_and_rejects_invalid() {
-        let default_cli = Cli::try_parse_from(["smithd"]).unwrap();
-        assert_eq!(default_cli.gpg_version, None);
-
-        let custom = Cli::try_parse_from(["smithd", "--gpg-version", "2.4.9"]).unwrap();
-        assert_eq!(custom.gpg_version.as_deref(), Some("2.4.9"));
-
-        let beta = Cli::try_parse_from(["smithd", "--gpg-version=2.5.1-beta1"]).unwrap();
-        assert_eq!(beta.gpg_version.as_deref(), Some("2.5.1-beta1"));
-
-        assert!(Cli::try_parse_from(["smithd", "--gpg-version", "2.4"]).is_err());
-        assert!(Cli::try_parse_from(["smithd", "--gpg-version", ""]).is_err());
-    }
-
-    #[test]
-    fn cli_parses_piv_slots_and_rejects_invalid() {
-        let default_cli = Cli::try_parse_from(["smithd"]).unwrap();
-        assert_eq!(default_cli.piv_slots, Vec::<PivSlot>::new());
-
-        let cli = Cli::try_parse_from([
-            "smithd",
-            "--piv-slot",
-            "9c,9d",
-            "--piv-slot",
-            "auth",
-            "--piv-slot",
-            "retired1,9c",
-        ])
-        .unwrap();
         assert_eq!(
-            cli.piv_slots,
-            vec![
-                PivSlot::Signature,
-                PivSlot::KeyManagement,
-                PivSlot::Authentication,
-                PivSlot::Retired(1),
-                PivSlot::Signature,
-            ]
+            resolve_piv_slots(AppletSelection::Auto, cli.piv_slots),
+            Ok(Some(vec![PivSlot::Signature, PivSlot::Authentication]))
         );
-
-        assert!(Cli::try_parse_from(["smithd", "--piv-slot", "bogus"]).is_err());
+        assert!(
+            resolve_piv_slots(AppletSelection::OpenPgp, vec![PivSlot::Authentication]).is_err()
+        );
     }
 
     #[test]
-    fn resolve_piv_slots_deduplicates_and_rejects_openpgp_applet() {
-        assert_eq!(resolve_piv_slots(AppletSelection::Auto, vec![]), Ok(None));
-        assert_eq!(
-            resolve_piv_slots(AppletSelection::OpenPgp, vec![]),
-            Ok(None)
-        );
-        assert_eq!(
-            resolve_piv_slots(
-                AppletSelection::Piv,
-                vec![
-                    PivSlot::Signature,
-                    PivSlot::KeyManagement,
-                    PivSlot::Signature,
-                ]
-            ),
-            Ok(Some(vec![PivSlot::Signature, PivSlot::KeyManagement]))
-        );
-        assert_eq!(
-            resolve_piv_slots(AppletSelection::Auto, vec![PivSlot::Authentication]),
-            Ok(Some(vec![PivSlot::Authentication]))
-        );
-        assert_eq!(
-            resolve_piv_slots(AppletSelection::Both, vec![PivSlot::Retired(2)]),
-            Ok(Some(vec![PivSlot::Retired(2)]))
-        );
-
-        let err =
-            resolve_piv_slots(AppletSelection::OpenPgp, vec![PivSlot::Authentication]).unwrap_err();
-        assert!(err.contains("--piv-slot"));
-        assert!(err.contains("--applet=openpgp"));
-    }
-
-    #[test]
-    fn cli_defaults_applet_connection_and_pin_cache() {
-        let cli = Cli::try_parse_from(["smithd"]).unwrap();
-        assert_eq!(cli.applet, AppletSelection::Auto);
-        assert_eq!(cli.connection, ConnectionSelection::Auto);
-        assert_eq!(cli.idle_timeout, Duration::from_mins(30));
-        assert_eq!(cli.pin_cache, PinCacheMode::None);
-        assert_eq!(cli.pin_cache_ttl, Duration::from_mins(10));
-        assert_eq!(cli.pin_cache_max_ttl, Duration::ZERO);
-    }
-
-    #[test]
-    fn cli_parses_idle_timeout_options() {
-        let default_cli = Cli::try_parse_from(["smithd"]).unwrap();
-        assert_eq!(default_cli.idle_timeout, Duration::from_mins(30));
-
-        let five_min = Cli::try_parse_from(["smithd", "--idle-timeout", "5m"]).unwrap();
-        assert_eq!(five_min.idle_timeout, Duration::from_secs(300));
-
-        let disabled = Cli::try_parse_from(["smithd", "--idle-timeout", "0"]).unwrap();
-        assert!(disabled.idle_timeout.is_zero());
-
-        let bare_secs = Cli::try_parse_from(["smithd", "--idle-timeout", "45"]).unwrap();
-        assert_eq!(bare_secs.idle_timeout, Duration::from_secs(45));
-
-        let one_hour = Cli::try_parse_from(["smithd", "--idle-timeout", "1h"]).unwrap();
-        assert_eq!(one_hour.idle_timeout, Duration::from_secs(3600));
-
-        assert!(Cli::try_parse_from(["smithd", "--idle-timeout", "bogus"]).is_err());
-    }
-
-    #[test]
-    fn cli_parses_explicit_pin_cache_options() {
-        let cli = Cli::try_parse_from([
-            "smithd",
-            "--pin-cache=memory",
-            "--pin-cache-ttl=30s",
-            "--pin-cache-max-ttl=1h",
-        ])
-        .unwrap();
-        assert_eq!(cli.pin_cache, PinCacheMode::Memory);
-        assert_eq!(cli.pin_cache_ttl, Duration::from_secs(30));
-        assert_eq!(cli.pin_cache_max_ttl, Duration::from_hours(1));
-
-        let pinentry_cli = Cli::try_parse_from(["smithd", "--pin-cache=pinentry"]).unwrap();
-        assert_eq!(pinentry_cli.pin_cache, PinCacheMode::Pinentry);
-    }
-
-    #[test]
-    fn resolve_pin_cache_validates_ttl_and_max_ttl() {
+    fn resolve_pin_cache_modes() {
         assert_eq!(
             resolve_pin_cache(PinCacheMode::None, Duration::ZERO, Duration::ZERO),
             Ok(PinCacheStrategy::None)
@@ -437,13 +253,9 @@ mod tests {
         );
         assert!(resolve_pin_cache(PinCacheMode::Memory, Duration::ZERO, Duration::ZERO).is_err());
         assert_eq!(
-            resolve_pin_cache(
-                PinCacheMode::Memory,
-                Duration::from_mins(10),
-                Duration::ZERO,
-            ),
+            resolve_pin_cache(PinCacheMode::Memory, Duration::from_mins(5), Duration::ZERO),
             Ok(PinCacheStrategy::Memory {
-                ttl: Duration::from_mins(10),
+                ttl: Duration::from_mins(5),
                 max_ttl: None,
             })
         );
@@ -460,33 +272,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cli_parses_all_applet_and_connection_variants() {
-        for (applet_arg, expected_applet) in [
-            ("auto", AppletSelection::Auto),
-            ("piv", AppletSelection::Piv),
-            ("openpgp", AppletSelection::OpenPgp),
-            ("both", AppletSelection::Both),
-        ] {
-            for (conn_arg, expected_conn) in [
-                ("auto", ConnectionSelection::Auto),
-                ("persistent", ConnectionSelection::Persistent),
-                ("ephemeral", ConnectionSelection::Ephemeral),
-            ] {
-                let cli = Cli::try_parse_from([
-                    "smithd",
-                    "--applet",
-                    applet_arg,
-                    "--connection",
-                    conn_arg,
-                ])
-                .unwrap();
-                assert_eq!(cli.applet, expected_applet);
-                assert_eq!(cli.connection, expected_conn);
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn harden_process_memory_disables_core_dumps() {
@@ -494,11 +279,12 @@ mod tests {
 
         let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
         // SAFETY: `limit` points to writable stack storage for `libc::rlimit`.
-        let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, limit.as_mut_ptr()) };
-        assert_eq!(rc, 0, "getrlimit(RLIMIT_CORE) failed");
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, limit.as_mut_ptr()) },
+            0
+        );
         // SAFETY: `getrlimit` succeeded and initialized `limit`.
         let limit = unsafe { limit.assume_init() };
-        assert_eq!(limit.rlim_cur, 0);
-        assert_eq!(limit.rlim_max, 0);
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
     }
 }

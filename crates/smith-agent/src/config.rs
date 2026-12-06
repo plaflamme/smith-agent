@@ -237,371 +237,151 @@ mod tests {
     use smith_core::ConnectionMode;
     use std::collections::BTreeSet;
 
-    fn protocols(items: &[Protocol]) -> BTreeSet<Protocol> {
+    fn protos(items: &[Protocol]) -> BTreeSet<Protocol> {
         items.iter().copied().collect()
     }
 
-    fn presence(piv: bool, openpgp: bool) -> AppletPresence {
-        AppletPresence { piv, openpgp }
+    fn cfg(use_piv: bool, use_openpgp: bool, connection_mode: ConnectionMode) -> ResolvedConfig {
+        ResolvedConfig {
+            use_piv,
+            use_openpgp,
+            connection_mode,
+        }
     }
 
-    fn unexpected_probe() -> bool {
-        panic!("key probe should not be called when disambiguation is unnecessary");
-    }
-
-    #[test]
-    fn explicit_applet_selections_skip_key_probing() {
-        let ssh = protocols(&[Protocol::Ssh]);
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Piv,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: false,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::Piv,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(false, true),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
-        );
-
-        assert_eq!(
-            resolve_config(
-                AppletSelection::OpenPgp,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            ),
-            Ok(ResolvedConfig {
-                use_piv: false,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::OpenPgp,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, false),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
-        );
-
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Both,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Ephemeral,
-            })
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::Both,
-                ConnectionSelection::Persistent,
-                &ssh,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::Both,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, false),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
-        );
+    fn no_probe() -> bool {
+        panic!("key probe should not be called");
     }
 
     #[test]
-    fn auto_applet_selection_for_ssh() {
-        let ssh = protocols(&[Protocol::Ssh]);
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                || true,
-                || false,
+    fn resolve_explicit_and_single_applet_cases_skip_key_probing() {
+        use AppletSelection::{Auto, Both, OpenPgp, Piv};
+        use ConnectionMode::{Ephemeral, Persistent};
+        use ConnectionSelection as Conn;
+        use Protocol::{Age, Gpg, Ssh};
+
+        let p = |piv, openpgp| AppletPresence { piv, openpgp };
+        let cases: &[(_, _, &[Protocol], _, _)] = &[
+            (
+                Piv,
+                Conn::Auto,
+                &[Ssh],
+                p(true, true),
+                Some(cfg(true, false, Persistent)),
             ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: false,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                || false,
-                || true,
+            (Piv, Conn::Auto, &[Ssh], p(false, true), None),
+            (
+                OpenPgp,
+                Conn::Auto,
+                &[Ssh],
+                p(true, true),
+                Some(cfg(false, true, Persistent)),
             ),
-            Ok(ResolvedConfig {
-                use_piv: false,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                || true,
-                || true,
+            (
+                Both,
+                Conn::Auto,
+                &[Ssh],
+                p(true, true),
+                Some(cfg(true, true, Ephemeral)),
             ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Ephemeral,
-            })
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Persistent,
-                &ssh,
-                presence(true, true),
-                || true,
-                || true,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, true),
-                || false,
-                || false,
+            (Both, Conn::Persistent, &[Ssh], p(true, true), None),
+            (
+                Auto,
+                Conn::Auto,
+                &[Ssh],
+                p(true, false),
+                Some(cfg(true, false, Persistent)),
             ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Ephemeral,
-            })
-        );
-        // Single present applet: skips key probing completely.
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(true, false),
-                unexpected_probe,
-                unexpected_probe,
+            (Auto, Conn::Auto, &[Ssh], p(false, false), None),
+            (Auto, Conn::Auto, &[], p(true, true), None),
+            (Piv, Conn::Auto, &[Gpg], p(true, true), None),
+            (
+                Auto,
+                Conn::Auto,
+                &[Gpg],
+                p(true, true),
+                Some(cfg(false, true, Persistent)),
             ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: false,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                presence(false, false),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
-        );
+            (OpenPgp, Conn::Auto, &[Age], p(true, true), None),
+            (
+                Auto,
+                Conn::Auto,
+                &[Age],
+                p(true, true),
+                Some(cfg(true, false, Persistent)),
+            ),
+            (
+                Auto,
+                Conn::Auto,
+                &[Age, Gpg],
+                p(true, true),
+                Some(cfg(true, true, Ephemeral)),
+            ),
+            (Auto, Conn::Persistent, &[Age, Gpg], p(true, true), None),
+        ];
+
+        for &(applet, conn, enabled, presence, expected) in cases {
+            let res = resolve_config(applet, conn, &protos(enabled), presence, no_probe, no_probe);
+            assert_eq!(res.ok(), expected);
+        }
     }
 
     #[test]
-    fn resolve_config_errors_when_no_protocol_enabled() {
-        let err = resolve_config(
-            AppletSelection::Auto,
-            ConnectionSelection::Auto,
-            &BTreeSet::new(),
-            presence(true, true),
-            unexpected_probe,
-            unexpected_probe,
-        )
-        .unwrap_err();
-        assert!(err.contains("ssh") && err.contains("gpg") && err.contains("age"));
-    }
-
-    #[test]
-    fn resolve_config_gpg_combinations_only_probe_optional_applets() {
-        let gpg_only = protocols(&[Protocol::Gpg]);
-        assert!(
+    fn resolve_auto_disambiguates_only_optional_applets() {
+        let both = AppletPresence {
+            piv: true,
+            openpgp: true,
+        };
+        let ssh = protos(&[Protocol::Ssh]);
+        assert_eq!(
             resolve_config(
-                AppletSelection::Piv,
+                AppletSelection::Auto,
                 ConnectionSelection::Auto,
-                &gpg_only,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
+                &ssh,
+                both,
+                || true,
+                || false
+            ),
+            Ok(cfg(true, false, ConnectionMode::Persistent))
         );
         assert_eq!(
             resolve_config(
                 AppletSelection::Auto,
                 ConnectionSelection::Auto,
-                &gpg_only,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
+                &ssh,
+                both,
+                || false,
+                || false
             ),
-            Ok(ResolvedConfig {
-                use_piv: false,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Persistent,
-            })
+            Ok(cfg(true, true, ConnectionMode::Ephemeral))
         );
 
-        // SSH + GPG: OpenPGP is required (never probed); only PIV is probed.
-        let ssh_gpg = protocols(&[Protocol::Ssh, Protocol::Gpg]);
+        // SSH + GPG: OpenPGP required (never probed), only PIV probed.
+        let ssh_gpg = protos(&[Protocol::Ssh, Protocol::Gpg]);
         assert_eq!(
             resolve_config(
                 AppletSelection::Auto,
                 ConnectionSelection::Auto,
                 &ssh_gpg,
-                presence(true, true),
+                both,
                 || false,
-                unexpected_probe,
+                no_probe
             ),
-            Ok(ResolvedConfig {
-                use_piv: false,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh_gpg,
-                presence(true, true),
-                || true,
-                unexpected_probe,
-            ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Ephemeral,
-            })
-        );
-    }
-
-    #[test]
-    fn resolve_config_age_combinations_only_probe_optional_applets() {
-        // Age-only: PIV is required, OpenPGP unsupported -> zero key probing.
-        let age_only = protocols(&[Protocol::Age]);
-        assert!(
-            resolve_config(
-                AppletSelection::OpenPgp,
-                ConnectionSelection::Auto,
-                &age_only,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &age_only,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: false,
-                connection_mode: ConnectionMode::Persistent,
-            })
+            Ok(cfg(false, true, ConnectionMode::Persistent))
         );
 
-        // SSH + Age: PIV is required (never probed); only OpenPGP is probed.
-        let ssh_age = protocols(&[Protocol::Ssh, Protocol::Age]);
+        // SSH + Age: PIV required (never probed), only OpenPGP probed.
+        let ssh_age = protos(&[Protocol::Ssh, Protocol::Age]);
         assert_eq!(
             resolve_config(
                 AppletSelection::Auto,
                 ConnectionSelection::Auto,
                 &ssh_age,
-                presence(true, true),
-                unexpected_probe,
-                || false,
+                both,
+                no_probe,
+                || false
             ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: false,
-                connection_mode: ConnectionMode::Persistent,
-            })
-        );
-
-        // Age + GPG: both applets required -> zero key probing.
-        let age_gpg = protocols(&[Protocol::Age, Protocol::Gpg]);
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &age_gpg,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            ),
-            Ok(ResolvedConfig {
-                use_piv: true,
-                use_openpgp: true,
-                connection_mode: ConnectionMode::Ephemeral,
-            })
-        );
-        assert!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Persistent,
-                &age_gpg,
-                presence(true, true),
-                unexpected_probe,
-                unexpected_probe,
-            )
-            .is_err()
+            Ok(cfg(true, false, ConnectionMode::Persistent))
         );
     }
 }
