@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 use clap::Parser;
 use smith_core::PinCacheStrategy;
 
-use crate::cli::{
-    AppletSelection, Cli, PinCacheMode, harden_process_memory, resolve_pin_cache, resolve_piv_slots,
+use crate::cli::{Cli, PinCacheMode, harden_process_memory, resolve_pin_cache, resolve_piv_slots};
+use crate::config::{
+    probe_openpgp_identities, probe_piv_identities, probe_presence, resolve_config, select_readers,
 };
-use crate::config::{probe_readers, resolve_config, select_readers};
 use crate::protocol::Protocol;
 use crate::runtime::{AgentOptions, OpenPgpOptions, PivOptions};
 
@@ -59,29 +59,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serial: opts.serial,
     };
 
-    let probe = probe_readers(
-        &readers,
-        opts.applet,
-        &enabled,
-        &piv_options,
-        &openpgp_options,
-    );
+    let presence = probe_presence(&readers, &piv_options, &openpgp_options);
 
     if let Some(serial) = opts.serial
-        && !probe.piv.present
-        && !probe.openpgp.present
+        && !presence.piv
+        && !presence.openpgp
     {
         return Err(format!("No PC/SC card found with serial {serial} (0x{serial:x}).").into());
     }
 
-    if opts.applet == AppletSelection::Auto && !probe.piv.has_keys && !probe.openpgp.has_keys {
-        tracing::warn!(
-            readers = ?reader_names,
-            "no usable keys found on matching readers; keeping available applets"
-        );
-    }
-
-    let resolved = resolve_config(opts.applet, opts.connection, &enabled, probe)?;
+    let resolved = resolve_config(
+        opts.applet,
+        opts.connection,
+        &enabled,
+        presence,
+        || probe_piv_identities(&piv_options),
+        || probe_openpgp_identities(&openpgp_options),
+    )?;
 
     tracing::info!(
         readers = ?reader_names,
