@@ -12,10 +12,13 @@ pub mod stub;
 
 use std::{io, sync::Arc};
 
-use smith_core::{BoxFuture, ProtocolAgent, card::PivCard, idle::IdleTracker};
+use smith_core::{
+    BoxFuture, ProtocolAgent,
+    card::PivCard,
+    idle::{ActivityListener, ActivityStream},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     runtime::Handle,
     task::spawn_blocking,
 };
@@ -31,28 +34,24 @@ const MAX_HEADER_LEN: usize = 1024;
 #[derive(Clone)]
 pub struct AgeAgent {
     backend: Arc<dyn AgePivBackend>,
-    idle_tracker: IdleTracker,
 }
 
 impl AgeAgent {
     /// Construct an [`AgeAgent`] backed by any [`AgePivBackend`].
     #[must_use]
-    pub fn new(backend: Arc<dyn AgePivBackend>, idle_tracker: IdleTracker) -> Self {
-        Self {
-            backend,
-            idle_tracker,
-        }
+    pub fn new(backend: Arc<dyn AgePivBackend>) -> Self {
+        Self { backend }
     }
 
     /// Construct an [`AgeAgent`] backed by a [`PivCard`].
     #[must_use]
-    pub fn from_piv(piv: PivCard, idle_tracker: IdleTracker) -> Self {
-        Self::new(Arc::new(piv), idle_tracker)
+    pub fn from_piv(piv: PivCard) -> Self {
+        Self::new(Arc::new(piv))
     }
 }
 
 impl ProtocolAgent for AgeAgent {
-    fn serve(&self, listener: UnixListener) -> BoxFuture<'static, Result<(), io::Error>> {
+    fn serve(&self, listener: ActivityListener) -> BoxFuture<'static, Result<(), io::Error>> {
         let agent = self.clone();
         Box::pin(async move {
             loop {
@@ -74,7 +73,7 @@ impl ProtocolAgent for AgeAgent {
     }
 }
 
-async fn read_header_line(stream: &mut UnixStream) -> io::Result<Option<String>> {
+async fn read_header_line(stream: &mut ActivityStream) -> io::Result<Option<String>> {
     let mut buf = Vec::with_capacity(64);
     loop {
         match stream.read_u8().await {
@@ -104,14 +103,12 @@ async fn read_header_line(stream: &mut UnixStream) -> io::Result<Option<String>>
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "command header is not UTF-8"))
 }
 
-async fn write_response_and_shutdown(mut stream: UnixStream, body: &str) -> io::Result<()> {
+async fn write_response_and_shutdown(mut stream: ActivityStream, body: &str) -> io::Result<()> {
     stream.write_all(body.as_bytes()).await?;
     stream.shutdown().await
 }
 
-async fn handle_connection(agent: AgeAgent, mut stream: UnixStream) -> io::Result<()> {
-    agent.idle_tracker.record_activity();
-
+async fn handle_connection(agent: AgeAgent, mut stream: ActivityStream) -> io::Result<()> {
     let Some(header) = read_header_line(&mut stream).await? else {
         return Ok(());
     };
@@ -135,7 +132,6 @@ async fn handle_connection(agent: AgeAgent, mut stream: UnixStream) -> io::Resul
             })
             .await
             .map_err(io::Error::other)??;
-            agent.idle_tracker.record_activity();
         }
         "identity-v1" => {
             let std_stream = stream.into_std()?;
@@ -153,21 +149,18 @@ async fn handle_connection(agent: AgeAgent, mut stream: UnixStream) -> io::Resul
             })
             .await
             .map_err(io::Error::other)??;
-            agent.idle_tracker.record_activity();
         }
         "list" => {
             let output = query::list_recipients(&*agent.backend, false)
                 .await
                 .map_err(io::Error::other)?;
             write_response_and_shutdown(stream, &output).await?;
-            agent.idle_tracker.record_activity();
         }
         "list all" => {
             let output = query::list_recipients(&*agent.backend, true)
                 .await
                 .map_err(io::Error::other)?;
             write_response_and_shutdown(stream, &output).await?;
-            agent.idle_tracker.record_activity();
         }
         line if line == "identity" || line.starts_with("identity ") => {
             let args = line.strip_prefix("identity").unwrap_or("").trim();
@@ -177,7 +170,6 @@ async fn handle_connection(agent: AgeAgent, mut stream: UnixStream) -> io::Resul
                 .await
                 .map_err(io::Error::other)?;
             write_response_and_shutdown(stream, &output).await?;
-            agent.idle_tracker.record_activity();
         }
         _ => {
             warn!("unknown age-agent command header");
@@ -191,6 +183,7 @@ async fn handle_connection(agent: AgeAgent, mut stream: UnixStream) -> io::Resul
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UnixStream;
 
     use age_core::format::{FILE_KEY_BYTES, FileKey, Stanza};
     use age_core::secrecy::ExposeSecret;
@@ -345,12 +338,13 @@ mod tests {
 
     fn spawn_test_agent(
         backend: Arc<MockAgeBackend>,
-    ) -> (TempDir, std::path::PathBuf, IdleTracker) {
+    ) -> (TempDir, std::path::PathBuf, smith_core::idle::IdleTracker) {
         let dir = TempDir::new().unwrap();
         let sock_path = dir.path().join("age.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let tracker = IdleTracker::new();
-        let agent = AgeAgent::new(backend, tracker.clone());
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let tracker = smith_core::idle::IdleTracker::new();
+        let listener = ActivityListener::new(listener, tracker.clone());
+        let agent = AgeAgent::new(backend);
         tokio::spawn(async move {
             let _ = agent.serve(listener).await;
         });

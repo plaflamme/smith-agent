@@ -620,7 +620,6 @@ mod tests {
             GPG_ERR_UNKNOWN_COMMAND, gpg_err_make, percent_decode,
         },
         card::{OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
-        idle::IdleTracker,
         pinentry::{DirectPinProvider, SystemPinentry},
     };
 
@@ -787,7 +786,6 @@ mod tests {
             let _ = serve_connection(
                 server_stream,
                 card,
-                IdleTracker::new(),
                 Arc::new(DirectPinProvider::new(SystemPinentry::default())),
                 GpgKeyCache::new(),
                 None,

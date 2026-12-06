@@ -8,13 +8,12 @@ mod test_support;
 use std::{future::Future, sync::Arc};
 
 use keyroost_openpgp::{AlgorithmAttributes, KeyCrt};
-use tokio::net::UnixListener;
 use tracing::{debug, warn};
 
 use smith_core::{
     BoxFuture, Cache, Error, ProtocolAgent,
     card::{CardOperationOutcome, OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
-    idle::IdleTracker,
+    idle::ActivityListener,
     pinentry::{PinProvider, PinentryEnv},
 };
 
@@ -127,7 +126,6 @@ pub use server::{DEFAULT_AGENT_VERSION, GPG_OPENPGP_SLOTS};
 #[derive(Clone)]
 pub struct GpgAgent {
     openpgp: OpenPgpCard,
-    idle_tracker: IdleTracker,
     pin_provider: Arc<dyn PinProvider>,
     key_cache: GpgKeyCache,
     socket_name: Option<String>,
@@ -138,14 +136,12 @@ impl GpgAgent {
     #[must_use]
     pub fn new(
         openpgp: OpenPgpCard,
-        idle_tracker: IdleTracker,
         pin_provider: Arc<dyn PinProvider>,
         socket_name: Option<String>,
         version: String,
     ) -> Self {
         Self {
             openpgp,
-            idle_tracker,
             pin_provider,
             key_cache: GpgKeyCache::new(),
             socket_name,
@@ -163,7 +159,7 @@ impl GpgAgent {
 }
 
 impl ProtocolAgent for GpgAgent {
-    fn serve(&self, listener: UnixListener) -> BoxFuture<'static, Result<(), std::io::Error>> {
+    fn serve(&self, listener: ActivityListener) -> BoxFuture<'static, Result<(), std::io::Error>> {
         let agent = self.clone();
         Box::pin(serve(listener, agent))
     }
@@ -176,7 +172,10 @@ impl ProtocolAgent for GpgAgent {
     }
 }
 
-pub(crate) async fn serve(listener: UnixListener, agent: GpgAgent) -> Result<(), std::io::Error> {
+pub(crate) async fn serve(
+    listener: ActivityListener,
+    agent: GpgAgent,
+) -> Result<(), std::io::Error> {
     loop {
         let (stream, _addr) = listener.accept().await?;
         let conn_agent = agent.clone();
@@ -184,7 +183,6 @@ pub(crate) async fn serve(listener: UnixListener, agent: GpgAgent) -> Result<(),
             if let Err(err) = server::serve_connection(
                 stream,
                 conn_agent.openpgp,
-                conn_agent.idle_tracker,
                 conn_agent.pin_provider,
                 conn_agent.key_cache,
                 conn_agent.socket_name,

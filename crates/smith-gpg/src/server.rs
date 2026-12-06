@@ -16,7 +16,6 @@ use smith_core::{
         gpg_err_make, hex_value, percent_decode, percent_decode_bytes,
     },
     card::{CardOperationOutcome, Serial},
-    idle::IdleTracker,
     pinentry::{PinProvider, PinentryEnv},
 };
 
@@ -152,7 +151,6 @@ impl ConnectionState {
 
 pub(super) struct ServerContext<C> {
     pub(super) card: C,
-    pub(super) idle_tracker: IdleTracker,
     pub(super) pin_provider: Arc<dyn PinProvider>,
     pub(super) key_cache: GpgKeyCache,
     pub(super) socket_name: Option<String>,
@@ -175,7 +173,6 @@ enum InquireOutcome {
 pub(super) async fn serve_connection<S, C>(
     stream: S,
     card: C,
-    idle_tracker: IdleTracker,
     pin_provider: Arc<dyn PinProvider>,
     key_cache: GpgKeyCache,
     socket_name: Option<String>,
@@ -190,7 +187,6 @@ where
 
     let ctx = ServerContext {
         card,
-        idle_tracker,
         pin_provider,
         key_cache,
         socket_name,
@@ -208,7 +204,6 @@ where
                 break;
             }
             LineRead::TooLong => {
-                ctx.idle_tracker.record_activity();
                 send_err(&mut writer, GPG_ERR_INV_DATA, "Line too long").await?;
                 continue;
             }
@@ -216,7 +211,6 @@ where
         };
 
         let Ok(line) = std::str::from_utf8(&raw_line) else {
-            ctx.idle_tracker.record_activity();
             send_err(&mut writer, GPG_ERR_INV_DATA, "Invalid UTF-8 in command").await?;
             continue;
         };
@@ -226,15 +220,12 @@ where
             continue;
         }
 
-        ctx.idle_tracker.record_activity();
-
         let (cmd_raw, args) = split_command(trimmed);
         let cmd = cmd_raw.to_ascii_uppercase();
         trace!(command = %cmd, "received GPG Assuan command");
 
         let keep_open =
             handle_command(&cmd, args, &ctx, &mut state, &mut reader, &mut writer).await?;
-        ctx.idle_tracker.record_activity();
         if !keep_open {
             break;
         }
@@ -1526,10 +1517,7 @@ mod tests {
     use smith_core::pin_cache::MemoryCachedPinProvider;
     use smith_core::pinentry::{Applet, DirectPinProvider, SystemPinentry};
     use smith_core::secrecy::SecretBox;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1671,7 +1659,6 @@ mod tests {
 
     async fn spawn_server(
         card: MockCard,
-        idle_tracker: IdleTracker,
         pin_provider: Option<Arc<dyn PinProvider>>,
         key_cache: GpgKeyCache,
         socket_name: Option<String>,
@@ -1684,7 +1671,6 @@ mod tests {
             let _ = serve_connection(
                 server_stream,
                 card,
-                idle_tracker,
                 pin_provider,
                 key_cache,
                 socket_name,
@@ -1706,7 +1692,6 @@ mod tests {
     async fn getinfo_version_reports_configured_version() {
         let (mut client, handle) = spawn_server(
             MockCard::new(vec![]),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -1727,7 +1712,6 @@ mod tests {
     async fn session_commands_getinfo_option_and_comments() {
         let (mut client, handle) = spawn_server(
             MockCard::new(vec![]),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             Some("/run/user/1000/S.gpg-agent".to_owned()),
@@ -1791,7 +1775,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -1828,7 +1811,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card,
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -1875,7 +1857,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card,
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -1940,7 +1921,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -2038,7 +2018,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -2097,7 +2076,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -2169,7 +2147,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -2266,7 +2243,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             Some(Arc::clone(&pin_provider) as Arc<dyn PinProvider>),
             key_cache.clone(),
             None,
@@ -2324,7 +2300,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card,
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,
@@ -2384,7 +2359,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             key_cache.clone(),
             None,
@@ -2416,44 +2390,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_tracker_records_activity_on_commands() {
-        let tracker = IdleTracker::new();
-        let activity_count = Arc::new(AtomicUsize::new(0));
-        let counter_clone = Arc::clone(&activity_count);
-        let watch_tracker = tracker.clone();
-
-        let watcher = tokio::spawn(async move {
-            loop {
-                watch_tracker.wait_for_activity().await;
-                counter_clone.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-
-        let (mut client, handle) = spawn_server(
-            MockCard::new(vec![]),
-            tracker,
-            None,
-            GpgKeyCache::new(),
-            None,
-            DEFAULT_AGENT_VERSION.to_owned(),
-        )
-        .await;
-
-        // Yield to ensure watcher is waiting
-        tokio::task::yield_now().await;
-        assert_eq!(client.command("NOP").await.2, "OK");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            activity_count.load(Ordering::SeqCst) >= 1,
-            "expected IdleTracker activity on GPG command"
-        );
-
-        client.command("BYE").await;
-        handle.await.unwrap();
-        watcher.abort();
-    }
-
-    #[tokio::test]
     async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
         let (ed_info, ed_kg) = ed25519_key_info(KeyCrt::Sign, 3);
         let card = MockCard::new(vec![ed_info]);
@@ -2461,7 +2397,6 @@ mod tests {
 
         let (mut client, handle) = spawn_server(
             card.clone(),
-            IdleTracker::new(),
             None,
             GpgKeyCache::new(),
             None,

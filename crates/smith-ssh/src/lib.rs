@@ -14,10 +14,13 @@ use ssh_agent_lib::{
     },
     ssh_key::{HashAlg, Signature},
 };
-use tokio::net::UnixListener;
 use tracing::{debug, trace, warn};
 
-use smith_core::{BoxFuture, ProtocolAgent, idle::IdleTracker, pinentry::PinProvider};
+use smith_core::{
+    BoxFuture, ProtocolAgent,
+    idle::{ActivityListener, ActivityStream},
+    pinentry::PinProvider,
+};
 
 use crate::{
     backend::{SignOutcome, SshBackend},
@@ -26,7 +29,6 @@ use crate::{
 
 pub struct SshAgent {
     backends: Arc<[Arc<dyn SshBackend>]>,
-    idle_tracker: IdleTracker,
     pin_provider: Arc<dyn PinProvider>,
     session_bindings: SessionBindings,
 }
@@ -37,7 +39,6 @@ impl Clone for SshAgent {
     fn clone(&self) -> Self {
         Self {
             backends: Arc::clone(&self.backends),
-            idle_tracker: self.idle_tracker.clone(),
             pin_provider: Arc::clone(&self.pin_provider),
             session_bindings: SessionBindings::default(),
         }
@@ -46,14 +47,9 @@ impl Clone for SshAgent {
 
 impl SshAgent {
     #[must_use]
-    pub fn new(
-        backends: Vec<Arc<dyn SshBackend>>,
-        idle_tracker: IdleTracker,
-        pin_provider: Arc<dyn PinProvider>,
-    ) -> Self {
+    pub fn new(backends: Vec<Arc<dyn SshBackend>>, pin_provider: Arc<dyn PinProvider>) -> Self {
         Self {
             backends: backends.into(),
-            idle_tracker,
             pin_provider,
             session_bindings: SessionBindings::default(),
         }
@@ -82,7 +78,7 @@ impl SshAgent {
 }
 
 impl ProtocolAgent for SshAgent {
-    fn serve(&self, listener: UnixListener) -> BoxFuture<'static, Result<(), std::io::Error>> {
+    fn serve(&self, listener: ActivityListener) -> BoxFuture<'static, Result<(), std::io::Error>> {
         let agent = self.clone();
         Box::pin(serve(listener, agent))
     }
@@ -99,12 +95,10 @@ impl ProtocolAgent for SshAgent {
 impl ssh_agent_lib::agent::Session for SshAgent {
     async fn request_identities(&mut self) -> Result<Vec<Identity>, AgentError> {
         debug!("request_identities");
-        self.idle_tracker.record_activity();
         let mut identities = Vec::new();
         for backend in self.backends.iter() {
             identities.extend(backend.request_identities().await?);
         }
-        self.idle_tracker.record_activity();
         Ok(identities)
     }
 
@@ -120,7 +114,6 @@ impl ssh_agent_lib::agent::Session for SshAgent {
         } else {
             debug!("sign({})", format_credential(&request.credential));
         }
-        self.idle_tracker.record_activity();
 
         let rsa_sig_hash = if request.flags & 0x02 != 0 {
             Some(HashAlg::Sha256)
@@ -144,19 +137,12 @@ impl ssh_agent_lib::agent::Session for SshAgent {
                 .sign(&request.credential, &request.data, rsa_sig_hash)
                 .await?
             {
-                SignOutcome::Signed(signature) => {
-                    self.idle_tracker.record_activity();
-                    return Ok(signature);
-                }
-                SignOutcome::UserCancelled => {
-                    self.idle_tracker.record_activity();
-                    return Err(AgentError::Failure);
-                }
+                SignOutcome::Signed(signature) => return Ok(signature),
+                SignOutcome::UserCancelled => return Err(AgentError::Failure),
                 SignOutcome::NotFound => {}
             }
         }
 
-        self.idle_tracker.record_activity();
         Err(AgentError::Failure)
     }
 
@@ -188,7 +174,6 @@ impl ssh_agent_lib::agent::Session for SshAgent {
             ?details,
             "extension details"
         );
-        self.idle_tracker.record_activity();
 
         match extension.name.as_str() {
             SessionBind::NAME => {
@@ -228,8 +213,30 @@ impl ssh_agent_lib::agent::Session for SshAgent {
     }
 }
 
-pub(crate) async fn serve(listener: UnixListener, agent: SshAgent) -> Result<(), std::io::Error> {
-    match ssh_agent_lib::agent::listen(listener, agent).await {
+#[derive(Debug)]
+struct SshListener(ActivityListener);
+
+#[ssh_agent_lib::async_trait]
+impl ssh_agent_lib::agent::ListeningSocket for SshListener {
+    type Stream = ActivityStream;
+
+    async fn accept(&mut self) -> std::io::Result<Self::Stream> {
+        let (stream, _) = self.0.accept().await?;
+        Ok(stream)
+    }
+}
+
+impl ssh_agent_lib::agent::Agent<SshListener> for SshAgent {
+    fn new_session(&mut self, _socket: &ActivityStream) -> impl ssh_agent_lib::agent::Session {
+        self.clone()
+    }
+}
+
+pub(crate) async fn serve(
+    listener: ActivityListener,
+    agent: SshAgent,
+) -> Result<(), std::io::Error> {
+    match ssh_agent_lib::agent::listen(SshListener(listener), agent).await {
         Ok(()) => Ok(()),
         Err(AgentError::IO(e)) => Err(e),
         Err(other) => Err(std::io::Error::other(other.to_string())),
@@ -251,7 +258,6 @@ mod tests {
     use smith_core::{
         ConnectionMode,
         card::{CardFilter, OpenPgpCard, PivCard, Serial},
-        idle::IdleTracker,
         pin_cache::MemoryCachedPinProvider,
         pinentry::{Applet, DirectPinProvider, PinProvider, SystemPinentry},
         secrecy::SecretBox,
@@ -413,11 +419,7 @@ mod tests {
                 .with_identities(vec![test_identity(3, "c")]),
         );
 
-        let mut agent = SshAgent::new(
-            vec![first, second],
-            IdleTracker::new(),
-            default_pin_provider(),
-        );
+        let mut agent = SshAgent::new(vec![first, second], default_pin_provider());
         let identities = agent.request_identities().await.unwrap();
 
         let comments: Vec<&str> = identities.iter().map(|id| id.comment.as_str()).collect();
@@ -444,11 +446,7 @@ mod tests {
             .with_cached(vec![cred.clone()]),
         );
 
-        let mut agent = SshAgent::new(
-            vec![first, second],
-            IdleTracker::new(),
-            default_pin_provider(),
-        );
+        let mut agent = SshAgent::new(vec![first, second], default_pin_provider());
         let sig = agent
             .sign(SignRequest {
                 credential: cred,
@@ -483,11 +481,7 @@ mod tests {
             Arc::clone(&calls),
         ));
 
-        let mut agent = SshAgent::new(
-            vec![first, second, third],
-            IdleTracker::new(),
-            default_pin_provider(),
-        );
+        let mut agent = SshAgent::new(vec![first, second, third], default_pin_provider());
         let sig = agent
             .sign(SignRequest {
                 credential: cred,
@@ -517,11 +511,7 @@ mod tests {
             Arc::clone(&calls),
         ));
 
-        let mut agent = SshAgent::new(
-            vec![first, second],
-            IdleTracker::new(),
-            default_pin_provider(),
-        );
+        let mut agent = SshAgent::new(vec![first, second], default_pin_provider());
         let err = agent
             .sign(SignRequest {
                 credential: cred,
@@ -539,7 +529,6 @@ mod tests {
     async fn remove_all_identities_and_lock_disconnect_cleanly() {
         let mut agent = SshAgent::new(
             vec![mock_piv_applet(), mock_openpgp_applet()],
-            IdleTracker::new(),
             default_pin_provider(),
         );
 
@@ -580,7 +569,6 @@ mod tests {
                 Arc::clone(&first) as Arc<dyn SshBackend>,
                 Arc::clone(&second) as Arc<dyn SshBackend>,
             ],
-            IdleTracker::new(),
             Arc::clone(&pin_provider) as Arc<dyn PinProvider>,
         );
         let cloned_agent = agent.clone();
@@ -637,7 +625,6 @@ mod tests {
                 Arc::clone(&first) as Arc<dyn SshBackend>,
                 Arc::clone(&second) as Arc<dyn SshBackend>,
             ],
-            IdleTracker::new(),
             Arc::clone(&pin_provider) as Arc<dyn PinProvider>,
         );
 
@@ -658,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_extension_returns_extension_failure() {
-        let mut agent = SshAgent::new(Vec::new(), IdleTracker::new(), default_pin_provider());
+        let mut agent = SshAgent::new(Vec::new(), default_pin_provider());
 
         let err = agent
             .extension(Extension {
@@ -673,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_extension_lists_supported_extensions() {
-        let mut agent = SshAgent::new(Vec::new(), IdleTracker::new(), default_pin_provider());
+        let mut agent = SshAgent::new(Vec::new(), default_pin_provider());
 
         let resp = agent
             .extension(Extension {
@@ -708,7 +695,7 @@ mod tests {
         use signature::Signer;
         use ssh_agent_lib::ssh_key::private::Ed25519Keypair;
 
-        let mut agent = SshAgent::new(Vec::new(), IdleTracker::new(), default_pin_provider());
+        let mut agent = SshAgent::new(Vec::new(), default_pin_provider());
         let keypair = Ed25519Keypair::from_seed(&[0x42; 32]);
         let session_id = b"transport-session-id";
         let bind = SessionBind {

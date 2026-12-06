@@ -96,7 +96,6 @@ impl Protocol {
                 }
                 Ok(Arc::new(SshAgent::new(
                     backends,
-                    ctx.idle_tracker.clone(),
                     Arc::clone(&ctx.pin_provider),
                 )))
             }
@@ -109,7 +108,6 @@ impl Protocol {
                 };
                 Ok(Arc::new(GpgAgent::new(
                     openpgp,
-                    ctx.idle_tracker.clone(),
                     Arc::clone(&ctx.pin_provider),
                     socket_name,
                     ctx.gpg_version.clone(),
@@ -122,7 +120,7 @@ impl Protocol {
                         "age protocol requires PIV options",
                     ));
                 };
-                Ok(Arc::new(AgeAgent::from_piv(piv, ctx.idle_tracker.clone())))
+                Ok(Arc::new(AgeAgent::from_piv(piv)))
             }
         }
     }
