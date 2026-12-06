@@ -9,18 +9,19 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tracing::{debug, trace, warn};
 
 use smith_core::{
-    Error,
+    BoxFuture, Error, ProtocolAgent,
     assuan::{
         GPG_ERR_BAD_PIN, GPG_ERR_CANCELED, GPG_ERR_INV_DATA, GPG_ERR_NO_DATA, GPG_ERR_NO_SECKEY,
         GPG_ERR_NOT_IMPLEMENTED, GPG_ERR_SOURCE_GPGAGENT, GPG_ERR_UNKNOWN_COMMAND, MAX_LINE_LEN,
         gpg_err_make, hex_value, percent_decode, percent_decode_bytes,
     },
-    card::{CardOperationOutcome, Serial},
+    card::{CardOperationOutcome, OpenPgpCard, Serial},
+    idle::ActivityListener,
     pinentry::{PinProvider, PinentryEnv},
 };
 
 use crate::{
-    GpgCachedKey, GpgCardBackend, GpgKeyCache,
+    backend::{GpgCachedKey, GpgCardBackend, GpgKeyCache},
     keygrip::{Keygrip, compute_keygrip},
     scd,
     sexp::{
@@ -28,6 +29,85 @@ use crate::{
         parse_enc_val,
     },
 };
+
+#[derive(Clone)]
+pub struct GpgAgent {
+    openpgp: OpenPgpCard,
+    pin_provider: Arc<dyn PinProvider>,
+    key_cache: GpgKeyCache,
+    socket_name: Option<String>,
+    version: String,
+}
+
+impl GpgAgent {
+    #[must_use]
+    pub fn new(
+        openpgp: OpenPgpCard,
+        pin_provider: Arc<dyn PinProvider>,
+        socket_name: Option<String>,
+        version: String,
+    ) -> Self {
+        Self {
+            openpgp,
+            pin_provider,
+            key_cache: GpgKeyCache::new(),
+            socket_name,
+            version,
+        }
+    }
+
+    pub async fn disconnect(&self) {
+        self.openpgp.disconnect().await;
+    }
+
+    pub fn clear_key_cache(&self) {
+        self.key_cache.clear();
+    }
+}
+
+impl ProtocolAgent for GpgAgent {
+    fn serve(&self, listener: ActivityListener) -> BoxFuture<'static, Result<(), std::io::Error>> {
+        let agent = self.clone();
+        Box::pin(serve(listener, agent))
+    }
+
+    fn reset_on_idle(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.disconnect().await;
+            self.clear_key_cache();
+        })
+    }
+}
+
+async fn serve(listener: ActivityListener, agent: GpgAgent) -> Result<(), std::io::Error> {
+    loop {
+        let (stream, _addr) = listener.accept().await?;
+        let conn_agent = agent.clone();
+        tokio::spawn(async move {
+            if let Err(err) = serve_connection(
+                stream,
+                conn_agent.openpgp,
+                conn_agent.pin_provider,
+                conn_agent.key_cache,
+                conn_agent.socket_name,
+                conn_agent.version,
+            )
+            .await
+            {
+                match err.kind() {
+                    std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof => {
+                        debug!("GPG client disconnected: {err}");
+                    }
+                    _ => {
+                        warn!("GPG connection error: {err}");
+                    }
+                }
+            }
+        });
+    }
+}
 
 pub const GPG_OPENPGP_SLOTS: [KeyCrt; 3] = [KeyCrt::Sign, KeyCrt::Decrypt, KeyCrt::Auth];
 

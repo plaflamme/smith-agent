@@ -13,7 +13,7 @@ use smith_core::{
 };
 
 use crate::{
-    GpgCardBackend,
+    backend::GpgCardBackend,
     keygrip::compute_keygrip,
     server::{
         GPG_OPENPGP_SLOTS, ServerContext, map_card_error, send_data_bytes, send_err, split_command,
@@ -624,7 +624,7 @@ mod tests {
     };
 
     use crate::{
-        GpgKeyCache,
+        backend::GpgKeyCache,
         keygrip::{Keygrip, compute_keygrip},
         server::{DEFAULT_AGENT_VERSION, serve_connection},
         sexp::Sexp,
