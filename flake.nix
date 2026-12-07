@@ -52,6 +52,18 @@
             lib.mkDefault
               inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.age-plugin-smith-agent;
         };
+
+      overlay = final: prev: {
+        smith-agent = self.packages.${final.stdenv.hostPlatform.system}.smith-agent;
+        age-plugin-smith-agent = self.packages.${final.stdenv.hostPlatform.system}.age-plugin-smith-agent;
+        age = prev.age.overrideAttrs (old: {
+          passthru = (old.passthru or { }) // {
+            plugins = (old.passthru.plugins or { }) // {
+              inherit (final) age-plugin-smith-agent;
+            };
+          };
+        });
+      };
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
 
@@ -70,6 +82,11 @@
         homeModules = {
           smith-agent = smithAgentModule;
           default = smithAgentModule;
+        };
+
+        overlays = {
+          smith-agent = overlay;
+          default = overlay;
         };
 
         darwinConfigurations = import ./nix/checks/darwin.nix {
