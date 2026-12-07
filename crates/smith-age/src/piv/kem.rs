@@ -6,10 +6,12 @@ use hpke::{
     kem::{DhP256HkdfSha256, Kem as KemTrait, SharedSecret},
 };
 use rand::CryptoRng;
-use smith_core::card::CardOperationOutcome;
+use smith_core::card::{CardOperationOutcome, PivSlot as Slot, Serial};
 use subtle::ConstantTimeEq;
 
-use crate::{backend::AgePivBackend, error::AgeError, stub::Stub};
+use crate::error::AgeError;
+
+use super::AgePivBackend;
 
 /// RFC 9180 §4.1 KEM suite ID for `DHKEM(P-256, HKDF-SHA256)` (`"KEM" || I2OSP(0x0010, 2)`).
 const P256_KEM_SUITE_ID: &[u8; 5] = b"KEM\x00\x10";
@@ -19,25 +21,31 @@ const P256_KEM_SUITE_ID: &[u8; 5] = b"KEM\x00\x10";
 pub(crate) struct PivKemPrivateKey<'a> {
     backend: &'a dyn AgePivBackend,
     rt: &'a tokio::runtime::Handle,
-    stub: &'a Stub,
+    serial: Serial,
+    slot: Slot,
+    prompt_description: String,
     pk_rm: &'a <DhP256HkdfSha256 as KemTrait>::PublicKey,
     // Smuggles the actual error because we cannot pass it through HpkeError
     error: Rc<Cell<Option<AgeError>>>,
 }
 
 impl<'a> PivKemPrivateKey<'a> {
-    /// Construct a [`PivKemPrivateKey`] for `stub` with recipient public key `pk_rm`.
+    /// Construct a [`PivKemPrivateKey`] for `(serial, slot)` with recipient public key `pk_rm`.
     #[must_use]
     pub(crate) fn new(
         backend: &'a dyn AgePivBackend,
         rt: &'a tokio::runtime::Handle,
-        stub: &'a Stub,
+        serial: Serial,
+        slot: Slot,
+        prompt_description: String,
         pk_rm: &'a <DhP256HkdfSha256 as KemTrait>::PublicKey,
     ) -> Self {
         Self {
             backend,
             rt,
-            stub,
+            serial,
+            slot,
+            prompt_description,
             pk_rm,
             error: Rc::new(Cell::new(None)),
         }
@@ -103,12 +111,12 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
 
         let enc_bytes = encapped_key.to_bytes();
         let prompt = smith_core::pinentry::PromptContext {
-            description: Some(sk_recip.stub.pin_prompt_description()),
+            description: Some(sk_recip.prompt_description.clone()),
             env: None,
         };
         let dh = match sk_recip.rt.block_on(sk_recip.backend.key_agree(
-            sk_recip.stub.serial,
-            sk_recip.stub.slot,
+            sk_recip.serial,
+            sk_recip.slot,
             enc_bytes.as_slice(),
             &prompt,
         )) {
@@ -176,7 +184,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::stub::StubBinding;
+    use crate::stub::{Stub, StubBinding};
 
     #[derive(Clone, Copy)]
     enum MockOutcome {
@@ -280,7 +288,14 @@ mod tests {
 
         // Successful decapsulation
         let ok_backend = MockPivBackend::new(sk.clone(), MockOutcome::Ok);
-        let piv_sk = PivKemPrivateKey::new(&ok_backend, rt.handle(), &stub, &pk_recip);
+        let piv_sk = PivKemPrivateKey::new(
+            &ok_backend,
+            rt.handle(),
+            stub.serial,
+            stub.slot,
+            stub.pin_prompt_description(),
+            &pk_recip,
+        );
         let pt = hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &piv_sk, info, &ct).expect("open");
         assert_eq!(pt.expose_secret().len(), FILE_KEY_BYTES);
         assert_eq!(pt.expose_secret(), file_key.expose_secret());
@@ -293,7 +308,14 @@ mod tests {
 
         // UserCancelled propagates via take_error()
         let cancel_backend = MockPivBackend::new(sk.clone(), MockOutcome::UserCancelled);
-        let cancel_sk = PivKemPrivateKey::new(&cancel_backend, rt.handle(), &stub, &pk_recip);
+        let cancel_sk = PivKemPrivateKey::new(
+            &cancel_backend,
+            rt.handle(),
+            stub.serial,
+            stub.slot,
+            stub.pin_prompt_description(),
+            &pk_recip,
+        );
         assert!(hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &cancel_sk, info, &ct).is_err());
         assert!(matches!(
             cancel_sk.take_error(),
@@ -303,7 +325,14 @@ mod tests {
 
         // NotFound propagates via take_error()
         let missing_backend = MockPivBackend::new(sk, MockOutcome::NotFound);
-        let missing_sk = PivKemPrivateKey::new(&missing_backend, rt.handle(), &stub, &pk_recip);
+        let missing_sk = PivKemPrivateKey::new(
+            &missing_backend,
+            rt.handle(),
+            stub.serial,
+            stub.slot,
+            stub.pin_prompt_description(),
+            &pk_recip,
+        );
         assert!(hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &missing_sk, info, &ct).is_err());
         assert!(matches!(missing_sk.take_error(), Some(AgeError::NotFound)));
         assert_eq!(missing_backend.calls.load(Ordering::SeqCst), 1);

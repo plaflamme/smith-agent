@@ -1,32 +1,23 @@
-use std::{
-    collections::HashMap,
-    io::{self, Read, Write},
-    sync::Arc,
-};
+//! `age-plugin` `identity-v1` handler backed by [`AgePivBackend`].
 
-use age_core::{
-    format::{FileKey, Stanza},
-    primitives::bech32_decode,
-    secrecy::{ExposeSecret, SecretSlice, SecretString},
-};
+use std::{collections::HashMap, io, sync::Arc};
+
+use age_core::format::{FileKey, Stanza};
 use age_plugin::{
     Callbacks,
     identity::{self, IdentityPluginV1},
 };
 use smith_core::card::{CardOperationOutcome, Serial};
-use subtle::ConstantTimeEq;
 
 use crate::{
-    backend::{AgePivBackend, ParsedPivCertificate, retired_slot_to_byte},
     error::AgeError,
-    p256tag::{Recipient, RecipientLine, STANZA_TAG},
-    piv_pk::{PivDhP256HkdfSha256, PivKemPrivateKey},
-    stub::{PLUGIN_NAME, Stub, StubBinding},
-};
-
-use super::{
-    ADD_IDENTITY, COMMAND_DONE, IoConnection, RECIPIENT_STANZA, parse_identity_hrp, push_validated,
-    send_confirm, send_request_public, send_request_secret,
+    piv::{
+        AgePivBackend, ParsedPivCertificate,
+        kem::{PivDhP256HkdfSha256, PivKemPrivateKey},
+        retired_slot_to_byte,
+    },
+    stub::{PLUGIN_NAME, Stub},
+    tag::{TaggedRecipient, TaggedStanza},
 };
 
 /// `age-plugin` `identity-v1` implementation backed by [`AgePivBackend`].
@@ -50,8 +41,8 @@ impl AgeIdentityPlugin {
     fn resolve_stub_recipient(
         &self,
         stub: &Stub,
-        cache: &mut HashMap<(Serial, u8), Result<Recipient, String>>,
-    ) -> Result<Recipient, String> {
+        cache: &mut HashMap<(Serial, u8), Result<TaggedRecipient, String>>,
+    ) -> Result<TaggedRecipient, String> {
         let slot_byte = retired_slot_to_byte(stub.slot)
             .ok_or_else(|| "slot is not a PIV retired slot".to_owned())?;
         let key = (stub.serial, slot_byte);
@@ -60,17 +51,16 @@ impl AgeIdentityPlugin {
             return cached.clone();
         }
 
-        let StubBinding::Tag(expected_tag) = stub.binding;
         let result = match self
             .rt
             .block_on(self.backend.read_certificate(stub.serial, stub.slot))
         {
             Ok(CardOperationOutcome::Completed(cert_info)) => {
                 ParsedPivCertificate::try_from(&cert_info.cert)
-                    .map(|parsed| Recipient::from_public_key(parsed.public_key))
+                    .map(|parsed| TaggedRecipient::from_p256_public_key(parsed.public_key))
                     .map_err(|err| err.to_string())
                     .and_then(|recipient| {
-                        if bool::from(recipient.pk_sha256().ct_eq(&expected_tag)) {
+                        if stub.binding.matches_recipient(&recipient) {
                             Ok(recipient)
                         } else {
                             Err(
@@ -87,6 +77,28 @@ impl AgeIdentityPlugin {
 
         cache.insert(key, result.clone());
         result
+    }
+
+    fn unwrap_stanza(
+        &self,
+        stanza: &TaggedStanza,
+        stub: &Stub,
+        recipient: &TaggedRecipient,
+    ) -> Result<FileKey, AgeError> {
+        match (stanza, recipient) {
+            (TaggedStanza::P256V2(line), TaggedRecipient::P256(p256_recipient)) => {
+                let sk_recip = PivKemPrivateKey::new(
+                    &*self.backend,
+                    &self.rt,
+                    stub.serial,
+                    stub.slot,
+                    stub.pin_prompt_description(),
+                    p256_recipient.hpke_public_key(),
+                );
+                line.unwrap_file_key::<PivDhP256HkdfSha256<'_>>(p256_recipient, &sk_recip)
+                    .map_err(|err| sk_recip.take_error().unwrap_or(err))
+            }
+        }
     }
 }
 
@@ -118,7 +130,7 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
         _callbacks: impl Callbacks<identity::Error>,
     ) -> io::Result<HashMap<usize, Result<FileKey, Vec<identity::Error>>>> {
         let mut results = HashMap::new();
-        let mut cert_cache: HashMap<(Serial, u8), Result<Recipient, String>> = HashMap::new();
+        let mut cert_cache: HashMap<(Serial, u8), Result<TaggedRecipient, String>> = HashMap::new();
 
         for (file_index, stanzas) in files.into_iter().enumerate() {
             let mut file_errors = Vec::new();
@@ -126,12 +138,12 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
             let mut user_cancelled = false;
 
             for (stanza_index, stanza) in stanzas.iter().enumerate() {
-                if stanza.tag != STANZA_TAG {
+                let Some(parsed) = TaggedStanza::parse(stanza) else {
                     continue;
-                }
+                };
 
-                let line = match RecipientLine::from_stanza(stanza) {
-                    Ok(line) => line,
+                let tagged_stanza = match parsed {
+                    Ok(stanza) => stanza,
                     Err(err) => {
                         file_errors.push(identity::Error::Stanza {
                             file_index,
@@ -146,10 +158,7 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
                 let matching_stubs: Vec<(usize, Stub)> = self
                     .stubs
                     .iter()
-                    .filter(|(_, stub)| {
-                        let StubBinding::Tag(stub_tag) = stub.binding;
-                        line.matches_pk_sha256(&stub_tag)
-                    })
+                    .filter(|(_, stub)| stub.binding.matches_stanza(&tagged_stanza))
                     .copied()
                     .collect();
 
@@ -165,16 +174,7 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
                         }
                     };
 
-                    let sk_recip = PivKemPrivateKey::new(
-                        &*self.backend,
-                        &self.rt,
-                        &stub,
-                        recipient.hpke_public_key(),
-                    );
-                    match line
-                        .unwrap_file_key::<PivDhP256HkdfSha256<'_>>(&recipient, &sk_recip)
-                        .map_err(|err| sk_recip.take_error().unwrap_or(err))
-                    {
+                    match self.unwrap_stanza(&tagged_stanza, &stub, &recipient) {
                         Ok(file_key) => {
                             unwrapped = Some(file_key);
                             break;
@@ -216,235 +216,5 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
         }
 
         Ok(results)
-    }
-}
-
-/// Run the C2SP `age-plugin` `identity-v1` state machine over arbitrary `Read`/`Write` streams.
-///
-/// # Errors
-///
-/// Returns an `io::Error` if reading from `reader` or writing to `writer` fails,
-/// or if the peer sends malformed plugin protocol stanzas.
-pub(crate) fn run_identity_v1<R: Read, W: Write>(
-    reader: R,
-    writer: W,
-    mut plugin: impl IdentityPluginV1,
-) -> io::Result<()> {
-    let mut conn = IoConnection::new(reader, writer);
-
-    let (identities, stanzas) = receive_identity_phase1(&mut conn)?;
-
-    let identities = identities.and_then(|items| {
-        let errors: Vec<_> = items
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                bech32_decode(
-                    &item,
-                    |_| "invalid Bech32 encoding",
-                    |hrp| {
-                        parse_identity_hrp(hrp.as_str())
-                            .map(|_| ())
-                            .ok_or("invalid HRP")
-                    },
-                    |hrp, bytes| Ok((hrp, SecretSlice::from(bytes.collect::<Vec<_>>()))),
-                )
-                .map_err(|message| identity::Error::Identity {
-                    index,
-                    message: message.to_owned(),
-                })
-                .and_then(|(hrp, bytes)| {
-                    let name = parse_identity_hrp(hrp.as_str()).unwrap_or_default();
-                    plugin.add_identity(index, &name, bytes.expose_secret())
-                })
-                .err()
-            })
-            .collect();
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
-    });
-
-    let stanzas = stanzas.and_then(|recipient_stanzas| {
-        let mut grouped: Vec<Vec<Stanza>> = Vec::new();
-        let mut errors = Vec::new();
-        for (file_index, stanza) in recipient_stanzas {
-            if let Some(file) = grouped.get_mut(file_index) {
-                file.push(stanza);
-            } else if grouped.len() == file_index {
-                grouped.push(vec![stanza]);
-            } else {
-                errors.push(identity::Error::Internal {
-                    message: format!(
-                        "{RECIPIENT_STANZA} file indices are not ordered and monotonically increasing"
-                    ),
-                });
-            }
-        }
-        if errors.is_empty() {
-            Ok(grouped)
-        } else {
-            Err(errors)
-        }
-    });
-
-    let result = (|| -> io::Result<()> {
-        let stanzas = match (identities, stanzas) {
-            (Ok(()), Ok(stanzas)) => stanzas,
-            (Err(e1), Err(e2)) => {
-                for error in e1.into_iter().chain(e2) {
-                    send_identity_error(&mut conn, &error)?;
-                }
-                return Ok(());
-            }
-            (Err(errors), _) | (_, Err(errors)) => {
-                for error in errors {
-                    send_identity_error(&mut conn, &error)?;
-                }
-                return Ok(());
-            }
-        };
-
-        let unwrapped = plugin.unwrap_file_keys(stanzas, IoIdentityCallbacks(&mut conn))?;
-        for (file_index, file_key) in unwrapped {
-            match file_key {
-                Ok(file_key) => {
-                    let idx_str = file_index.to_string();
-                    conn.bidir_command("file-key", &[&idx_str], file_key.expose_secret())?
-                        .map_err(|e| io::Error::other(format!("unexpected error: {e}")))?;
-                }
-                Err(errors) => {
-                    for error in errors {
-                        send_identity_error(&mut conn, &error)?;
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    })();
-
-    result?;
-    conn.done()
-}
-
-type IdentityPhase1Result = (
-    Result<Vec<String>, Vec<identity::Error>>,
-    Result<Vec<(usize, Stanza)>, Vec<identity::Error>>,
-);
-
-fn receive_identity_phase1<R: Read, W: Write>(
-    conn: &mut IoConnection<R, W>,
-) -> io::Result<IdentityPhase1Result> {
-    let mut identities: Result<Vec<String>, Vec<identity::Error>> = Ok(Vec::new());
-    let mut stanzas: Result<Vec<(usize, Stanza)>, Vec<identity::Error>> = Ok(Vec::new());
-
-    loop {
-        let mut stanza = conn.receive()?;
-        if stanza.tag == COMMAND_DONE {
-            break;
-        }
-        match stanza.tag.as_str() {
-            ADD_IDENTITY => {
-                let res = match (&stanza.args[..], &stanza.body[..]) {
-                    ([identity], []) => Ok(identity.clone()),
-                    _ => Err(identity::Error::Internal {
-                        message: format!(
-                            "{ADD_IDENTITY} command must have exactly one metadata argument and no data"
-                        ),
-                    }),
-                };
-                push_validated(res, &mut identities);
-            }
-            RECIPIENT_STANZA => {
-                let res = if stanza.args.len() >= 2 {
-                    let file_index = stanza.args.remove(0);
-                    stanza.tag = stanza.args.remove(0);
-                    file_index
-                        .parse::<usize>()
-                        .map(|i| (i, stanza))
-                        .map_err(|_| identity::Error::Internal {
-                            message: format!(
-                                "first metadata argument to {RECIPIENT_STANZA} must be an integer"
-                            ),
-                        })
-                } else {
-                    Err(identity::Error::Internal {
-                        message: format!(
-                            "{RECIPIENT_STANZA} command must have at least two metadata arguments"
-                        ),
-                    })
-                };
-                push_validated(res, &mut stanzas);
-            }
-            _ => {}
-        }
-    }
-
-    Ok((identities, stanzas))
-}
-
-fn send_identity_error<R: Read, W: Write>(
-    conn: &mut IoConnection<R, W>,
-    error: &identity::Error,
-) -> io::Result<()> {
-    let (kind, first, second, message) = match error {
-        identity::Error::Identity { index, message } => {
-            ("identity", Some(index.to_string()), None, message.as_str())
-        }
-        identity::Error::Internal { message } => ("internal", None, None, message.as_str()),
-        identity::Error::Stanza {
-            file_index,
-            stanza_index,
-            message,
-        } => (
-            "stanza",
-            Some(file_index.to_string()),
-            Some(stanza_index.to_string()),
-            message.as_str(),
-        ),
-    };
-    let metadata: Vec<&str> = match (&first, &second) {
-        (Some(a), Some(b)) => vec![kind, a.as_str(), b.as_str()],
-        (Some(a), None) => vec![kind, a.as_str()],
-        _ => vec![kind],
-    };
-    conn.bidir_command("error", &metadata, message.as_bytes())?
-        .map_err(|e| io::Error::other(format!("unexpected error response: {e}")))?;
-    Ok(())
-}
-
-struct IoIdentityCallbacks<'a, R: Read, W: Write>(&'a mut IoConnection<R, W>);
-
-impl<R: Read, W: Write> Callbacks<identity::Error> for IoIdentityCallbacks<'_, R, W> {
-    fn message(&mut self, message: &str) -> age_core::plugin::Result<()> {
-        self.0
-            .bidir_command("msg", &[], message.as_bytes())
-            .map(|res| res.map(|_| ()))
-    }
-
-    fn confirm(
-        &mut self,
-        message: &str,
-        yes_string: &str,
-        no_string: Option<&str>,
-    ) -> age_core::plugin::Result<bool> {
-        send_confirm(self.0, message, yes_string, no_string)
-    }
-
-    fn request_public(&mut self, message: &str) -> age_core::plugin::Result<String> {
-        send_request_public(self.0, message)
-    }
-
-    fn request_secret(&mut self, message: &str) -> age_core::plugin::Result<SecretString> {
-        send_request_secret(self.0, message)
-    }
-
-    fn error(&mut self, error: identity::Error) -> age_core::plugin::Result<()> {
-        send_identity_error(self.0, &error)?;
-        Ok(Ok(()))
     }
 }

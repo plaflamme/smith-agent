@@ -1,16 +1,15 @@
-//! Core C2SP `age` tagged recipient (`p256tagv2`) cryptography, identity stub
-//! encoding, PIV smart-card backend abstractions, and the [`AgeAgent`] Unix-socket
+//! Core C2SP `age` tagged recipient cryptography, identity stub encoding,
+//! PIV smart-card backend abstractions, and the [`AgeAgent`] Unix-socket
 //! server for `smith-agent`.
 
-pub mod backend;
 pub mod error;
-pub mod p256tag;
-mod piv_data;
-mod piv_pk;
-pub mod plugin;
-pub mod query;
+pub(crate) mod piv;
+pub(crate) mod plugin;
+pub(crate) mod query;
 mod server;
-pub mod stub;
-mod tlv;
+pub(crate) mod stub;
+pub(crate) mod tag;
 
+pub use error::AgeError;
+pub use piv::{AGE_PIV_SLOTS, AgePivBackend};
 pub use server::AgeAgent;

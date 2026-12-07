@@ -4,10 +4,10 @@ use smith_core::card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot
 use tracing::debug;
 
 use crate::{
-    backend::{AgePivBackend, ParsedPivCertificate, retired_slot_from_byte, retired_slot_to_byte},
     error::AgeError,
-    p256tag::Recipient,
+    piv::{AgePivBackend, ParsedPivCertificate, retired_slot_from_byte, retired_slot_to_byte},
     stub::{Stub, StubBinding},
+    tag::TaggedRecipient,
 };
 
 /// Parse optional `serial=<u32>` and `slot=<hex>` tokens from an `identity` query line.
@@ -91,7 +91,7 @@ pub async fn list_recipients(
                 continue;
             }
         };
-        let recipient = Recipient::from_public_key(parsed.public_key);
+        let recipient = TaggedRecipient::from_p256_public_key(parsed.public_key);
         write_cert_metadata(&mut out, &cert, &parsed);
         let _ = writeln!(out, "{recipient}");
     }
@@ -158,11 +158,11 @@ pub async fn export_identities(
                 continue;
             }
         };
-        let recipient = Recipient::from_public_key(parsed.public_key);
+        let recipient = TaggedRecipient::from_p256_public_key(parsed.public_key);
         let stub = Stub::new(
             cert.serial,
             cert.slot,
-            StubBinding::Tag(recipient.pk_sha256()),
+            StubBinding::for_recipient(&recipient),
         )?;
         write_cert_metadata(&mut out, &cert, &parsed);
         let _ = writeln!(out, "# Recipient: {recipient}");

@@ -2,10 +2,12 @@ use std::{fmt, str::FromStr};
 
 use bech32::{Bech32, Hrp, primitives::decode::CheckedHrpstring};
 use smith_core::card::{PivSlot as Slot, Serial};
+use subtle::ConstantTimeEq;
 
 use crate::{
-    backend::{retired_slot_from_byte, retired_slot_to_byte},
     error::AgeError,
+    piv::{retired_slot_from_byte, retired_slot_to_byte},
+    tag::{TaggedRecipient, TaggedStanza},
 };
 
 /// Age plugin name used in identity stubs and recipient/identity plugin invocation.
@@ -25,6 +27,34 @@ pub const STUB_V1_LEN: usize = 38;
 pub enum StubBinding {
     /// Version 1 (`p256tagv2`): `SHA-256(compressed_33B_p256_point)`.
     Tag([u8; 32]),
+}
+
+impl StubBinding {
+    /// Construct the [`StubBinding`] corresponding to `recipient`.
+    #[must_use]
+    pub(crate) fn for_recipient(recipient: &TaggedRecipient) -> Self {
+        match recipient {
+            TaggedRecipient::P256(r) => Self::Tag(r.pk_sha256()),
+        }
+    }
+
+    /// Constant-time check whether this stub binding matches `recipient`.
+    #[must_use]
+    pub(crate) fn matches_recipient(&self, recipient: &TaggedRecipient) -> bool {
+        match (self, recipient) {
+            (Self::Tag(expected), TaggedRecipient::P256(r)) => {
+                bool::from(r.pk_sha256().ct_eq(expected))
+            }
+        }
+    }
+
+    /// Constant-time check whether `stanza`'s 4-byte tag matches this stub binding.
+    #[must_use]
+    pub(crate) fn matches_stanza(&self, stanza: &TaggedStanza) -> bool {
+        match (self, stanza) {
+            (Self::Tag(pk_sha256), TaggedStanza::P256V2(line)) => line.matches_pk_sha256(pk_sha256),
+        }
+    }
 }
 
 /// Decoded `AGE-PLUGIN-SMITH-AGENT-1...` identity stub.
@@ -75,7 +105,7 @@ impl Stub {
 
     /// Encode this stub into its 38-byte binary representation.
     #[must_use]
-    pub const fn to_bytes(&self) -> [u8; STUB_V1_LEN] {
+    pub const fn to_bytes(self) -> [u8; STUB_V1_LEN] {
         self.bytes
     }
 
@@ -141,7 +171,7 @@ impl Stub {
     /// Encode this stub as an uppercase Bech32 age plugin identity string
     /// (`AGE-PLUGIN-SMITH-AGENT-1...`).
     #[must_use]
-    pub fn to_bech32(&self) -> String {
+    pub fn to_bech32(self) -> String {
         let hrp = Hrp::parse_unchecked(IDENTITY_HRP);
         bech32::encode_upper::<Bech32>(hrp, &self.to_bytes()).unwrap_or_else(|_| String::new())
     }
