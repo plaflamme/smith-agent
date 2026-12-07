@@ -5,9 +5,7 @@ use age_core::{
     primitives::{bech32_encode_to_fmt, hpke_open, hpke_seal},
     secrecy::ExposeSecret,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use bech32::{Bech32, Hrp, primitives::decode::CheckedHrpstring};
-use hkdf::Hkdf;
 use hpke::{
     Deserializable, Serializable,
     kem::{DhP256HkdfSha256, Kem as KemTrait},
@@ -19,6 +17,11 @@ use subtle::ConstantTimeEq;
 
 use crate::error::AgeError;
 
+use super::{BODY_LEN, TAG_LEN, compute_hkdf_tag, encode_two_arg_stanza, parse_two_arg_stanza};
+
+/// Plugin recipient name (HRP suffix after `age1`) for `age1tag1...`.
+pub(crate) const PLUGIN_RECIPIENT_NAME: &str = "tag";
+
 /// Bech32 human-readable part (HRP) for C2SP `p256tagv2` recipients (`age1tag1...`).
 const RECIPIENT_HRP: &str = "age1tag";
 
@@ -28,14 +31,8 @@ pub(crate) const STANZA_TAG: &str = "p256tagv2";
 /// HPKE `info` domain-separation string and HKDF-Extract salt for `p256tagv2`.
 const HPKE_INFO: &[u8] = b"age-encryption.org/p256tagv2";
 
-/// Byte length of the `p256tagv2` stanza tag argument.
-const TAG_LEN: usize = 4;
-
 /// Byte length of an uncompressed SEC-1 P-256 ephemeral public key (`enc`).
 const ENC_LEN: usize = 65;
-
-/// Byte length of a `p256tagv2` stanza body (`16B FileKey + 16B Poly1305 tag`).
-const BODY_LEN: usize = 32;
 
 /// C2SP `p256tagv2` recipient (`age1tag1...`) backed by a compressed 33-byte P-256 public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,14 +171,12 @@ pub(crate) struct RecipientLine {
 
 impl From<RecipientLine> for Stanza {
     fn from(line: RecipientLine) -> Self {
-        Self {
-            tag: STANZA_TAG.to_owned(),
-            args: vec![
-                STANDARD_NO_PAD.encode(line.tag),
-                STANDARD_NO_PAD.encode(line.enc.to_bytes()),
-            ],
-            body: line.body.to_vec(),
-        }
+        encode_two_arg_stanza(
+            STANZA_TAG,
+            line.tag,
+            line.enc.to_bytes().as_slice(),
+            line.body,
+        )
     }
 }
 
@@ -197,51 +192,15 @@ impl RecipientLine {
     ///
     /// Returns [`AgeError::InvalidStanza`] if any structural or encoding check fails.
     pub(crate) fn from_stanza(stanza: &Stanza) -> Result<Self, AgeError> {
-        if stanza.tag != STANZA_TAG {
-            return Err(AgeError::InvalidStanza(format!(
-                "expected stanza tag '{STANZA_TAG}', got '{}'",
-                stanza.tag
-            )));
-        }
-        if stanza.args.len() != 2 {
-            return Err(AgeError::InvalidStanza(format!(
-                "expected 2 stanza arguments, got {}",
-                stanza.args.len()
-            )));
-        }
-        if stanza.body.len() != BODY_LEN {
-            return Err(AgeError::InvalidStanza(format!(
-                "expected {BODY_LEN}-byte stanza body, got {} bytes",
-                stanza.body.len()
-            )));
-        }
-
-        let tag_vec = STANDARD_NO_PAD
-            .decode(&stanza.args[0])
-            .map_err(|err| AgeError::InvalidStanza(format!("invalid base64 tag arg: {err}")))?;
-        let tag: [u8; TAG_LEN] = tag_vec.try_into().map_err(|v: Vec<u8>| {
-            AgeError::InvalidStanza(format!(
-                "expected {TAG_LEN}-byte tag, got {} bytes",
-                v.len()
-            ))
-        })?;
-
-        let enc_vec = STANDARD_NO_PAD
-            .decode(&stanza.args[1])
-            .map_err(|err| AgeError::InvalidStanza(format!("invalid base64 enc arg: {err}")))?;
-        let enc_bytes: [u8; ENC_LEN] = enc_vec.try_into().map_err(|v: Vec<u8>| {
-            AgeError::InvalidStanza(format!(
-                "expected {ENC_LEN}-byte enc key, got {} bytes",
-                v.len()
-            ))
-        })?;
-        let enc = <DhP256HkdfSha256 as KemTrait>::EncappedKey::from_bytes(&enc_bytes)
+        let parsed = parse_two_arg_stanza::<ENC_LEN>(stanza, STANZA_TAG)?;
+        let enc = <DhP256HkdfSha256 as KemTrait>::EncappedKey::from_bytes(&parsed.enc)
             .map_err(|err| AgeError::InvalidStanza(format!("invalid P-256 enc point: {err}")))?;
 
-        let mut body = [0u8; BODY_LEN];
-        body.copy_from_slice(&stanza.body);
-
-        Ok(Self { tag, enc, body })
+        Ok(Self {
+            tag: parsed.tag,
+            enc,
+            body: parsed.body,
+        })
     }
 
     /// Constant-time check whether this stanza's 4-byte tag matches `pk_sha256`.
@@ -297,17 +256,12 @@ impl RecipientLine {
 /// `HKDF-Extract-SHA256(salt = b"age-encryption.org/p256tagv2", ikm = enc_65B || pk_sha256_32B)[..4]`.
 #[must_use]
 fn compute_p256tagv2_tag(pk_sha256: &[u8; 32], enc_65b: &[u8; ENC_LEN]) -> [u8; TAG_LEN] {
-    let mut ikm = [0u8; ENC_LEN + 32];
-    ikm[..ENC_LEN].copy_from_slice(enc_65b);
-    ikm[ENC_LEN..].copy_from_slice(pk_sha256);
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(HPKE_INFO), &ikm);
-    let mut tag = [0u8; TAG_LEN];
-    tag.copy_from_slice(&prk[..TAG_LEN]);
-    tag
+    compute_hkdf_tag(HPKE_INFO, &[enc_65b, pk_sha256])
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
     use hpke::{
         OpModeR, OpModeS, aead::ChaCha20Poly1305, kdf::HkdfSha256, single_shot_open,
         single_shot_seal_with_rng,

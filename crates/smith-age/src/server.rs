@@ -13,7 +13,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    backend::AgePivBackend,
+    piv::AgePivBackend,
     plugin::{self, AgeIdentityPlugin, AgeRecipientPlugin},
     query,
 };
@@ -189,8 +189,8 @@ mod tests {
     use x509_cert::builder::Builder;
     use zeroize::Zeroizing;
 
-    use crate::p256tag::{Recipient, RecipientLine};
     use crate::stub::{Stub, StubBinding};
+    use crate::tag::p256::{Recipient, RecipientLine};
 
     use super::*;
 

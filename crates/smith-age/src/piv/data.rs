@@ -20,7 +20,9 @@ use smith_core::card::PivSlot as Slot;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{error::AgeError, tlv::iter_ber_tlv};
+use crate::error::AgeError;
+
+use super::tlv::iter_ber_tlv;
 
 /// Magic header prefix for C2SP `piv-data` slot data objects.
 const PIV_DATA_MAGIC: &[u8; 17] = b"c2sp.org/piv-data";
@@ -464,8 +466,8 @@ fn unseal_piv_data_entry(
 mod tests {
     use p256::{SecretKey, elliptic_curve::sec1::ToSec1Point};
 
+    use super::super::tlv::encode_ber_tlv;
     use super::*;
-    use crate::tlv::encode_ber_tlv;
 
     /// Fixed 26-byte ASN.1 DER prefix for a normalized P-256 `SubjectPublicKeyInfo`
     /// (`id-ecPublicKey`, `namedCurve` `secp256r1`, uncompressed 65-byte point).
