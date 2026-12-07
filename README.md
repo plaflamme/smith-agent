@@ -82,6 +82,16 @@ Enable `services.smith-agent` in Home Manager to install `smithd`, set `SSH_AUTH
 
 See the [Home Manager module options](https://plaflamme.github.io/smith-agent/options.html) for all settings.
 
+To expose `pkgs.smith-agent`, `pkgs.age-plugin-smith-agent`, and register `age-plugin-smith-agent` in `pkgs.age.plugins` (so `age` finds the plugin in its own wrapped `PATH`), add `smith-agent.overlays.default` to `nixpkgs.overlays`:
+
+```nix
+nixpkgs.overlays = [ smith-agent.overlays.default ];
+
+environment.systemPackages = [
+  (pkgs.age.withPlugins (p: [ p.age-plugin-smith-agent ]))
+];
+```
+
 On macOS, `ssh.socket`, `gpg.socket`, and `age.socket` resolve relative to `home.homeDirectory` unless you give an absolute path. Set `pinentry.package = pkgs.pinentry_mac` for native PIN dialogs. To match GnuPG's default macOS socket path, set `gpg.socket = ".gnupg/S.gpg-agent"`. When `age.enable = true`, `age.socket` defaults to `"smithd/age.socket"`. If you set a custom `age.socket`, Home Manager exports `SMITH_AGE_SOCK` to that path.
 
 ### GnuPG Setup
