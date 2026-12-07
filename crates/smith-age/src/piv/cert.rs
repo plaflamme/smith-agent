@@ -3,7 +3,10 @@
 use ml_kem::EncapsulationKey768;
 use p256::pkcs8::DecodePublicKey;
 use x509_cert::{
-    der::{Decode, Encode, oid::ObjectIdentifier},
+    der::{
+        Decode, Encode,
+        oid::{ObjectIdentifier, db::fips203::ID_ALG_ML_KEM_768},
+    },
     spki::SubjectPublicKeyInfoRef,
 };
 
@@ -12,10 +15,6 @@ use crate::{error::AgeError, tag::mlkem768p256::EK_PQ_LEN};
 /// X.509 v3 certificate extension OID carrying the ML-KEM-768 SPKI per `c2sp.org/piv-hybrid`.
 pub(crate) const PIV_HYBRID_MLKEM768_EXT_OID: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.64829.3.1");
-
-/// `id-alg-ml-kem-768` OID (`2.16.840.1.101.3.4.4.2`, NIST CSOR / RFC 9935).
-const ID_ALG_ML_KEM_768_OID: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.4.2");
 
 /// Parsed P-256 public key, optional ML-KEM-768 encapsulation key, and optional
 /// subject metadata extracted from a PIV X.509 certificate.
@@ -37,7 +36,7 @@ fn parse_mlkem768_spki(der: &[u8]) -> Result<EncapsulationKey768, AgeError> {
         AgeError::InvalidCertificate(format!("invalid ML-KEM-768 SPKI DER: {err}"))
     })?;
 
-    if spki.algorithm.oid != ID_ALG_ML_KEM_768_OID {
+    if spki.algorithm.oid != ID_ALG_ML_KEM_768 {
         return Err(AgeError::InvalidCertificate(format!(
             "unexpected ML-KEM-768 SPKI algorithm OID: {}",
             spki.algorithm.oid
@@ -135,6 +134,7 @@ mod tests {
         der::{
             Any, Decode, Encode,
             asn1::{BitString, Null, OctetString, UtcTime},
+            oid::db::fips203::ID_ALG_ML_KEM_512,
         },
         ext::{Extension, ToExtension},
         name::Name,
@@ -218,12 +218,8 @@ mod tests {
         let ext = Extension {
             extn_id: PIV_HYBRID_MLKEM768_EXT_OID,
             critical: true,
-            extn_value: OctetString::new(mlkem_spki_der(
-                ID_ALG_ML_KEM_768_OID,
-                None,
-                &ek.to_bytes(),
-            ))
-            .unwrap(),
+            extn_value: OctetString::new(mlkem_spki_der(ID_ALG_ML_KEM_768, None, &ek.to_bytes()))
+                .unwrap(),
         };
         let cert = build_unsigned_cert(Some(vec![ext]));
         let parsed = ParsedPivCertificate::try_from(&cert).expect("parse unsigned hybrid cert");
@@ -242,7 +238,7 @@ mod tests {
     fn rejects_non_critical_malformed_duplicate_and_non_canonical_mlkem768_extensions() {
         let ek = test_ek();
         let ek_bytes = ek.to_bytes();
-        let valid_spki = mlkem_spki_der(ID_ALG_ML_KEM_768_OID, None, &ek_bytes);
+        let valid_spki = mlkem_spki_der(ID_ALG_ML_KEM_768, None, &ek_bytes);
 
         // Non-critical extension
         let non_critical = build_unsigned_cert(Some(vec![Extension {
@@ -274,11 +270,7 @@ mod tests {
         ));
 
         // Wrong OID (ML-KEM-512 instead of ML-KEM-768)
-        let bad_oid = mlkem_spki_der(
-            ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.4.1"),
-            None,
-            &ek_bytes,
-        );
+        let bad_oid = mlkem_spki_der(ID_ALG_ML_KEM_512, None, &ek_bytes);
         let bad_oid_cert = build_unsigned_cert(Some(vec![Extension {
             extn_id: PIV_HYBRID_MLKEM768_EXT_OID,
             critical: true,
@@ -290,8 +282,7 @@ mod tests {
         ));
 
         // Non-absent parameters (NULL)
-        let with_null_params =
-            mlkem_spki_der(ID_ALG_ML_KEM_768_OID, Some(Any::from(Null)), &ek_bytes);
+        let with_null_params = mlkem_spki_der(ID_ALG_ML_KEM_768, Some(Any::from(Null)), &ek_bytes);
         let null_params_cert = build_unsigned_cert(Some(vec![Extension {
             extn_id: PIV_HYBRID_MLKEM768_EXT_OID,
             critical: true,
@@ -303,7 +294,7 @@ mod tests {
         ));
 
         // Wrong key length
-        let short_spki = mlkem_spki_der(ID_ALG_ML_KEM_768_OID, None, &ek_bytes[..EK_PQ_LEN - 1]);
+        let short_spki = mlkem_spki_der(ID_ALG_ML_KEM_768, None, &ek_bytes[..EK_PQ_LEN - 1]);
         let short_cert = build_unsigned_cert(Some(vec![Extension {
             extn_id: PIV_HYBRID_MLKEM768_EXT_OID,
             critical: true,
@@ -322,7 +313,7 @@ mod tests {
             extn_id: PIV_HYBRID_MLKEM768_EXT_OID,
             critical: true,
             extn_value: OctetString::new(mlkem_spki_der(
-                ID_ALG_ML_KEM_768_OID,
+                ID_ALG_ML_KEM_768,
                 None,
                 &non_canonical_ek,
             ))
