@@ -16,7 +16,7 @@ use crate::{
         kem::{PivDhP256HkdfSha256, PivKemPrivateKey},
         retired_slot_to_byte,
     },
-    stub::{PLUGIN_NAME, Stub},
+    stub::{PLUGIN_NAME, Stub, StubBinding},
     tag::{TaggedRecipient, TaggedStanza},
 };
 
@@ -41,42 +41,52 @@ impl AgeIdentityPlugin {
     fn resolve_stub_recipient(
         &self,
         stub: &Stub,
-        cache: &mut HashMap<(Serial, u8), Result<TaggedRecipient, String>>,
+        cache: &mut HashMap<(Serial, u8), Result<ParsedPivCertificate, String>>,
     ) -> Result<TaggedRecipient, String> {
         let slot_byte = retired_slot_to_byte(stub.slot)
             .ok_or_else(|| "slot is not a PIV retired slot".to_owned())?;
         let key = (stub.serial, slot_byte);
 
-        if let Some(cached) = cache.get(&key) {
-            return cached.clone();
-        }
-
-        let result = match self
-            .rt
-            .block_on(self.backend.read_certificate(stub.serial, stub.slot))
-        {
-            Ok(CardOperationOutcome::Completed(cert_info)) => {
-                ParsedPivCertificate::try_from(&cert_info.cert)
-                    .map(|parsed| TaggedRecipient::from_p256_public_key(parsed.public_key))
-                    .map_err(|err| err.to_string())
-                    .and_then(|recipient| {
-                        if stub.binding.matches_recipient(&recipient) {
-                            Ok(recipient)
-                        } else {
-                            Err(
-                                "PIV slot certificate public key does not match identity stub"
-                                    .into(),
-                            )
-                        }
-                    })
-            }
-            Ok(CardOperationOutcome::NotFound) => Err("smart card or PIV slot not found".into()),
-            Ok(CardOperationOutcome::UserCancelled) => Err("PIN entry cancelled by user".into()),
-            Err(err) => Err(err.to_string()),
+        let parsed = if let Some(cached) = cache.get(&key) {
+            cached.clone()?
+        } else {
+            let result = match self
+                .rt
+                .block_on(self.backend.read_certificate(stub.serial, stub.slot))
+            {
+                Ok(CardOperationOutcome::Completed(cert_info)) => {
+                    ParsedPivCertificate::try_from(&cert_info.cert).map_err(|err| err.to_string())
+                }
+                Ok(CardOperationOutcome::NotFound) => {
+                    Err("smart card or PIV slot not found".into())
+                }
+                Ok(CardOperationOutcome::UserCancelled) => {
+                    Err("PIN entry cancelled by user".into())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            cache.insert(key, result.clone());
+            result?
         };
 
-        cache.insert(key, result.clone());
-        result
+        let recipient = match (&stub.binding, &parsed.mlkem768_ek) {
+            (StubBinding::Tag(_), _) => TaggedRecipient::from_p256_public_key(parsed.public_key),
+            (StubBinding::TagPq(_), Some(ek_pq)) => {
+                TaggedRecipient::from_hybrid_keys(ek_pq, &parsed.public_key)
+            }
+            (StubBinding::TagPq(_), None) => {
+                return Err(
+                    "PIV slot certificate does not contain an ML-KEM-768 public key extension"
+                        .into(),
+                );
+            }
+        };
+
+        if stub.binding.matches_recipient(&recipient) {
+            Ok(recipient)
+        } else {
+            Err("PIV slot certificate public key does not match identity stub".into())
+        }
     }
 
     fn unwrap_stanza(
@@ -98,6 +108,14 @@ impl AgeIdentityPlugin {
                 line.unwrap_file_key::<PivDhP256HkdfSha256<'_>>(p256_recipient, &sk_recip)
                     .map_err(|err| sk_recip.take_error().unwrap_or(err))
             }
+            (TaggedStanza::MlKem768P256V2(_), TaggedRecipient::MlKem768P256(_)) => {
+                Err(AgeError::Crypto(
+                    "mlkem768p256tagv2 PIV hybrid decryption is not yet implemented".into(),
+                ))
+            }
+            _ => Err(AgeError::InvalidStanza(
+                "stanza scheme does not match recipient".into(),
+            )),
         }
     }
 }
@@ -130,7 +148,8 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
         _callbacks: impl Callbacks<identity::Error>,
     ) -> io::Result<HashMap<usize, Result<FileKey, Vec<identity::Error>>>> {
         let mut results = HashMap::new();
-        let mut cert_cache: HashMap<(Serial, u8), Result<TaggedRecipient, String>> = HashMap::new();
+        let mut cert_cache: HashMap<(Serial, u8), Result<ParsedPivCertificate, String>> =
+            HashMap::new();
 
         for (file_index, stanzas) in files.into_iter().enumerate() {
             let mut file_errors = Vec::new();

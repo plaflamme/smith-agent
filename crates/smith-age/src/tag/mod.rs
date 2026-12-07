@@ -1,6 +1,7 @@
-//! Pure C2SP `age` tagged-recipient cryptography (`p256tagv2`, and future
-//! schemes such as `mlkem768p256tagv2` and legacy decrypt-only stanzas).
+//! Pure C2SP `age` tagged-recipient cryptography (`p256tagv2`, `mlkem768p256tagv2`,
+//! and future legacy decrypt-only stanzas).
 
+pub(crate) mod mlkem768p256;
 pub(crate) mod p256;
 
 use std::fmt;
@@ -24,6 +25,8 @@ pub(crate) const BODY_LEN: usize = 32;
 pub(crate) enum TaggedRecipient {
     /// C2SP `p256tagv2` recipient (`age1tag1...`).
     P256(p256::Recipient),
+    /// C2SP `mlkem768p256tagv2` hybrid recipient (`age1tagpq1...`).
+    MlKem768P256(mlkem768p256::Recipient),
 }
 
 impl TaggedRecipient {
@@ -39,6 +42,9 @@ impl TaggedRecipient {
             p256::PLUGIN_RECIPIENT_NAME => {
                 p256::Recipient::from_compressed_bytes(bytes).map(Self::P256)
             }
+            mlkem768p256::PLUGIN_RECIPIENT_NAME => {
+                mlkem768p256::Recipient::from_bytes(bytes).map(Self::MlKem768P256)
+            }
             other => Err(AgeError::InvalidRecipient(format!(
                 "unsupported recipient plugin '{other}'"
             ))),
@@ -51,11 +57,21 @@ impl TaggedRecipient {
         Self::P256(p256::Recipient::from_public_key(public_key))
     }
 
+    /// Construct an `mlkem768p256tagv2` [`TaggedRecipient`] from validated ML-KEM-768 and P-256 public keys.
+    #[must_use]
+    pub(crate) fn from_hybrid_keys(
+        ek_pq: &ml_kem::EncapsulationKey768,
+        public_key: &::p256::PublicKey,
+    ) -> Self {
+        Self::MlKem768P256(mlkem768p256::Recipient::from_keys(ek_pq, public_key))
+    }
+
     /// Returns `true` if this recipient requires the `postquantum` plugin label.
     #[must_use]
     pub(crate) const fn is_postquantum(&self) -> bool {
         match self {
             Self::P256(_) => false,
+            Self::MlKem768P256(_) => true,
         }
     }
 
@@ -64,6 +80,7 @@ impl TaggedRecipient {
     pub(crate) fn wrap_file_key(&self, file_key: &FileKey, rng: &mut impl CryptoRng) -> Stanza {
         match self {
             Self::P256(recipient) => recipient.wrap_file_key(file_key, rng).into(),
+            Self::MlKem768P256(recipient) => recipient.wrap_file_key(file_key, rng).into(),
         }
     }
 }
@@ -72,6 +89,7 @@ impl fmt::Display for TaggedRecipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::P256(recipient) => fmt::Display::fmt(recipient, f),
+            Self::MlKem768P256(recipient) => fmt::Display::fmt(recipient, f),
         }
     }
 }
@@ -81,6 +99,8 @@ impl fmt::Display for TaggedRecipient {
 pub(crate) enum TaggedStanza {
     /// C2SP `p256tagv2` stanza.
     P256V2(p256::RecipientLine),
+    /// C2SP `mlkem768p256tagv2` stanza.
+    MlKem768P256V2(Box<mlkem768p256::RecipientLine>),
 }
 
 impl TaggedStanza {
@@ -91,6 +111,10 @@ impl TaggedStanza {
     pub(crate) fn parse(stanza: &Stanza) -> Option<Result<Self, AgeError>> {
         match stanza.tag.as_str() {
             p256::STANZA_TAG => Some(p256::RecipientLine::from_stanza(stanza).map(Self::P256V2)),
+            mlkem768p256::STANZA_TAG => Some(
+                mlkem768p256::RecipientLine::from_stanza(stanza)
+                    .map(|line| Self::MlKem768P256V2(Box::new(line))),
+            ),
             _ => None,
         }
     }

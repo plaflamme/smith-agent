@@ -2,7 +2,7 @@
 name = "smith-age"
 version.workspace = true
 edition.workspace = true
-description = "age plugin protocol frontend and C2SP p256tagv2 cryptography for smith-agent"
+description = "age plugin protocol frontend and C2SP tagged recipient cryptography for smith-agent"
 
 [dependencies]
 aes-gcm = { version = "0.11", features = ["zeroize"] }
@@ -14,8 +14,10 @@ hkdf = "0.13"
 hpke = { version = "0.15", default-features = false, features = [
     "alloc",
     "chacha",
+    "mlkem",
     "nistp",
 ] }
+ml-kem = { version = "0.3", features = ["zeroize"] }
 p256 = { version = "0.14", features = ["ecdh", "pkcs8", "std"] }
 rand = "0.10"
 sha2 = "0.11"
