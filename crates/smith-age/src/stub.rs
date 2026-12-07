@@ -19,7 +19,10 @@ pub const IDENTITY_HRP: &str = "age-plugin-smith-agent-";
 /// Stub format version for `p256tagv2`.
 pub const STUB_VERSION_P256TAGV2: u8 = 1;
 
-/// Exact byte length of a v1 binary stub payload (`4B serial || 1B slot || 1B version || 32B tag`).
+/// Stub format version for `mlkem768p256tagv2`.
+pub const STUB_VERSION_MLKEM768P256TAGV2: u8 = 2;
+
+/// Exact byte length of a v1/v2 binary stub payload (`4B serial || 1B slot || 1B version || 32B tag`).
 pub const STUB_V1_LEN: usize = 38;
 
 /// Cryptographic key-binding payload stored in an identity stub.
@@ -27,6 +30,8 @@ pub const STUB_V1_LEN: usize = 38;
 pub enum StubBinding {
     /// Version 1 (`p256tagv2`): `SHA-256(compressed_33B_p256_point)`.
     Tag([u8; 32]),
+    /// Version 2 (`mlkem768p256tagv2`): `SHA-256(ek_pq_1184B || uncompressed_p256_65B)`.
+    TagPq([u8; 32]),
 }
 
 impl StubBinding {
@@ -35,6 +40,7 @@ impl StubBinding {
     pub(crate) fn for_recipient(recipient: &TaggedRecipient) -> Self {
         match recipient {
             TaggedRecipient::P256(r) => Self::Tag(r.pk_sha256()),
+            TaggedRecipient::MlKem768P256(r) => Self::TagPq(r.pk_sha256()),
         }
     }
 
@@ -45,6 +51,10 @@ impl StubBinding {
             (Self::Tag(expected), TaggedRecipient::P256(r)) => {
                 bool::from(r.pk_sha256().ct_eq(expected))
             }
+            (Self::TagPq(expected), TaggedRecipient::MlKem768P256(r)) => {
+                bool::from(r.pk_sha256().ct_eq(expected))
+            }
+            _ => false,
         }
     }
 
@@ -53,6 +63,10 @@ impl StubBinding {
     pub(crate) fn matches_stanza(&self, stanza: &TaggedStanza) -> bool {
         match (self, stanza) {
             (Self::Tag(pk_sha256), TaggedStanza::P256V2(line)) => line.matches_pk_sha256(pk_sha256),
+            (Self::TagPq(pk_sha256), TaggedStanza::MlKem768P256V2(line)) => {
+                line.matches_pk_sha256(pk_sha256)
+            }
+            _ => false,
         }
     }
 }
@@ -92,6 +106,10 @@ impl Stub {
         match binding {
             StubBinding::Tag(tag) => {
                 bytes[5] = STUB_VERSION_P256TAGV2;
+                bytes[6..38].copy_from_slice(&tag);
+            }
+            StubBinding::TagPq(tag) => {
+                bytes[5] = STUB_VERSION_MLKEM768P256TAGV2;
                 bytes[6..38].copy_from_slice(&tag);
             }
         }
@@ -139,7 +157,7 @@ impl Stub {
         }
 
         let version = bytes[5];
-        if version != STUB_VERSION_P256TAGV2 {
+        if version != STUB_VERSION_P256TAGV2 && version != STUB_VERSION_MLKEM768P256TAGV2 {
             return Err(AgeError::InvalidStub(format!(
                 "unsupported stub version {version}"
             )));
@@ -147,7 +165,7 @@ impl Stub {
 
         if bytes.len() != STUB_V1_LEN {
             return Err(AgeError::InvalidStub(format!(
-                "invalid v1 stub length: expected {STUB_V1_LEN} bytes, got {}",
+                "invalid stub length: expected {STUB_V1_LEN} bytes, got {}",
                 bytes.len()
             )));
         }
@@ -165,7 +183,12 @@ impl Stub {
 
         let mut tag = [0u8; 32];
         tag.copy_from_slice(&bytes[6..38]);
-        Self::new(serial, slot, StubBinding::Tag(tag))
+        let binding = match version {
+            STUB_VERSION_P256TAGV2 => StubBinding::Tag(tag),
+            STUB_VERSION_MLKEM768P256TAGV2 => StubBinding::TagPq(tag),
+            _ => unreachable!("version validated above"),
+        };
+        Self::new(serial, slot, binding)
     }
 
     /// Encode this stub as an uppercase Bech32 age plugin identity string
@@ -214,6 +237,8 @@ impl FromStr for Stub {
 
 #[cfg(test)]
 mod tests {
+    use hpke::{Serializable, kem::Kem as _};
+
     use super::*;
 
     fn sample_serial() -> Serial {
@@ -331,8 +356,8 @@ mod tests {
             Err(AgeError::InvalidStub(_))
         ));
 
-        // Unknown versions (0, 2, 99)
-        for ver in [0_u8, 2, 99] {
+        // Unknown versions (0, 3, 99)
+        for ver in [0_u8, 3, 99] {
             let mut bad_ver = valid;
             bad_ver[5] = ver;
             assert!(matches!(
@@ -389,5 +414,40 @@ mod tests {
             Stub::from_bech32(&mixed),
             Err(AgeError::InvalidStub(_))
         ));
+    }
+
+    #[test]
+    fn stub_v2_tagpq_round_trip_and_cross_scheme_mismatch() {
+        let stub = Stub::new(
+            sample_serial(),
+            Slot::Retired(3),
+            StubBinding::TagPq(sample_tag()),
+        )
+        .expect("construct v2 stub");
+        let bytes = stub.to_bytes();
+        assert_eq!(bytes.len(), STUB_V1_LEN);
+        assert_eq!(bytes[5], STUB_VERSION_MLKEM768P256TAGV2);
+        assert_eq!(&bytes[6..38], &sample_tag());
+        assert_eq!(Stub::from_bytes(&bytes).expect("decode v2 bytes"), stub);
+
+        let bech = stub.to_bech32();
+        assert_eq!(Stub::from_bech32(&bech).expect("decode v2 bech32"), stub);
+
+        // Cross-scheme recipient/stanza matching must return false.
+        let pq_recipient = TaggedRecipient::from_plugin_bytes(
+            "tagpq",
+            hpke::kem::MlKem768P256::derive_keypair(&[5u8; 32])
+                .1
+                .to_bytes()
+                .as_slice(),
+        )
+        .expect("valid pq recipient");
+        let pq_binding = StubBinding::for_recipient(&pq_recipient);
+        assert!(matches!(pq_binding, StubBinding::TagPq(_)));
+        assert!(pq_binding.matches_recipient(&pq_recipient));
+
+        let p256_sk = p256::SecretKey::from_bytes(&[7u8; 32].into()).unwrap();
+        let p256_recipient = TaggedRecipient::from_p256_public_key(p256_sk.public_key());
+        assert!(!pq_binding.matches_recipient(&p256_recipient));
     }
 }

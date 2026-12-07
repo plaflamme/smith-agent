@@ -14,9 +14,10 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
+use ml_kem::{DecapsulationKey768, EncapsulationKey768, KeyExport, Seed};
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
-use smith_core::card::PivSlot as Slot;
+use smith_core::card::{PivPinPolicy, PivSlot as Slot};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -57,6 +58,25 @@ const SEALING_KEY_TAG: u8 = 0xC1;
 
 /// Required byte length of the AES-256-GCM sealing key in tag `0xC1`.
 const SEALING_KEY_LEN: usize = 32;
+
+/// Exact 22-byte DER prefix for RFC 9935 seed-only `OneAsymmetricKey` v1
+/// (`2.16.840.1.101.3.4.4.2`, `[0] IMPLICIT OCTET STRING (SIZE(64))`, attributes omitted).
+const RFC9935_MLKEM768_SEED_DER_PREFIX: [u8; 22] = [
+    0x30, 0x54, // SEQUENCE (84 bytes)
+    0x02, 0x01, 0x00, // INTEGER 0 (v1)
+    0x30, 0x0B, // SEQUENCE (11 bytes) - AlgorithmIdentifier
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04,
+    0x02, // OID 2.16.840.1.101.3.4.4.2 (id-alg-ml-kem-768)
+    0x04, 0x42, // OCTET STRING (66 bytes) - privateKey
+    0x80, 0x40, // [0] IMPLICIT OCTET STRING (64 bytes) - seed
+];
+
+/// Byte length of an ML-KEM-768 `(d || z)` seed.
+const MLKEM768_SEED_LEN: usize = 64;
+
+/// Total byte length of an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding.
+const RFC9935_MLKEM768_SEED_DER_LEN: usize =
+    RFC9935_MLKEM768_SEED_DER_PREFIX.len() + MLKEM768_SEED_LEN;
 
 /// 32-byte AES-256-GCM sealing key defined by `c2sp.org/piv-data`.
 ///
@@ -460,6 +480,101 @@ fn unseal_piv_data_entry(
         })?;
 
     Ok(Zeroizing::new(plaintext))
+}
+
+/// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding for `id-alg-ml-kem-768`
+/// (`2.16.840.1.101.3.4.4.2`, `[0] IMPLICIT OCTET STRING (SIZE(64))`, attributes omitted).
+///
+/// # Errors
+///
+/// Returns [`AgeError::InvalidPivData`] if `der` does not match the exact 86-byte
+/// RFC 9935 seed-only DER structure.
+pub(crate) fn parse_rfc9935_mlkem768_seed(der: &[u8]) -> Result<Zeroizing<Seed>, AgeError> {
+    if der.len() != RFC9935_MLKEM768_SEED_DER_LEN {
+        return Err(AgeError::InvalidPivData(format!(
+            "RFC 9935 ML-KEM-768 seed DER must be {RFC9935_MLKEM768_SEED_DER_LEN} bytes, got {}",
+            der.len()
+        )));
+    }
+    let Some(seed_bytes) = der.strip_prefix(&RFC9935_MLKEM768_SEED_DER_PREFIX) else {
+        return Err(AgeError::InvalidPivData(
+            "invalid RFC 9935 ML-KEM-768 seed-only OneAsymmetricKey DER header".into(),
+        ));
+    };
+    let mut seed_arr = Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
+    seed_arr.copy_from_slice(seed_bytes);
+    Ok(Zeroizing::new(Seed::from(*seed_arr)))
+}
+
+/// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding, expand it with
+/// `MlKem768::from_seed`, and verify in constant time that the derived encapsulation
+/// key matches `expected_ek`.
+///
+/// # Errors
+///
+/// Returns [`AgeError::InvalidPivData`] if DER parsing fails or [`AgeError::Crypto`]
+/// if the derived encapsulation key does not match `expected_ek`.
+pub(crate) fn expand_and_verify_mlkem768_seed(
+    der: &[u8],
+    expected_ek: &EncapsulationKey768,
+) -> Result<DecapsulationKey768, AgeError> {
+    let seed = parse_rfc9935_mlkem768_seed(der)?;
+    let dk = DecapsulationKey768::from_seed(*seed);
+    let derived_bytes = dk.encapsulation_key().to_bytes();
+    let expected_bytes = expected_ek.to_bytes();
+    if !bool::from(derived_bytes.as_slice().ct_eq(expected_bytes.as_slice())) {
+        return Err(AgeError::Crypto(
+            "expanded ML-KEM-768 seed does not match certificate encapsulation key".into(),
+        ));
+    }
+    Ok(dk)
+}
+
+/// Enforce `c2sp.org/piv-hybrid` PIN policy consistency on a `c2sp.org/piv-hybrid`
+/// `piv-data` entry: `sealed == (pin_policy != Some(PivPinPolicy::Never))`.
+///
+/// # Errors
+///
+/// Returns [`AgeError::InvalidPivData`] if a plaintext entry is used with a
+/// non-`Never` (or unknown) PIN policy, or if a sealed entry is used with
+/// `PivPinPolicy::Never`.
+pub(crate) fn check_hybrid_pin_policy(
+    entry: &PivDataEntry<'_>,
+    pin_policy: Option<PivPinPolicy>,
+) -> Result<(), AgeError> {
+    let expected_sealed = pin_policy != Some(PivPinPolicy::Never);
+    if entry.is_sealed() != expected_sealed {
+        return Err(AgeError::InvalidPivData(format!(
+            "c2sp.org/piv-hybrid entry sealing ({}) is inconsistent with slot PIN policy ({pin_policy:?})",
+            if entry.is_sealed() {
+                "sealed"
+            } else {
+                "plaintext"
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// Enforce PIN policy consistency, open (and unseal if required) a
+/// `c2sp.org/piv-hybrid` entry, expand the RFC 9935 seed, and verify it against
+/// `expected_ek`.
+///
+/// # Errors
+///
+/// Returns [`AgeError::InvalidPivData`] or [`AgeError::Crypto`] if PIN policy
+/// consistency, unsealing, DER parsing, or encapsulation key verification fails.
+pub(crate) fn open_and_verify_hybrid_key(
+    entry: &PivDataEntry<'_>,
+    slot: Slot,
+    binding: &[u8; BINDING_LEN],
+    pin_policy: Option<PivPinPolicy>,
+    sealing_key: Option<&SealingKey>,
+    expected_ek: &EncapsulationKey768,
+) -> Result<DecapsulationKey768, AgeError> {
+    check_hybrid_pin_policy(entry, pin_policy)?;
+    let der = entry.open(slot_data_object_tag(slot), binding, sealing_key)?;
+    expand_and_verify_mlkem768_seed(&der, expected_ek)
 }
 
 #[cfg(test)]
@@ -965,5 +1080,170 @@ mod tests {
         // Invalid high-tag-number with leading 0x80 continuation byte.
         let bad_high_tag = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &[0x9F, 0x80, 0x01, 0x00]);
         assert!(SealingKey::from_tlv(&bad_high_tag).is_err());
+    }
+
+    fn build_rfc9935_seed_der(seed: &[u8; MLKEM768_SEED_LEN]) -> Vec<u8> {
+        let mut der = Vec::with_capacity(RFC9935_MLKEM768_SEED_DER_LEN);
+        der.extend_from_slice(&RFC9935_MLKEM768_SEED_DER_PREFIX);
+        der.extend_from_slice(seed);
+        der
+    }
+
+    #[test]
+    fn rfc9935_seed_parse_expand_and_verify() {
+        let seed_bytes = [0x37u8; MLKEM768_SEED_LEN];
+        let der = build_rfc9935_seed_der(&seed_bytes);
+        let parsed_seed = parse_rfc9935_mlkem768_seed(&der).expect("parse valid RFC 9935 seed");
+        assert_eq!(parsed_seed.as_slice(), &seed_bytes);
+
+        let dk_expected = DecapsulationKey768::from_seed(Seed::from(seed_bytes));
+        let ek_expected = dk_expected.encapsulation_key().clone();
+
+        let dk_verified = expand_and_verify_mlkem768_seed(&der, &ek_expected)
+            .expect("expanded key matches certificate ek");
+        assert_eq!(dk_verified.encapsulation_key(), &ek_expected);
+
+        // Mismatched certificate encapsulation key must fail.
+        let other_ek = DecapsulationKey768::from_seed(Seed::from([0x99u8; MLKEM768_SEED_LEN]))
+            .encapsulation_key()
+            .clone();
+        assert!(matches!(
+            expand_and_verify_mlkem768_seed(&der, &other_ek),
+            Err(AgeError::Crypto(_))
+        ));
+
+        // Reject wrong lengths and malformed DER headers.
+        assert!(matches!(
+            parse_rfc9935_mlkem768_seed(&der[..der.len() - 1]),
+            Err(AgeError::InvalidPivData(_))
+        ));
+        let mut extra = der.clone();
+        extra.push(0x00);
+        assert!(matches!(
+            parse_rfc9935_mlkem768_seed(&extra),
+            Err(AgeError::InvalidPivData(_))
+        ));
+        // Wrong OID (ML-KEM-512 instead of ML-KEM-768)
+        let mut wrong_oid = der.clone();
+        wrong_oid[17] = 0x01;
+        assert!(matches!(
+            parse_rfc9935_mlkem768_seed(&wrong_oid),
+            Err(AgeError::InvalidPivData(_))
+        ));
+        // Wrong version (v2 = 1 instead of v1 = 0)
+        let mut wrong_ver = der;
+        wrong_ver[4] = 0x01;
+        assert!(matches!(
+            parse_rfc9935_mlkem768_seed(&wrong_ver),
+            Err(AgeError::InvalidPivData(_))
+        ));
+    }
+
+    #[test]
+    fn hybrid_pin_policy_consistency_matrix() {
+        let pk = test_p256_key(42);
+        let binding = p256_spki_binding(&pk);
+        let slot = Slot::Retired(1);
+        let object_id = slot_data_object_tag(slot);
+        let seed_bytes = [0x5Au8; MLKEM768_SEED_LEN];
+        let der = build_rfc9935_seed_der(&seed_bytes);
+        let ek = DecapsulationKey768::from_seed(Seed::from(seed_bytes))
+            .encapsulation_key()
+            .clone();
+
+        let sealing_key = SealingKey::from_raw_for_test([0x11u8; SEALING_KEY_LEN]);
+        let nonce = [0x22u8; SEALED_NONCE_LEN];
+        let mut aad = Vec::new();
+        aad.extend_from_slice(&object_id);
+        aad.extend_from_slice(&binding);
+        aad.extend_from_slice(PIV_HYBRID_ENTRY_NAME.as_bytes());
+        let ct = Aes256Gcm::new(sealing_key.as_bytes().into())
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &der,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut sealed_val = nonce.to_vec();
+        sealed_val.extend_from_slice(&ct);
+
+        let plaintext_raw = build_piv_data(
+            &binding,
+            &[(PIV_HYBRID_ENTRY_NAME.as_bytes(), ENTRY_TYPE_PLAINTEXT, &der)],
+        );
+        let plaintext_data = PivData::parse_bound(&plaintext_raw, &binding)
+            .unwrap()
+            .unwrap();
+        let plaintext_entry = plaintext_data.hybrid_entry().unwrap();
+
+        let sealed_raw = build_piv_data(
+            &binding,
+            &[(
+                PIV_HYBRID_ENTRY_NAME.as_bytes(),
+                ENTRY_TYPE_SEALED,
+                &sealed_val,
+            )],
+        );
+        let sealed_data = PivData::parse_bound(&sealed_raw, &binding)
+            .unwrap()
+            .unwrap();
+        let sealed_entry = sealed_data.hybrid_entry().unwrap();
+
+        // Plaintext entry: only valid with Some(Never); rejected for Once, Always, Default, None.
+        assert!(
+            open_and_verify_hybrid_key(
+                plaintext_entry,
+                slot,
+                &binding,
+                Some(PivPinPolicy::Never),
+                None,
+                &ek,
+            )
+            .is_ok()
+        );
+        for policy in [
+            Some(PivPinPolicy::Once),
+            Some(PivPinPolicy::Always),
+            Some(PivPinPolicy::Default),
+            None,
+        ] {
+            assert!(matches!(
+                open_and_verify_hybrid_key(plaintext_entry, slot, &binding, policy, None, &ek),
+                Err(AgeError::InvalidPivData(_))
+            ));
+        }
+
+        // Sealed entry: rejected for Some(Never); valid for Once, Always, Default, None.
+        assert!(matches!(
+            open_and_verify_hybrid_key(
+                sealed_entry,
+                slot,
+                &binding,
+                Some(PivPinPolicy::Never),
+                Some(&sealing_key),
+                &ek,
+            ),
+            Err(AgeError::InvalidPivData(_))
+        ));
+        for policy in [
+            Some(PivPinPolicy::Once),
+            Some(PivPinPolicy::Always),
+            Some(PivPinPolicy::Default),
+            None,
+        ] {
+            assert!(
+                open_and_verify_hybrid_key(
+                    sealed_entry,
+                    slot,
+                    &binding,
+                    policy,
+                    Some(&sealing_key),
+                    &ek,
+                )
+                .is_ok()
+            );
+        }
     }
 }
