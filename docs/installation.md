@@ -2,7 +2,9 @@
 
 ## Standalone CLI
 
-`smithd` normally runs as a `systemd` or `launchd` unit. You can also run it as a standalone application with Nix or Cargo:
+`smithd` normally runs as a `systemd` or `launchd` unit. You can also run it as a standalone application with Nix or Cargo.
+
+### Nix
 
 ```bash
 # SSH agent only:
@@ -20,6 +22,26 @@ nix run github:plaflamme/smith-agent -- \
   --gpg-socket "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent" \
   --age-socket "$XDG_RUNTIME_DIR/smithd/age.socket"
 ```
+
+### Cargo
+
+Install `smithd` (and optionally `age-plugin-smith-agent`) directly from GitHub with Cargo:
+
+```bash
+# Install smithd only:
+cargo install --git https://github.com/plaflamme/smith-agent --locked smith-agent
+
+# Install both smithd and the age plugin:
+cargo install --git https://github.com/plaflamme/smith-agent --locked smith-agent age-plugin-smith-agent
+```
+
+Then run `smithd` with the socket flags you need:
+
+```bash
+smithd --ssh-socket /tmp/smithd-ssh.sock
+```
+
+> **Build requirements:** Requires Rust 1.85+ (edition 2024). On Linux, building `smith-agent` also requires `pkg-config` and PC/SC development headers (`libpcsclite-dev` on Debian/Ubuntu, `pcsc-lite-devel` on Fedora, `pcsclite` on Arch). macOS uses the built-in `PCSC` framework.
 
 ## NixOS / Home Manager
 
