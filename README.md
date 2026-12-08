@@ -67,11 +67,11 @@ Enable `services.smith-agent` in Home Manager to install `smithd`, export `SSH_A
 }
 ```
 
-See [Installation & Setup](https://plaflamme.github.io/smith-agent/installation.html) for the `nixpkgs` overlay, macOS notes, and socket activation details.
+See [Installation & Setup](https://plaflamme.github.io/smith-agent/installation/index.html) for Cargo installation, the `nixpkgs` overlay, and `systemd` / `launchd` service setup.
 
 ## Documentation
 
-- [Installation & Setup](https://plaflamme.github.io/smith-agent/installation.html) — Standalone CLI, Home Manager, overlay, macOS, and socket activation
+- [Installation & Setup](https://plaflamme.github.io/smith-agent/installation/index.html) — Standalone CLI, [Home Manager](https://plaflamme.github.io/smith-agent/installation/home-manager.html), [systemd](https://plaflamme.github.io/smith-agent/installation/systemd.html), and [launchd](https://plaflamme.github.io/smith-agent/installation/launchd.html)
 - [Protocols](https://plaflamme.github.io/smith-agent/protocols/index.html) — [SSH](https://plaflamme.github.io/smith-agent/protocols/ssh.html), [GnuPG](https://plaflamme.github.io/smith-agent/protocols/gpg.html), and [age](https://plaflamme.github.io/smith-agent/protocols/age.html) setup guides
 - [Connections & PIN Caching](https://plaflamme.github.io/smith-agent/security.html) — `persistent` vs. `ephemeral` sessions and PIN caching modes
 - [CLI Reference](https://plaflamme.github.io/smith-agent/cli.html) — Command-line flags and defaults

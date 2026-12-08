@@ -16,6 +16,144 @@ let
     ];
   };
 
+  linuxPkgs = pkgs // {
+    stdenv = pkgs.stdenv // {
+      hostPlatform = pkgs.stdenv.hostPlatform // {
+        isLinux = true;
+        isDarwin = false;
+      };
+    };
+  };
+
+  systemdEval = lib.evalModules {
+    specialArgs = {
+      pkgs = linuxPkgs;
+    };
+    modules = [
+      smithAgentModule
+      {
+        options.systemd.user = {
+          services = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+          sockets = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+        };
+        config = {
+          _module.check = false;
+          services.smith-agent = {
+            enable = true;
+            package = lib.mkForce pkgs.emptyDirectory;
+            ssh.enable = true;
+            gpg.enable = true;
+            age.enable = true;
+            age.package = lib.mkForce pkgs.emptyDirectory;
+          };
+        };
+      }
+    ];
+  };
+
+  renderSystemdUnit =
+    unit:
+    let
+      toIni = lib.generators.toINI { listsAsDuplicateKeys = true; };
+      sectionOrder = [
+        "Unit"
+        "Service"
+        "Socket"
+        "Install"
+      ];
+      orderedSections =
+        lib.filter (s: unit ? ${s}) sectionOrder
+        ++ lib.filter (s: !builtins.elem s sectionOrder) (builtins.attrNames unit);
+      rendered = lib.concatStringsSep "\n" (map (s: toIni { ${s} = unit.${s}; }) orderedSections);
+    in
+    builtins.replaceStrings [ "${pkgs.emptyDirectory}/bin/smithd" ] [ "%h/.cargo/bin/smithd" ] (
+      builtins.unsafeDiscardStringContext rendered
+    );
+
+  systemdUnitBlock = name: unit: ''
+    **`~/.config/systemd/user/${name}`**
+
+    ```ini
+    ${lib.removeSuffix "\n" (renderSystemdUnit unit)}
+    ```
+  '';
+
+  systemdUnitsMd = pkgs.writeText "smith-agent-systemd-units.md" (
+    lib.concatStringsSep "\n" (
+      [ (systemdUnitBlock "smithd.service" systemdEval.config.systemd.user.services.smithd) ]
+      ++ map (name: systemdUnitBlock "${name}.socket" systemdEval.config.systemd.user.sockets.${name}) [
+        "smithd-ssh"
+        "smithd-gpg"
+        "smithd-age"
+      ]
+    )
+  );
+
+  darwinPkgs = pkgs // {
+    stdenv = pkgs.stdenv // {
+      hostPlatform = pkgs.stdenv.hostPlatform // {
+        isLinux = false;
+        isDarwin = true;
+      };
+    };
+  };
+
+  launchdEval = lib.evalModules {
+    specialArgs = {
+      pkgs = darwinPkgs;
+    };
+    modules = [
+      smithAgentModule
+      {
+        options = {
+          home.homeDirectory = lib.mkOption {
+            type = lib.types.str;
+            default = "/Users/you";
+          };
+          launchd.agents = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+        };
+        config = {
+          _module.check = false;
+          services.smith-agent = {
+            enable = true;
+            package = lib.mkForce pkgs.emptyDirectory;
+            ssh.enable = true;
+            gpg.enable = true;
+            age.enable = true;
+            age.package = lib.mkForce pkgs.emptyDirectory;
+          };
+        };
+      }
+    ];
+  };
+
+  launchdPlist =
+    let
+      raw = lib.generators.toPlist { escape = true; } (
+        { Label = "io.github.plaflamme.smithd"; } // launchdEval.config.launchd.agents.smithd.config
+      );
+    in
+    builtins.replaceStrings [ "${pkgs.emptyDirectory}/bin/smithd" ] [ "/Users/you/.cargo/bin/smithd" ] (
+      builtins.unsafeDiscardStringContext raw
+    );
+
+  launchdAgentMd = pkgs.writeText "smith-agent-launchd-agent.md" ''
+    **`~/Library/LaunchAgents/io.github.plaflamme.smithd.plist`**
+
+    ```xml
+    ${lib.removeSuffix "\n" launchdPlist}
+    ```
+  '';
+
   optionsDoc = pkgs.nixosOptionsDoc {
     options = eval.options;
     transformOptions =
@@ -78,8 +216,36 @@ let
         {
           data = "numbered";
           name = "Installation & Setup";
-          path = "installation.md";
-          src = ../docs/installation.md;
+          path = "installation/index.md";
+          src = ../docs/installation/index.md;
+          subchapters = [
+            {
+              data = "numbered";
+              name = "Home Manager";
+              path = "installation/home-manager.md";
+              src = ../docs/installation/home-manager.md;
+            }
+            {
+              data = "numbered";
+              name = "systemd (Linux)";
+              path = "installation/systemd.md";
+              src = ../docs/installation/systemd.md;
+              build = ''
+                mkdir -p "$book_src/generated"
+                ln -s ${systemdUnitsMd} "$book_src/generated/systemd-units.md"
+              '';
+            }
+            {
+              data = "numbered";
+              name = "launchd (macOS)";
+              path = "installation/launchd.md";
+              src = ../docs/installation/launchd.md;
+              build = ''
+                mkdir -p "$book_src/generated"
+                ln -s ${launchdAgentMd} "$book_src/generated/launchd-agent.md"
+              '';
+            }
+          ];
         }
         {
           data = "numbered";
