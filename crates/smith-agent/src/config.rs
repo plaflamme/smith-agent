@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use smith_core::{
     ConnectionMode,
-    card::{OpenPgpCard, PivCard},
+    card::{OpenPgpCard, PivCard, ReaderProbe, probe_readers},
 };
 use smith_ssh::{openpgp as ssh_openpgp, piv as ssh_piv};
 
@@ -25,16 +25,8 @@ pub struct ResolvedConfig {
 
 pub fn select_readers(
     filter: Option<&str>,
-) -> Result<Vec<keyroost_transport::ReaderProbe>, Box<dyn std::error::Error>> {
-    let filter_lower = filter.map(str::to_lowercase);
-    let readers: Vec<_> = keyroost_transport::probe_readers()?
-        .into_iter()
-        .filter(|reader| reader.has_piv || reader.has_openpgp)
-        .filter(|reader| match &filter_lower {
-            Some(name) => reader.reader_name.to_lowercase().contains(name),
-            None => true,
-        })
-        .collect();
+) -> Result<Vec<ReaderProbe>, Box<dyn std::error::Error>> {
+    let readers = probe_readers(filter)?;
     if readers.is_empty() {
         return Err("No PC/SC reader found.".into());
     }
@@ -42,7 +34,7 @@ pub fn select_readers(
 }
 
 pub fn probe_presence(
-    readers: &[keyroost_transport::ReaderProbe],
+    readers: &[ReaderProbe],
     piv_options: &PivOptions,
     openpgp_options: &OpenPgpOptions,
 ) -> AppletPresence {
