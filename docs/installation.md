@@ -77,15 +77,18 @@ See the [Home Manager Options](options.md) reference for all settings.
 
 ### Nixpkgs Overlay (for `age` plugin discovery)
 
-To expose `pkgs.smith-agent`, `pkgs.age-plugin-smith-agent`, and register `age-plugin-smith-agent` in `pkgs.age.plugins` (so `age` finds the plugin in its own wrapped `PATH`), add `smith-agent.overlays.default` to `nixpkgs.overlays`:
+To expose `pkgs.smith-agent`, `pkgs.age-plugin-smith-agent`, and register `age-plugin-smith-agent` in `pkgs.age.plugins`, add `smith-agent.overlays.default` to `nixpkgs.overlays`:
 
 ```nix
 nixpkgs.overlays = [ smith-agent.overlays.default ];
 
+# Optional: wrap `age` so it finds the plugin in its own PATH regardless of the caller's environment
 environment.systemPackages = [
   (pkgs.age.withPlugins (p: [ p.age-plugin-smith-agent ]))
 ];
 ```
+
+Using `pkgs.age.withPlugins` is optional — when `services.smith-agent.age.enable = true`, Home Manager already installs `age-plugin-smith-agent` onto your `PATH`. Wrapping `age` with `withPlugins` makes plugin discovery more robust in non-interactive or minimal environments (such as scripts or tools that invoke `age` directly without your user `PATH`).
 
 ### macOS Notes
 
