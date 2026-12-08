@@ -27,6 +27,10 @@
       url = "github:nix-darwin/nix-darwin";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    nix-wrapper-modules = {
+      url = "github:nix-community/nix-wrapper-modules";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -38,6 +42,7 @@
       sftcrd,
       home-manager,
       nix-darwin,
+      nix-wrapper-modules,
       ...
     }:
     let
@@ -110,14 +115,6 @@
         }@inputs:
         let
           keyroostctl = keyroost.packages.${system}.keyroostctl;
-          eval = pkgs.lib.evalModules {
-            specialArgs = { inherit pkgs; };
-            modules = [
-              smithAgentModule
-              { _module.check = false; }
-            ];
-          };
-          optionsDoc = pkgs.nixosOptionsDoc { options = eval.options; };
           craneLib = config.rust-project.crane-lib;
           src = config.rust-project.src;
           rustdoc = craneLib.cargoDoc (
@@ -174,7 +171,12 @@
           packages = {
             default = smith-agent;
             docs = pkgs.callPackage ./nix/docs.nix {
-              inherit optionsDoc rustdoc;
+              inherit
+                self
+                nix-wrapper-modules
+                smithAgentModule
+                rustdoc
+                ;
             };
           };
 
