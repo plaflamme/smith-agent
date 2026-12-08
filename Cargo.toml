@@ -15,3 +15,8 @@ edition = "2024"
 
 [workspace.lints.clippy]
 pedantic = "warn"
+
+[workspace.dependencies]
+keyroost-openpgp = "0.17.0"
+keyroost-piv = "0.17.0"
+keyroost-transport = "0.17.0"

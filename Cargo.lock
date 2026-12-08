@@ -37,7 +37,6 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
- "zeroize",
 ]
 
 [[package]]
@@ -181,6 +180,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.3.1",
+ "password-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -234,6 +246,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -254,11 +275,11 @@ dependencies = [
 
 [[package]]
 name = "block-padding"
-version = "0.3.3"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
 dependencies = [
- "generic-array",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -281,11 +302,11 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cbc"
-version = "0.1.2"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
+checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
 dependencies = [
- "cipher 0.4.4",
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -357,7 +378,6 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
  "inout 0.1.4",
- "zeroize",
 ]
 
 [[package]]
@@ -369,6 +389,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout 0.2.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -654,11 +675,11 @@ dependencies = [
 
 [[package]]
 name = "des"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
 dependencies = [
- "cipher 0.4.4",
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -1152,7 +1173,6 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "block-padding",
  "generic-array",
 ]
 
@@ -1162,6 +1182,7 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -1176,6 +1197,12 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "js-sys"
@@ -1209,30 +1236,50 @@ dependencies = [
 ]
 
 [[package]]
-name = "keyroost-ctap"
-version = "0.14.0"
+name = "keyroost-canokey"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "905b6972fdc00356a3b32cac5e855944bb7dd568bfe2ec171fd32bf84d179772"
+checksum = "6450924e3ba4faa0e6539592dc4293a74af023fcc2d1f91ffa79646931054914"
 dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
+ "keyroost-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "keyroost-ctap"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e65cf49aad5ec95d33e87d9a1463f84cead7413a8fadabe0fc877f71b81f40d"
+dependencies = [
+ "aes 0.9.4",
+ "aes-gcm 0.11.1",
  "cbc",
+ "getrandom 0.4.3",
  "hidapi",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "keyroost-hid",
  "keyroost-proto",
  "miniz_oxide",
- "p256 0.13.2",
- "rand_core 0.6.4",
- "sha2 0.10.9",
+ "p256 0.14.0",
+ "sha2 0.11.3",
+ "zeroize",
+]
+
+[[package]]
+name = "keyroost-feitianotp"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29f0bfe0388871493f1c541c3a127063dff431f1ad413bfba3a91808b46faf69"
+dependencies = [
+ "keyroost-proto",
  "zeroize",
 ]
 
 [[package]]
 name = "keyroost-hid"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4476818c2614750dc5a1ad6271d074542665a093bb156749b8a64e90c1b7b961"
+checksum = "528b04d48bc6e8a02da357e9d39625e31b8029255d0473b037ab6c51944ae32f"
 dependencies = [
  "hidapi",
  "keyroost-proto",
@@ -1241,9 +1288,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-import"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d31228d1d0f420be52ea69d0a216473fc0157676224808f841501332aba660a"
+checksum = "b266bdc7a15f555a8e9cdb4813251020119955c9d1f49200fd126af4a3050d97"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1251,9 +1298,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-oath"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b590529d212dba75ddb6bf632c1bb1b99efb193bc023a1a17a86b527eaef8408"
+checksum = "30bcc016aa290f20b1a346e21be34901b4f9aa8a8e3ce00bc3f2a41861a9db96"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1261,50 +1308,90 @@ dependencies = [
 
 [[package]]
 name = "keyroost-openpgp"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d8d895c6c38ec170a93ee8cd15a56d0d290e1de8b0ffcd4cac60edfe939147a"
+checksum = "ecb62a65dc3f15d4722b513d1bc724625914b53ce7f02c6b8d0417471b9699be"
 dependencies = [
  "keyroost-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "keyroost-p12"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c90f3bd02b530256dcd990bb0c4e7cad53f02c4cd4a441cc6a7532e187f5be8d"
+dependencies = [
+ "aes 0.9.4",
+ "cbc",
+ "des",
+ "ed25519-dalek 3.0.0",
+ "hmac 0.13.0",
+ "keyroost-oath",
+ "keyroost-piv",
+ "keyroost-proto",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "pbkdf2",
+ "rc2",
+ "rsa 0.9.10",
+ "sha2 0.11.3",
+ "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "keyroost-piv"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812ccf80ebf66579dcf57ca02f120d02b1eec8f7be001aa37378d135ea9c659c"
+checksum = "3c3a62b9150152f4b3516cd7f52101efc6939acd070d61efb756fce30fbee579"
 dependencies = [
  "keyroost-proto",
  "zeroize",
 ]
 
 [[package]]
-name = "keyroost-proto"
-version = "0.14.0"
+name = "keyroost-pivtest"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8bb6675e722e0bb6c28ab580608460b190cd4165ab774738842056724147caa"
+checksum = "f69daaf7f8abb9594a6119c4e8832c37880d6b4f539f3d76875eec91b9844880"
+dependencies = [
+ "ed25519-dalek 3.0.0",
+ "keyroost-piv",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "p521 0.14.0",
+ "rsa 0.9.10",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "keyroost-proto"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5545ffb7182a955454e0274adc288067124635c8c199bb9f4889cecc9400a942"
 
 [[package]]
 name = "keyroost-token2otp"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96e8f0039acf26add32e4284f84a848e1b728a071516616a2a8f79ad550e4d3b"
+checksum = "62d19d01809222160cce120f16f3bf9f5ee7096427838c19b06109a9ba5cc9a3"
 dependencies = [
- "aes 0.8.4",
+ "aes 0.9.4",
  "cbc",
- "hmac 0.12.1",
- "p256 0.13.2",
- "rand_core 0.6.4",
- "sha2 0.10.9",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "p256 0.14.0",
+ "sha2 0.11.3",
  "zeroize",
 ]
 
 [[package]]
 name = "keyroost-token2prog"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e11c00eab073dd7304b41282d98e64793e1c6befecff61483f9317e6f3ef85e9"
+checksum = "1fe82f15e9a950e7ab2786ba759e9b9d46718309ba92bb662c304d2ebf32f5de"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1312,24 +1399,29 @@ dependencies = [
 
 [[package]]
 name = "keyroost-transport"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67532911297d95a4ad94680e5b8313cf9167f2e1620eeff7cecb1f687d648895"
+checksum = "1dee19615f268051f8172aac39d3190ef6300db34a9b5f652e2ce5a85e9fd41a"
 dependencies = [
- "aes 0.8.4",
- "cipher 0.4.4",
+ "aes 0.9.4",
+ "cipher 0.5.2",
  "des",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hidapi",
+ "keyroost-canokey",
  "keyroost-ctap",
+ "keyroost-feitianotp",
  "keyroost-hid",
  "keyroost-import",
  "keyroost-oath",
  "keyroost-openpgp",
+ "keyroost-p12",
  "keyroost-piv",
+ "keyroost-pivtest",
  "keyroost-proto",
  "keyroost-token2otp",
  "keyroost-token2prog",
+ "keyroost-vault",
  "keyroost-windevtree",
  "miniz_oxide",
  "pcsc",
@@ -1337,10 +1429,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "keyroost-windevtree"
-version = "0.14.0"
+name = "keyroost-vault"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3ff9ab35bf69d31ebe79ebcae9f6c0f9b60d79b4299d7c856be1fc0dc4d7ea8"
+checksum = "075479fa3465f04fa65f676738377eed91ec7d55d120a52bd684618cb3b0de59"
+dependencies = [
+ "aes-gcm 0.11.1",
+ "argon2",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "miniz_oxide",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "zeroize",
+]
+
+[[package]]
+name = "keyroost-windevtree"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0156aee02e8978ff3f56dac788e947173f8a8fecc5225a0dcf1257758125364"
 dependencies = [
  "windows-sys",
 ]
@@ -1617,10 +1726,12 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
+ "ecdsa 0.17.0",
  "elliptic-curve 0.14.3",
  "fiat-crypto 0.3.0",
  "primefield",
  "primeorder 0.14.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1644,9 +1755,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
 dependencies = [
  "base16ct 1.0.0",
+ "ecdsa 0.17.0",
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "password-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
+dependencies = [
+ "phc",
+]
+
+[[package]]
+name = "pbkdf2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
+dependencies = [
+ "digest 0.11.3",
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -1684,6 +1816,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
+]
+
+[[package]]
+name = "phc"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
+dependencies = [
+ "base64ct",
+ "ctutils",
 ]
 
 [[package]]
@@ -1908,6 +2050,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceda21af1ae61033b63175653a1af86cae399d79cd03ca80ba347eb3a6c4a7fe"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2071,6 +2222,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "serdect"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2087,17 +2251,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca7589fb29bd43a2eccdc7331723ecf898243ca95a94aa8855bc0e117c3c867f"
 dependencies = [
  "raunch",
-]
-
-[[package]]
-name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -2232,7 +2385,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "clap-verbosity-flag",
- "keyroost-transport",
  "libc",
  "libsystemd",
  "prctl",
@@ -2274,7 +2426,7 @@ version = "0.1.0"
 dependencies = [
  "keyroost-openpgp",
  "keyroost-transport",
- "sha1 0.10.7",
+ "sha1",
  "smith-core",
  "tokio",
  "tracing",
@@ -2838,7 +2990,7 @@ checksum = "e9f58ad685a2945c7c063f5d69b5c27105d75bb85c740380d8fc64e79a098417"
 dependencies = [
  "const-oid 0.10.3",
  "der 0.8.3",
- "sha1 0.11.0",
+ "sha1",
  "signature 3.0.0",
  "spki 0.8.1",
  "tls_codec",
@@ -2883,3 +3035,9 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

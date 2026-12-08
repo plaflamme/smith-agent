@@ -40,6 +40,38 @@ pub(super) fn matches_reader_filter(reader_name: &str, filter: Option<&str>) -> 
     }
 }
 
+/// Summary of a PC/SC reader and the smart-card applets detected on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderProbe {
+    /// PC/SC reader name.
+    pub reader_name: String,
+    /// Whether a PIV applet responded to `SELECT`.
+    pub has_piv: bool,
+    /// Whether an `OpenPGP` applet responded to `SELECT`.
+    pub has_openpgp: bool,
+}
+
+/// Probes connected PC/SC readers for PIV and `OpenPGP` applets, filtered by `reader_filter`.
+///
+/// This sends `SELECT` APDUs to probe applet presence and is intended for startup
+/// configuration only, not while persistent authenticated sessions are active.
+///
+/// # Errors
+///
+/// Returns an error if PC/SC reader probing fails.
+pub fn probe_readers(reader_filter: Option<&str>) -> Result<Vec<ReaderProbe>, crate::Error> {
+    Ok(keyroost_transport::probe_readers()?
+        .into_iter()
+        .filter(|reader| reader.has_piv || reader.has_openpgp)
+        .filter(|reader| matches_reader_filter(&reader.reader_name, reader_filter))
+        .map(|reader| ReaderProbe {
+            reader_name: reader.reader_name,
+            has_piv: reader.has_piv,
+            has_openpgp: reader.has_openpgp,
+        })
+        .collect())
+}
+
 /// Enumerates connected PC/SC reader names without connecting to any card or issuing `SELECT`.
 pub(super) trait ReaderDiscovery: Send + Sync {
     fn list_readers(&self) -> Result<Vec<String>, crate::Error>;

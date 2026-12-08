@@ -53,7 +53,7 @@ mod serial;
 mod test_support;
 mod worker;
 
-pub use discovery::CardFilter;
+pub use discovery::{CardFilter, ReaderProbe, probe_readers};
 pub use openpgp::{OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo};
 pub use piv::{
     PivCard, PivCertificateInfo, PivKeyAlg, PivKeyInfo, PivPinPolicy, PivPublicKey, PivSlot,
