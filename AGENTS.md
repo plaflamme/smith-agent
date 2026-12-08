@@ -36,6 +36,6 @@ nix build -L .#docs
 
 - **Commits:** Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g. `feat(gpg): ...`, `fix(pin-cache): ...`, `refactor(ssh): ...`).
 - **Issue tracking:** Track tasks with beads (`bd list`, `bd show <id>`, `bd close <id>`).
-- **Config parity:** When adding or changing CLI options in `crates/smith-agent/src/main.rs`, update `nix/modules/smith-agent.nix` and the CLI Reference table in `README.md` as appropriate.
+- **Config parity:** When adding or changing CLI options in `crates/smith-agent/src/main.rs`, update `nix/modules/smith-agent.nix` and the CLI Reference table in `docs/cli.md` as appropriate.
 - **Testing:** Unit tests must mock smart-card and pinentry I/O — never rely on live PC/SC hardware in `cargo test`.
 - **Secrets & smart cards:** Keep PINs in `SecretBox` (zeroized on drop), never log PINs or secret material, and avoid cross-applet `SELECT` inside an authenticated PIV/OpenPGP session (which resets on-card PIN verification state).

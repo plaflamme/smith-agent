@@ -66,20 +66,74 @@ let
       };
       summary = [
         {
-          data = "title";
-          name = "smith-agent";
-        }
-        {
           data = "prefix";
           name = "Overview";
           path = "index.md";
           src = ../README.md;
         }
         {
+          data = "title";
+          name = "Guides";
+        }
+        {
+          data = "numbered";
+          name = "Installation & Setup";
+          path = "installation.md";
+          src = ../docs/installation.md;
+        }
+        {
+          data = "numbered";
+          name = "Protocols";
+          path = "protocols/index.md";
+          src = ../docs/protocols/index.md;
+          subchapters = [
+            {
+              data = "numbered";
+              name = "SSH";
+              path = "protocols/ssh.md";
+              src = ../docs/protocols/ssh.md;
+            }
+            {
+              data = "numbered";
+              name = "GnuPG";
+              path = "protocols/gpg.md";
+              src = ../docs/protocols/gpg.md;
+            }
+            {
+              data = "numbered";
+              name = "age";
+              path = "protocols/age.md";
+              src = ../docs/protocols/age.md;
+            }
+          ];
+        }
+        {
+          data = "numbered";
+          name = "Connections & PIN Caching";
+          path = "security.md";
+          src = ../docs/security.md;
+        }
+        {
+          data = "title";
+          name = "Reference";
+        }
+        {
+          data = "numbered";
+          name = "CLI Reference";
+          path = "cli.md";
+          src = ../docs/cli.md;
+        }
+        {
           data = "numbered";
           name = "Home Manager Options";
           path = "options.md";
           src = optionsMd;
+        }
+        {
+          data = "numbered";
+          name = "Development";
+          path = "development.md";
+          src = ../docs/development.md;
         }
       ];
     };
