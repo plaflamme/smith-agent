@@ -192,6 +192,26 @@
         "type": "github"
       }
     },
+    "nix-wrapper-modules": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796728926,
+        "narHash": "sha256-0prVQM1fEStnxrBCAERG3LbcqnL9bqAspq660bJvx48=",
+        "owner": "nix-community",
+        "repo": "nix-wrapper-modules",
+        "rev": "04fdf55b4aaadff729e506ad4ead2809afb6ab96",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "nix-wrapper-modules",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796087880,
@@ -291,6 +311,7 @@
         "home-manager": "home-manager",
         "keyroost": "keyroost",
         "nix-darwin": "nix-darwin",
+        "nix-wrapper-modules": "nix-wrapper-modules",
         "nixpkgs": "nixpkgs_2",
         "rust-flake": "rust-flake",
         "rust-overlay": "rust-overlay",
