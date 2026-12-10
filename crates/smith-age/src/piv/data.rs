@@ -11,7 +11,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use ml_kem::{DecapsulationKey768, EncapsulationKey768, KeyExport, pkcs8::DecodePrivateKey};
+use ml_kem::{DecapsulationKey768, EncapsulationKey768, pkcs8::DecodePrivateKey};
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
 use smith_core::{
@@ -449,11 +449,7 @@ fn unseal_piv_data_entry(
 ) -> Result<SecretSlice<u8>, AgeError> {
     let nonce = Nonce::from(nonce);
 
-    let mut aad = Vec::with_capacity(object_id.len() + binding.len() + entry_name.len());
-    aad.extend_from_slice(&object_id);
-    aad.extend_from_slice(binding);
-    aad.extend_from_slice(entry_name.as_bytes());
-    let add = [&object_id, binding, entry_name.as_bytes()].concat();
+    let aad = [object_id.as_slice(), binding, entry_name.as_bytes()].concat();
 
     let cipher = Aes256Gcm::new(sealing_key.as_bytes().into());
     let plaintext = cipher
@@ -474,7 +470,7 @@ fn unseal_piv_data_entry(
 }
 
 /// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding for `id-alg-ml-kem-768`,
-/// expand it into a [`DecapsulationKey768`], and verify in constant time that the derived
+/// expand it into a [`DecapsulationKey768`], and verify that the derived
 /// encapsulation key matches `expected_ek`.
 ///
 /// # Errors
@@ -490,9 +486,7 @@ pub(crate) fn expand_and_verify_mlkem768_seed(
             "invalid RFC 9935 ML-KEM-768 PKCS#8 private key DER: {err}"
         ))
     })?;
-    let derived_bytes = dk.encapsulation_key().to_bytes();
-    let expected_bytes = expected_ek.to_bytes();
-    if !bool::from(derived_bytes.as_slice().ct_eq(expected_bytes.as_slice())) {
+    if dk.encapsulation_key() != expected_ek {
         return Err(AgeError::Crypto(
             "expanded ML-KEM-768 seed does not match certificate encapsulation key".into(),
         ));
