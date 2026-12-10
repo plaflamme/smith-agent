@@ -11,16 +11,15 @@ use subtle::ConstantTimeEq;
 
 use crate::error::AgeError;
 
-use super::AgePivBackend;
+use super::SyncAgePivBackend;
 
 /// RFC 9180 §4.1 KEM suite ID for `DHKEM(P-256, HKDF-SHA256)` (`"KEM" || I2OSP(0x0010, 2)`).
 const P256_KEM_SUITE_ID: &[u8; 5] = b"KEM\x00\x10";
 
-/// Stand-in HPKE private key backed by a PIV card slot via [`AgePivBackend`].
+/// Stand-in HPKE private key backed by a PIV card slot via [`SyncAgePivBackend`].
 #[derive(Clone)]
 pub(crate) struct PivKemPrivateKey<'a> {
-    backend: &'a dyn AgePivBackend,
-    rt: &'a tokio::runtime::Handle,
+    backend: &'a SyncAgePivBackend,
     serial: Serial,
     slot: Slot,
     prompt_description: String,
@@ -33,8 +32,7 @@ impl<'a> PivKemPrivateKey<'a> {
     /// Construct a [`PivKemPrivateKey`] for `(serial, slot)` with recipient public key `pk_rm`.
     #[must_use]
     pub(crate) fn new(
-        backend: &'a dyn AgePivBackend,
-        rt: &'a tokio::runtime::Handle,
+        backend: &'a SyncAgePivBackend,
         serial: Serial,
         slot: Slot,
         prompt_description: String,
@@ -42,7 +40,6 @@ impl<'a> PivKemPrivateKey<'a> {
     ) -> Self {
         Self {
             backend,
-            rt,
             serial,
             slot,
             prompt_description,
@@ -114,12 +111,12 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
             description: Some(sk_recip.prompt_description.clone()),
             env: None,
         };
-        let dh = match sk_recip.rt.block_on(sk_recip.backend.key_agree(
+        let dh = match sk_recip.backend.key_agree(
             sk_recip.serial,
             sk_recip.slot,
             enc_bytes.as_slice(),
             &prompt,
-        )) {
+        ) {
             Ok(CardOperationOutcome::Completed(dh)) => dh,
             Ok(CardOperationOutcome::UserCancelled) => {
                 sk_recip.error.set(Some(AgeError::UserCancelled));
@@ -168,7 +165,10 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use age_core::{
         format::{FILE_KEY_BYTES, FileKey},
@@ -186,7 +186,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        piv::HybridKeyAgreeOutput,
+        piv::{AgePivBackend, HybridKeyAgreeOutput},
         stub::{Stub, StubBinding},
     };
 
@@ -312,10 +312,10 @@ mod tests {
         let stub = test_stub();
 
         // Successful decapsulation
-        let ok_backend = MockPivBackend::new(sk.clone(), MockOutcome::Ok);
+        let ok_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::Ok));
+        let ok_sync = SyncAgePivBackend::new(Arc::clone(&ok_backend) as _, rt.handle().clone());
         let piv_sk = PivKemPrivateKey::new(
-            &ok_backend,
-            rt.handle(),
+            &ok_sync,
             stub.serial,
             stub.slot,
             stub.pin_prompt_description(),
@@ -332,10 +332,11 @@ mod tests {
         );
 
         // UserCancelled propagates via take_error()
-        let cancel_backend = MockPivBackend::new(sk.clone(), MockOutcome::UserCancelled);
+        let cancel_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::UserCancelled));
+        let cancel_sync =
+            SyncAgePivBackend::new(Arc::clone(&cancel_backend) as _, rt.handle().clone());
         let cancel_sk = PivKemPrivateKey::new(
-            &cancel_backend,
-            rt.handle(),
+            &cancel_sync,
             stub.serial,
             stub.slot,
             stub.pin_prompt_description(),
@@ -349,10 +350,11 @@ mod tests {
         assert_eq!(cancel_backend.calls.load(Ordering::SeqCst), 1);
 
         // NotFound propagates via take_error()
-        let missing_backend = MockPivBackend::new(sk, MockOutcome::NotFound);
+        let missing_backend = Arc::new(MockPivBackend::new(sk, MockOutcome::NotFound));
+        let missing_sync =
+            SyncAgePivBackend::new(Arc::clone(&missing_backend) as _, rt.handle().clone());
         let missing_sk = PivKemPrivateKey::new(
-            &missing_backend,
-            rt.handle(),
+            &missing_sync,
             stub.serial,
             stub.slot,
             stub.pin_prompt_description(),

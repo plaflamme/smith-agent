@@ -1,6 +1,6 @@
-//! `age-plugin` `identity-v1` handler backed by [`AgePivBackend`].
+//! `age-plugin` `identity-v1` handler backed by [`SyncAgePivBackend`].
 
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, io};
 
 use age_core::format::{FileKey, Stanza};
 use age_plugin::{
@@ -12,7 +12,7 @@ use smith_core::card::{CardOperationOutcome, Serial};
 use crate::{
     error::AgeError,
     piv::{
-        AgePivBackend, ParsedPivCertificate,
+        ParsedPivCertificate, SyncAgePivBackend,
         kem_hybrid::{PivHybridKemPrivateKey, PivMlKem768P256},
         kem_p256::{PivDhP256HkdfSha256, PivKemPrivateKey},
         retired_slot_to_byte,
@@ -21,20 +21,18 @@ use crate::{
     tag::{TaggedRecipient, TaggedStanza},
 };
 
-/// `age-plugin` `identity-v1` implementation backed by [`AgePivBackend`].
+/// `age-plugin` `identity-v1` implementation backed by [`SyncAgePivBackend`].
 pub(crate) struct AgeIdentityPlugin {
-    backend: Arc<dyn AgePivBackend>,
-    rt: tokio::runtime::Handle,
+    backend: SyncAgePivBackend,
     stubs: Vec<(usize, Stub)>,
 }
 
 impl AgeIdentityPlugin {
-    /// Construct a new identity plugin handler using `backend` and `rt` for async PIV calls.
+    /// Construct a new identity plugin handler using `backend` for PIV calls.
     #[must_use]
-    pub(crate) fn new(backend: Arc<dyn AgePivBackend>, rt: tokio::runtime::Handle) -> Self {
+    pub(crate) fn new(backend: SyncAgePivBackend) -> Self {
         Self {
             backend,
-            rt,
             stubs: Vec::new(),
         }
     }
@@ -51,10 +49,7 @@ impl AgeIdentityPlugin {
         let parsed = if let Some(cached) = cache.get(&key) {
             cached.clone()?
         } else {
-            let result = match self
-                .rt
-                .block_on(self.backend.read_certificate(stub.serial, stub.slot))
-            {
+            let result = match self.backend.read_certificate(stub.serial, stub.slot) {
                 Ok(CardOperationOutcome::Completed(cert_info)) => {
                     ParsedPivCertificate::try_from(&cert_info.cert).map_err(|err| err.to_string())
                 }
@@ -100,8 +95,7 @@ impl AgeIdentityPlugin {
         match (stanza, recipient) {
             (TaggedStanza::P256V2(line), TaggedRecipient::P256(p256_recipient)) => {
                 let sk_recip = PivKemPrivateKey::new(
-                    &*self.backend,
-                    &self.rt,
+                    &self.backend,
                     stub.serial,
                     stub.slot,
                     stub.pin_prompt_description(),
@@ -121,8 +115,7 @@ impl AgeIdentityPlugin {
                     ));
                 };
                 let sk_recip = PivHybridKemPrivateKey::new(
-                    &*self.backend,
-                    &self.rt,
+                    &self.backend,
                     stub.serial,
                     stub.slot,
                     stub.pin_prompt_description(),

@@ -13,7 +13,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    piv::AgePivBackend,
+    piv::{AgePivBackend, SyncAgePivBackend},
     plugin::{self, AgeIdentityPlugin, AgeRecipientPlugin},
     query,
 };
@@ -110,13 +110,12 @@ async fn handle_connection(agent: AgeAgent, mut stream: ActivityStream) -> io::R
         "recipient-v1" => {
             let std_stream = stream.into_std()?;
             std_stream.set_nonblocking(false)?;
-            let backend = Arc::clone(&agent.backend);
-            let rt = Handle::current();
+            let backend = SyncAgePivBackend::new(Arc::clone(&agent.backend), Handle::current());
             spawn_blocking(move || {
                 let res = plugin::run_recipient_v1(
                     &std_stream,
                     &std_stream,
-                    AgeRecipientPlugin::new(backend, rt),
+                    AgeRecipientPlugin::new(backend),
                 );
                 let _ = std_stream.shutdown(std::net::Shutdown::Both);
                 res
@@ -127,13 +126,12 @@ async fn handle_connection(agent: AgeAgent, mut stream: ActivityStream) -> io::R
         "identity-v1" => {
             let std_stream = stream.into_std()?;
             std_stream.set_nonblocking(false)?;
-            let backend = Arc::clone(&agent.backend);
-            let rt = Handle::current();
+            let backend = SyncAgePivBackend::new(Arc::clone(&agent.backend), Handle::current());
             spawn_blocking(move || {
                 let res = plugin::run_identity_v1(
                     &std_stream,
                     &std_stream,
-                    AgeIdentityPlugin::new(backend, rt),
+                    AgeIdentityPlugin::new(backend),
                 );
                 let _ = std_stream.shutdown(std::net::Shutdown::Both);
                 res

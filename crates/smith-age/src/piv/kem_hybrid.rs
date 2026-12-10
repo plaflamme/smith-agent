@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    AgePivBackend,
+    SyncAgePivBackend,
     data::{
         PivData, SEALING_KEY_OBJECT_TAG, SealingKey, open_and_verify_hybrid_key, p256_spki_binding,
         slot_data_object_tag,
@@ -30,11 +30,10 @@ use super::{
 const MLKEM768_P256_LABEL: &[u8] = b"MLKEM768-P256";
 
 /// Stand-in HPKE private key for `MLKEM768-P256` backed by a PIV card slot via
-/// [`AgePivBackend`] and its C2SP `piv-data` (`0x5fa100 | slot`) object.
+/// [`SyncAgePivBackend`] and its C2SP `piv-data` (`0x5fa100 | slot`) object.
 #[derive(Clone)]
 pub(crate) struct PivHybridKemPrivateKey<'a> {
-    backend: &'a dyn AgePivBackend,
-    rt: &'a tokio::runtime::Handle,
+    backend: &'a SyncAgePivBackend,
     serial: Serial,
     slot: Slot,
     prompt_description: String,
@@ -48,11 +47,9 @@ pub(crate) struct PivHybridKemPrivateKey<'a> {
 impl<'a> PivHybridKemPrivateKey<'a> {
     /// Construct a [`PivHybridKemPrivateKey`] for `(serial, slot)` with hybrid recipient
     /// public key `pk_recip` (`ek_pq || ek_t`).
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub(crate) fn new(
-        backend: &'a dyn AgePivBackend,
-        rt: &'a tokio::runtime::Handle,
+        backend: &'a SyncAgePivBackend,
         serial: Serial,
         slot: Slot,
         prompt_description: String,
@@ -62,7 +59,6 @@ impl<'a> PivHybridKemPrivateKey<'a> {
     ) -> Self {
         Self {
             backend,
-            rt,
             serial,
             slot,
             prompt_description,
@@ -137,11 +133,10 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
         };
 
         // 1. Read non-PIN-protected piv-data (0x5fa100 | slot) before prompting for PIN.
-        let raw_piv_data = match sk_recip.rt.block_on(
-            sk_recip
-                .backend
-                .read_data_object(sk_recip.serial, slot_data_object_tag(sk_recip.slot)),
-        ) {
+        let raw_piv_data = match sk_recip
+            .backend
+            .read_data_object(sk_recip.serial, slot_data_object_tag(sk_recip.slot))
+        {
             Ok(CardOperationOutcome::Completed(Some(bytes))) => bytes,
             Ok(CardOperationOutcome::Completed(None)) => {
                 return Err(record_err(AgeError::InvalidPivData(
@@ -178,13 +173,13 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
             env: None,
         };
         let sealing_key_tag = is_sealed.then_some(SEALING_KEY_OBJECT_TAG);
-        let hybrid_out = match sk_recip.rt.block_on(sk_recip.backend.hybrid_key_agree(
+        let hybrid_out = match sk_recip.backend.hybrid_key_agree(
             sk_recip.serial,
             sk_recip.slot,
             ct_t_bytes,
             sealing_key_tag,
             &prompt,
-        )) {
+        ) {
             Ok(CardOperationOutcome::Completed(out)) => out,
             Ok(CardOperationOutcome::UserCancelled) => {
                 return Err(record_err(AgeError::UserCancelled));
@@ -246,7 +241,10 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use age_core::{
         format::FileKey,
@@ -265,7 +263,7 @@ mod tests {
     use super::*;
     use crate::{
         piv::{
-            HybridKeyAgreeOutput,
+            AgePivBackend, HybridKeyAgreeOutput,
             data::test_helpers::{
                 build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
             },
@@ -437,16 +435,17 @@ mod tests {
             build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)]);
         let sealing_tlv = build_iris_tlv(&sealing_key);
 
-        let sealed_backend = MockHybridPivBackend::new(
+        let sealed_backend = Arc::new(MockHybridPivBackend::new(
             secret_key.clone(),
             MockOutcome::Ok,
             Some(sealed_piv_data),
             Some(sealing_tlv),
             Some(PivPinPolicy::Once),
-        );
+        ));
+        let sealed_sync =
+            SyncAgePivBackend::new(Arc::clone(&sealed_backend) as _, rt.handle().clone());
         let piv_sk = PivHybridKemPrivateKey::new(
-            &sealed_backend,
-            rt.handle(),
+            &sealed_sync,
             stub.serial,
             stub.slot,
             stub.pin_prompt_description(),
@@ -466,16 +465,17 @@ mod tests {
 
         // 2. Plaintext (PIN=never) without sealing key object
         let plain_piv_data = build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x00, &seed_der)]);
-        let plain_backend = MockHybridPivBackend::new(
+        let plain_backend = Arc::new(MockHybridPivBackend::new(
             secret_key,
             MockOutcome::Ok,
             Some(plain_piv_data),
             None,
             Some(PivPinPolicy::Never),
-        );
+        ));
+        let plain_sync =
+            SyncAgePivBackend::new(Arc::clone(&plain_backend) as _, rt.handle().clone());
         let plain_sk = PivHybridKemPrivateKey::new(
-            &plain_backend,
-            rt.handle(),
+            &plain_sync,
             stub.serial,
             stub.slot,
             stub.pin_prompt_description(),
@@ -535,10 +535,10 @@ mod tests {
             build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)]);
         let sealing_tlv = build_iris_tlv(&sealing_key);
 
-        let run_decap = |backend: &MockHybridPivBackend| {
+        let run_decap = |backend: Arc<MockHybridPivBackend>| {
+            let sync = SyncAgePivBackend::new(backend, rt.handle().clone());
             let sk = PivHybridKemPrivateKey::new(
-                backend,
-                rt.handle(),
+                &sync,
                 stub.serial,
                 stub.slot,
                 stub.pin_prompt_description(),
@@ -551,42 +551,42 @@ mod tests {
         };
 
         // 1. Missing piv-data fails before hybrid_key_agree (0 PIN/ECDH calls)
-        let missing = MockHybridPivBackend::new(
+        let missing = Arc::new(MockHybridPivBackend::new(
             secret_key.clone(),
             MockOutcome::Ok,
             None,
             None,
             Some(PivPinPolicy::Once),
-        );
+        ));
         assert!(matches!(
-            run_decap(&missing),
+            run_decap(Arc::clone(&missing)),
             Some(AgeError::InvalidPivData(_))
         ));
         assert_eq!(missing.calls.load(Ordering::SeqCst), 0);
 
         // 2. PIN policy mismatch: plaintext entry with PIN=once must be rejected
-        let mismatch = MockHybridPivBackend::new(
+        let mismatch = Arc::new(MockHybridPivBackend::new(
             secret_key.clone(),
             MockOutcome::Ok,
             Some(plain_piv_data),
             None,
             Some(PivPinPolicy::Once),
-        );
+        ));
         assert!(matches!(
-            run_decap(&mismatch),
+            run_decap(mismatch),
             Some(AgeError::InvalidPivData(_))
         ));
 
         // 3. UserCancelled propagates
-        let cancelled = MockHybridPivBackend::new(
+        let cancelled = Arc::new(MockHybridPivBackend::new(
             secret_key,
             MockOutcome::UserCancelled,
             Some(sealed_piv_data),
             Some(sealing_tlv),
             Some(PivPinPolicy::Once),
-        );
+        ));
         assert!(matches!(
-            run_decap(&cancelled),
+            run_decap(cancelled),
             Some(AgeError::UserCancelled)
         ));
     }

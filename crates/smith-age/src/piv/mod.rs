@@ -7,6 +7,8 @@ pub(crate) mod kem_hybrid;
 pub(crate) mod kem_p256;
 mod tlv;
 
+use std::sync::Arc;
+
 use smith_core::{
     BoxFuture,
     card::{
@@ -130,6 +132,69 @@ pub(crate) trait AgePivBackend: Send + Sync {
     /// Tear down any cached card sessions when idle.
     fn disconnect(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+}
+
+/// Blocking adapter around [`AgePivBackend`] for synchronous `age-plugin` and HPKE
+/// `Kem::decap` call sites running inside `spawn_blocking`.
+#[derive(Clone)]
+pub(crate) struct SyncAgePivBackend {
+    backend: Arc<dyn AgePivBackend>,
+    rt: tokio::runtime::Handle,
+}
+
+impl SyncAgePivBackend {
+    /// Wrap `backend` with a Tokio runtime handle for blocking calls.
+    #[must_use]
+    pub(crate) fn new(backend: Arc<dyn AgePivBackend>, rt: tokio::runtime::Handle) -> Self {
+        Self { backend, rt }
+    }
+
+    pub(crate) fn read_certificate(
+        &self,
+        serial: Serial,
+        slot: Slot,
+    ) -> Result<CardOperationOutcome<PivCertificateInfo>, smith_core::Error> {
+        self.rt
+            .block_on(self.backend.read_certificate(serial, slot))
+    }
+
+    pub(crate) fn key_agree(
+        &self,
+        serial: Serial,
+        slot: Slot,
+        peer_public_key: &[u8],
+        prompt: &PromptContext,
+    ) -> Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error> {
+        self.rt.block_on(
+            self.backend
+                .key_agree(serial, slot, peer_public_key, prompt),
+        )
+    }
+
+    pub(crate) fn read_data_object(
+        &self,
+        serial: Serial,
+        tag: [u8; 3],
+    ) -> Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error> {
+        self.rt.block_on(self.backend.read_data_object(serial, tag))
+    }
+
+    pub(crate) fn hybrid_key_agree(
+        &self,
+        serial: Serial,
+        slot: Slot,
+        peer_public_key: &[u8],
+        sealing_key_object_tag: Option<[u8; 3]>,
+        prompt: &PromptContext,
+    ) -> Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error> {
+        self.rt.block_on(self.backend.hybrid_key_agree(
+            serial,
+            slot,
+            peer_public_key,
+            sealing_key_object_tag,
+            prompt,
+        ))
     }
 }
 
