@@ -11,7 +11,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use ml_kem::{DecapsulationKey768, EncapsulationKey768, KeyExport, Seed};
+use ml_kem::{DecapsulationKey768, EncapsulationKey768, KeyExport, pkcs8::DecodePrivateKey};
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
 use smith_core::{
@@ -19,7 +19,6 @@ use smith_core::{
     secrecy::{ExposeSecret, SecretBox, SecretSlice},
 };
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
 
 use crate::error::AgeError;
 
@@ -58,25 +57,6 @@ const SEALING_KEY_TAG: u8 = 0xC1;
 
 /// Required byte length of the AES-256-GCM sealing key in tag `0xC1`.
 const SEALING_KEY_LEN: usize = 32;
-
-/// Exact 22-byte DER prefix for RFC 9935 seed-only `OneAsymmetricKey` v1
-/// (`2.16.840.1.101.3.4.4.2`, `[0] IMPLICIT OCTET STRING (SIZE(64))`, attributes omitted).
-const RFC9935_MLKEM768_SEED_DER_PREFIX: [u8; 22] = [
-    0x30, 0x54, // SEQUENCE (84 bytes)
-    0x02, 0x01, 0x00, // INTEGER 0 (v1)
-    0x30, 0x0B, // SEQUENCE (11 bytes) - AlgorithmIdentifier
-    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04,
-    0x02, // OID 2.16.840.1.101.3.4.4.2 (id-alg-ml-kem-768)
-    0x04, 0x42, // OCTET STRING (66 bytes) - privateKey
-    0x80, 0x40, // [0] IMPLICIT OCTET STRING (64 bytes) - seed
-];
-
-/// Byte length of an ML-KEM-768 `(d || z)` seed.
-const MLKEM768_SEED_LEN: usize = 64;
-
-/// Total byte length of an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding.
-const RFC9935_MLKEM768_SEED_DER_LEN: usize =
-    RFC9935_MLKEM768_SEED_DER_PREFIX.len() + MLKEM768_SEED_LEN;
 
 /// 32-byte AES-256-GCM sealing key defined by `c2sp.org/piv-data`.
 ///
@@ -473,6 +453,7 @@ fn unseal_piv_data_entry(
     aad.extend_from_slice(&object_id);
     aad.extend_from_slice(binding);
     aad.extend_from_slice(entry_name.as_bytes());
+    let add = [&object_id, binding, entry_name.as_bytes()].concat();
 
     let cipher = Aes256Gcm::new(sealing_key.as_bytes().into());
     let plaintext = cipher
@@ -492,44 +473,23 @@ fn unseal_piv_data_entry(
     Ok(SecretSlice::from(plaintext))
 }
 
-/// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding for `id-alg-ml-kem-768`
-/// (`2.16.840.1.101.3.4.4.2`, `[0] IMPLICIT OCTET STRING (SIZE(64))`, attributes omitted).
+/// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding for `id-alg-ml-kem-768`,
+/// expand it into a [`DecapsulationKey768`], and verify in constant time that the derived
+/// encapsulation key matches `expected_ek`.
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::InvalidPivData`] if `der` does not match the exact 86-byte
-/// RFC 9935 seed-only DER structure.
-pub(crate) fn parse_rfc9935_mlkem768_seed(der: &[u8]) -> Result<Zeroizing<Seed>, AgeError> {
-    if der.len() != RFC9935_MLKEM768_SEED_DER_LEN {
-        return Err(AgeError::InvalidPivData(format!(
-            "RFC 9935 ML-KEM-768 seed DER must be {RFC9935_MLKEM768_SEED_DER_LEN} bytes, got {}",
-            der.len()
-        )));
-    }
-    let Some(seed_bytes) = der.strip_prefix(&RFC9935_MLKEM768_SEED_DER_PREFIX) else {
-        return Err(AgeError::InvalidPivData(
-            "invalid RFC 9935 ML-KEM-768 seed-only OneAsymmetricKey DER header".into(),
-        ));
-    };
-    let mut seed_arr = Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
-    seed_arr.copy_from_slice(seed_bytes);
-    Ok(Zeroizing::new(Seed::from(*seed_arr)))
-}
-
-/// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding, expand it with
-/// `MlKem768::from_seed`, and verify in constant time that the derived encapsulation
-/// key matches `expected_ek`.
-///
-/// # Errors
-///
-/// Returns [`AgeError::InvalidPivData`] if DER parsing fails or [`AgeError::Crypto`]
-/// if the derived encapsulation key does not match `expected_ek`.
+/// Returns [`AgeError::InvalidPivData`] if PKCS#8 / RFC 9935 DER parsing fails or
+/// [`AgeError::Crypto`] if the derived encapsulation key does not match `expected_ek`.
 pub(crate) fn expand_and_verify_mlkem768_seed(
     der: &[u8],
     expected_ek: &EncapsulationKey768,
 ) -> Result<DecapsulationKey768, AgeError> {
-    let seed = parse_rfc9935_mlkem768_seed(der)?;
-    let dk = DecapsulationKey768::from_seed(*seed);
+    let dk = DecapsulationKey768::from_pkcs8_der(der).map_err(|err| {
+        AgeError::InvalidPivData(format!(
+            "invalid RFC 9935 ML-KEM-768 PKCS#8 private key DER: {err}"
+        ))
+    })?;
     let derived_bytes = dk.encapsulation_key().to_bytes();
     let expected_bytes = expected_ek.to_bytes();
     if !bool::from(derived_bytes.as_slice().ct_eq(expected_bytes.as_slice())) {
@@ -594,10 +554,10 @@ pub(crate) mod test_helpers {
         aead::{Aead, KeyInit, Payload},
     };
 
+    use ml_kem::{DecapsulationKey768, Seed, pkcs8::EncodePrivateKey};
+
     use super::{
-        super::tlv::encode_ber_tlv, MLKEM768_SEED_LEN, PIV_DATA_MAGIC,
-        RFC9935_MLKEM768_SEED_DER_LEN, RFC9935_MLKEM768_SEED_DER_PREFIX, SEALING_KEY_OUTER_TAG,
-        SEALING_KEY_TAG,
+        super::tlv::encode_ber_tlv, PIV_DATA_MAGIC, SEALING_KEY_OUTER_TAG, SEALING_KEY_TAG,
     };
 
     pub(crate) fn build_piv_data(binding: &[u8; 32], entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
@@ -643,11 +603,12 @@ pub(crate) mod test_helpers {
         sealed
     }
 
-    pub(crate) fn build_rfc9935_seed_der(seed: &[u8; MLKEM768_SEED_LEN]) -> Vec<u8> {
-        let mut der = Vec::with_capacity(RFC9935_MLKEM768_SEED_DER_LEN);
-        der.extend_from_slice(&RFC9935_MLKEM768_SEED_DER_PREFIX);
-        der.extend_from_slice(seed);
-        der
+    pub(crate) fn build_rfc9935_seed_der(seed: &[u8; 64]) -> Vec<u8> {
+        DecapsulationKey768::from_seed(Seed::from(*seed))
+            .to_pkcs8_der()
+            .expect("encode RFC 9935 ML-KEM-768 PKCS#8 DER")
+            .as_bytes()
+            .to_vec()
     }
 
     pub(crate) fn build_iris_tlv(sealing_key: &[u8; 32]) -> Vec<u8> {
@@ -1124,12 +1085,10 @@ mod tests {
 
     #[test]
     fn rfc9935_seed_parse_expand_and_verify() {
-        let seed_bytes = [0x37u8; MLKEM768_SEED_LEN];
+        let seed_bytes = [0x37u8; 64];
         let der = build_rfc9935_seed_der(&seed_bytes);
-        let parsed_seed = parse_rfc9935_mlkem768_seed(&der).expect("parse valid RFC 9935 seed");
-        assert_eq!(parsed_seed.as_slice(), &seed_bytes);
 
-        let dk_expected = DecapsulationKey768::from_seed(Seed::from(seed_bytes));
+        let dk_expected = DecapsulationKey768::from_seed(ml_kem::Seed::from(seed_bytes));
         let ek_expected = dk_expected.encapsulation_key().clone();
 
         let dk_verified = expand_and_verify_mlkem768_seed(&der, &ek_expected)
@@ -1137,7 +1096,7 @@ mod tests {
         assert_eq!(dk_verified.encapsulation_key(), &ek_expected);
 
         // Mismatched certificate encapsulation key must fail.
-        let other_ek = DecapsulationKey768::from_seed(Seed::from([0x99u8; MLKEM768_SEED_LEN]))
+        let other_ek = DecapsulationKey768::from_seed(ml_kem::Seed::from([0x99u8; 64]))
             .encapsulation_key()
             .clone();
         assert!(matches!(
@@ -1147,27 +1106,27 @@ mod tests {
 
         // Reject wrong lengths and malformed DER headers.
         assert!(matches!(
-            parse_rfc9935_mlkem768_seed(&der[..der.len() - 1]),
+            expand_and_verify_mlkem768_seed(&der[..der.len() - 1], &ek_expected),
             Err(AgeError::InvalidPivData(_))
         ));
         let mut extra = der.clone();
         extra.push(0x00);
         assert!(matches!(
-            parse_rfc9935_mlkem768_seed(&extra),
+            expand_and_verify_mlkem768_seed(&extra, &ek_expected),
             Err(AgeError::InvalidPivData(_))
         ));
         // Wrong OID (ML-KEM-512 instead of ML-KEM-768)
         let mut wrong_oid = der.clone();
         wrong_oid[17] = 0x01;
         assert!(matches!(
-            parse_rfc9935_mlkem768_seed(&wrong_oid),
+            expand_and_verify_mlkem768_seed(&wrong_oid, &ek_expected),
             Err(AgeError::InvalidPivData(_))
         ));
         // Wrong version (v2 = 1 instead of v1 = 0)
         let mut wrong_ver = der;
         wrong_ver[4] = 0x01;
         assert!(matches!(
-            parse_rfc9935_mlkem768_seed(&wrong_ver),
+            expand_and_verify_mlkem768_seed(&wrong_ver, &ek_expected),
             Err(AgeError::InvalidPivData(_))
         ));
     }
@@ -1178,9 +1137,9 @@ mod tests {
         let binding = p256_spki_binding(&pk);
         let slot = Slot::Retired(1);
         let object_id = slot_data_object_tag(slot);
-        let seed_bytes = [0x5Au8; MLKEM768_SEED_LEN];
+        let seed_bytes = [0x5Au8; 64];
         let der = build_rfc9935_seed_der(&seed_bytes);
-        let ek = DecapsulationKey768::from_seed(Seed::from(seed_bytes))
+        let ek = DecapsulationKey768::from_seed(ml_kem::Seed::from(seed_bytes))
             .encapsulation_key()
             .clone();
 
