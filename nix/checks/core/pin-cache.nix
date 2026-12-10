@@ -93,16 +93,23 @@ in
     assert "SETDESC Please unlock PIV card 87654321" in pinentry_log, f"Missing PIV SETDESC:\n{pinentry_log}"
     assert count == 1, f"Expected 1 GETPIN after repeated PIV auth, got {count}:\n{pinentry_log}"
 
-    # 2. OpenPGP SSH auth prompts once and caches across both Auth and Sign keys,
-    #    and switching back to PIV still hits the PIV cache without reprompting.
+    # 2. OpenPGP SSH auth prompts once and caches across repeated Auth operations,
+    #    while the Sign slot (PW1_SIGN) bypasses the PIN cache and prompts per signature.
+    #    Switching back to PIV still hits the PIV cache without reprompting.
     pinentry.set_responses("123456")
     assert ssh_auth("${pgpAuthPubFile}") == "ok"
+    assert ssh_auth("${pgpAuthPubFile}") == "ok"
+
+    count, pinentry_log = getpin_count()
+    assert "SETDESC Please unlock OpenPGP card 05397FB1" in pinentry_log, f"Missing OpenPGP SETDESC:\n{pinentry_log}"
+    assert count == 2, f"Expected 2 GETPIN calls (1 PIV + 1 OpenPGP Auth), got {count}:\n{pinentry_log}"
+
+    pinentry.set_responses("123456")
     assert ssh_auth("${pgpSignPubFile}") == "ok"
     assert ssh_auth("${pivPubFile}") == "ok"
 
     count, pinentry_log = getpin_count()
-    assert "SETDESC Please unlock OpenPGP card 05397FB1" in pinentry_log, f"Missing OpenPGP SETDESC:\n{pinentry_log}"
-    assert count == 2, f"Expected 2 GETPIN calls (1 PIV + 1 OpenPGP), got {count}:\n{pinentry_log}"
+    assert count == 3, f"Expected 3 GETPIN calls (+1 for OpenPGP Sign bypassing cache), got {count}:\n{pinentry_log}"
 
     # 3. ssh-add -D clears the in-memory PIN cache for both applets
     run_user("ssh-add -D")
@@ -110,12 +117,12 @@ in
     pinentry.set_responses("123456")
     assert ssh_auth("${pivPubFile}") == "ok"
     count, pinentry_log = getpin_count()
-    assert count == 3, f"Expected 3 GETPIN calls after ssh-add -D + PIV auth, got {count}:\n{pinentry_log}"
+    assert count == 4, f"Expected 4 GETPIN calls after ssh-add -D + PIV auth, got {count}:\n{pinentry_log}"
 
     pinentry.set_responses("123456")
     assert ssh_auth("${pgpAuthPubFile}") == "ok"
     count, pinentry_log = getpin_count()
-    assert count == 4, f"Expected 4 GETPIN calls after ssh-add -D + OpenPGP auth, got {count}:\n{pinentry_log}"
+    assert count == 5, f"Expected 5 GETPIN calls after ssh-add -D + OpenPGP auth, got {count}:\n{pinentry_log}"
 
     # 4. Evict-and-reprompt: change PIV PIN on the card while old PIN is cached,
     #    then provide the new PIN via pinentry and verify auth succeeds and caches it.
@@ -124,11 +131,11 @@ in
     pinentry.set_responses("654321")
     assert ssh_auth("${pivPubFile}") == "ok"
     count, pinentry_log = getpin_count()
-    assert count == 5, f"Expected 5 GETPIN calls after stale cached PIV PIN eviction, got {count}:\n{pinentry_log}"
+    assert count == 6, f"Expected 6 GETPIN calls after stale cached PIV PIN eviction, got {count}:\n{pinentry_log}"
 
     # Subsequent PIV auth must use the newly cached PIN without prompting again
     assert ssh_auth("${pivPubFile}") == "ok"
     count, pinentry_log = getpin_count()
-    assert count == 5, f"Expected 5 GETPIN calls after re-caching new PIV PIN, got {count}:\n{pinentry_log}"
+    assert count == 6, f"Expected 6 GETPIN calls after re-caching new PIV PIN, got {count}:\n{pinentry_log}"
   '';
 }

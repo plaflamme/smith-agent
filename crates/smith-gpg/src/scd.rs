@@ -463,10 +463,11 @@ async fn emit_chv_status<W: AsyncWrite + Unpin>(
     writer: &mut W,
     status: &OpenPgpCardStatus,
 ) -> Result<(), std::io::Error> {
+    let chv1_cached = u8::from(status.pw1_valid_multiple);
     write_line(
         writer,
         &format!(
-            "S CHV-STATUS +1 127 127 127 {} {} {}",
+            "S CHV-STATUS +{chv1_cached} 127 127 127 {} {} {}",
             status.tries_pw1, status.tries_rc, status.tries_pw3
         ),
     )
@@ -838,6 +839,7 @@ mod tests {
             tries_pw1: 3,
             tries_rc: 0,
             tries_pw3: 3,
+            pw1_valid_multiple: true,
             signature_count: Some(42),
             serial: Some(0x1234_5678),
             full_serial: Serial::new(0x1234_5678).unwrap(),
@@ -1163,6 +1165,27 @@ mod tests {
 
         let (_, _, term) = client.command("SCD BOGUSCMD").await;
         assert!(term.starts_with(&err_prefix(GPG_ERR_UNKNOWN_COMMAND)));
+
+        let (_, _, term) = client.command("BYE").await;
+        assert!(term.starts_with("OK"));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scd_chv_status_reflects_pw1_valid_multiple() {
+        let mut status_forcesig = default_status();
+        status_forcesig.pw1_valid_multiple = false;
+
+        let card = MockCard::with_status(status_forcesig, Vec::new());
+        let (mut client, handle) = spawn_server(card, DEFAULT_AGENT_VERSION.to_owned()).await;
+
+        let (status, _, term) = client.command("SCD GETATTR CHV-STATUS").await;
+        assert_eq!(term, "OK");
+        assert_eq!(status, vec!["S CHV-STATUS +0 127 127 127 3 0 3"]);
+
+        let (learn_status, _, term) = client.command("SCD LEARN").await;
+        assert_eq!(term, "OK");
+        assert!(learn_status.contains(&"S CHV-STATUS +0 127 127 127 3 0 3".to_owned()));
 
         let (_, _, term) = client.command("BYE").await;
         assert!(term.starts_with("OK"));
