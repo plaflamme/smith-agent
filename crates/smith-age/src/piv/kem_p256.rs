@@ -180,11 +180,15 @@ mod tests {
     use smith_core::{
         BoxFuture,
         card::{PivCertificateInfo, PivSlot as Slot, Serial},
+        secrecy::SecretSlice,
     };
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::stub::{Stub, StubBinding};
+    use crate::{
+        piv::HybridKeyAgreeOutput,
+        stub::{Stub, StubBinding},
+    };
 
     #[derive(Clone, Copy)]
     enum MockOutcome {
@@ -253,6 +257,27 @@ mod tests {
                     }
                 }
             })
+        }
+
+        fn read_data_object(
+            &self,
+            _serial: Serial,
+            _tag: [u8; 3],
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
+        {
+            Box::pin(async { Ok(CardOperationOutcome::Completed(None)) })
+        }
+
+        fn hybrid_key_agree(
+            &self,
+            _serial: Serial,
+            _slot: Slot,
+            _peer_public_key: &[u8],
+            _sealing_key_object_tag: Option<[u8; 3]>,
+            _prompt: &smith_core::pinentry::PromptContext,
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
+        {
+            Box::pin(async { Ok(CardOperationOutcome::NotFound) })
         }
     }
 

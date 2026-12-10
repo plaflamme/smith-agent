@@ -181,10 +181,14 @@ mod tests {
         BoxFuture,
         card::{PivCertificateInfo, PivSlot, Serial},
         pinentry::PromptContext,
+        secrecy::SecretSlice,
     };
     use zeroize::Zeroizing;
 
-    use crate::tag::mlkem768p256::{Recipient as PqRecipient, RecipientLine as PqRecipientLine};
+    use crate::{
+        piv::HybridKeyAgreeOutput,
+        tag::mlkem768p256::{Recipient as PqRecipient, RecipientLine as PqRecipientLine},
+    };
 
     use super::*;
 
@@ -213,6 +217,27 @@ mod tests {
             _peer_public_key: &[u8],
             _prompt: &PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
+        {
+            Box::pin(async { Ok(CardOperationOutcome::NotFound) })
+        }
+
+        fn read_data_object(
+            &self,
+            _serial: Serial,
+            _tag: [u8; 3],
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
+        {
+            Box::pin(async { Ok(CardOperationOutcome::Completed(None)) })
+        }
+
+        fn hybrid_key_agree(
+            &self,
+            _serial: Serial,
+            _slot: PivSlot,
+            _peer_public_key: &[u8],
+            _sealing_key_object_tag: Option<[u8; 3]>,
+            _prompt: &PromptContext,
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             Box::pin(async { Ok(CardOperationOutcome::NotFound) })
         }

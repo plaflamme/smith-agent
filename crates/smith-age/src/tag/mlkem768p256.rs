@@ -42,7 +42,7 @@ const P256_UNCOMPRESSED_LEN: usize = 65;
 const RECIPIENT_LEN: usize = EK_PQ_LEN + P256_UNCOMPRESSED_LEN;
 
 /// Byte length of a FIPS 203 ML-KEM-768 ciphertext (`ct_pq`).
-const CT_PQ_LEN: usize = 1088;
+pub(crate) const CT_PQ_LEN: usize = 1088;
 
 /// Byte length of a hybrid `mlkem768p256tagv2` encapsulated key (`ct_pq || ct_t`).
 const ENC_LEN: usize = CT_PQ_LEN + P256_UNCOMPRESSED_LEN;
@@ -95,7 +95,6 @@ impl Recipient {
     }
 
     /// Returns the cached HPKE public key for this recipient.
-    #[cfg(test)]
     #[must_use]
     pub(crate) const fn hpke_public_key(&self) -> &<MlKem768P256 as KemTrait>::PublicKey {
         &self.pk_recip
@@ -243,7 +242,6 @@ impl RecipientLine {
     ///
     /// Returns [`AgeError::TagMismatch`] if the 4-byte tag does not match `recipient`,
     /// or [`AgeError::Crypto`] if HPKE decryption fails.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn unwrap_file_key<K>(
         &self,
         recipient: &Recipient,

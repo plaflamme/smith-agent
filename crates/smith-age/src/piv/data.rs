@@ -5,9 +5,6 @@
 //! and the `c2sp.org/piv-hybrid` entry format from
 //! [`c2sp.org/piv-hybrid`](https://c2sp.org/piv-hybrid).
 
-// Wired into mlkem768p256tag and query handlers in smith-agent-lee.3.
-#![allow(dead_code)]
-
 use std::{collections::HashSet, fmt};
 
 use aes_gcm::{
@@ -17,7 +14,10 @@ use aes_gcm::{
 use ml_kem::{DecapsulationKey768, EncapsulationKey768, KeyExport, Seed};
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
-use smith_core::card::{PivPinPolicy, PivSlot as Slot};
+use smith_core::{
+    card::{PivPinPolicy, PivSlot as Slot},
+    secrecy::{ExposeSecret, SecretBox, SecretSlice},
+};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -85,7 +85,8 @@ const RFC9935_MLKEM768_SEED_DER_LEN: usize =
 /// Zeroized on drop and redacted in [`fmt::Debug`] output so key material
 /// cannot be confused with other 32-byte values (such as SPKI bindings) or
 /// logged.
-pub(crate) struct SealingKey(Zeroizing<[u8; SEALING_KEY_LEN]>);
+#[derive(Debug)]
+pub(crate) struct SealingKey(SecretBox<[u8; SEALING_KEY_LEN]>);
 
 impl SealingKey {
     /// Decode the 32-byte AES-256-GCM sealing key from the BER-TLV payload of
@@ -118,24 +119,20 @@ impl SealingKey {
             )));
         }
 
-        let mut buf = Zeroizing::new([0u8; SEALING_KEY_LEN]);
-        buf.copy_from_slice(key_bytes);
-        Ok(Self(buf))
+        Ok(Self(SecretBox::init_with_mut(
+            |buf: &mut [u8; SEALING_KEY_LEN]| {
+                buf.copy_from_slice(key_bytes);
+            },
+        )))
     }
 
     #[cfg(test)]
     fn from_raw_for_test(bytes: [u8; SEALING_KEY_LEN]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self(SecretBox::new(Box::new(bytes)))
     }
 
     fn as_bytes(&self) -> &[u8; SEALING_KEY_LEN] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SealingKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SealingKey([REDACTED])")
+        self.0.expose_secret()
     }
 }
 
@@ -207,7 +204,7 @@ pub(crate) enum SlotDataStatus {
 }
 
 /// Decoded payload of a recognized `piv-data` entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PivDataEntryValue<'a> {
     /// Unsealed plaintext value (`type = 0x00`).
     Plaintext(&'a [u8]),
@@ -216,6 +213,19 @@ enum PivDataEntryValue<'a> {
         nonce: [u8; SEALED_NONCE_LEN],
         ciphertext: &'a [u8],
     },
+}
+
+impl fmt::Debug for PivDataEntryValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plaintext(_) => f.write_str("Plaintext([REDACTED])"),
+            Self::Sealed { nonce, ciphertext } => f
+                .debug_struct("Sealed")
+                .field("nonce", nonce)
+                .field("ciphertext_len", &ciphertext.len())
+                .finish(),
+        }
+    }
 }
 
 impl PivDataEntryValue<'_> {
@@ -255,9 +265,9 @@ impl PivDataEntry<'_> {
         object_id: [u8; 3],
         binding: &[u8; BINDING_LEN],
         sealing_key: Option<&SealingKey>,
-    ) -> Result<Zeroizing<Vec<u8>>, AgeError> {
+    ) -> Result<SecretSlice<u8>, AgeError> {
         match self.value {
-            PivDataEntryValue::Plaintext(bytes) => Ok(Zeroizing::new(bytes.to_vec())),
+            PivDataEntryValue::Plaintext(bytes) => Ok(SecretSlice::from(bytes.to_vec())),
             PivDataEntryValue::Sealed { nonce, ciphertext } => {
                 let key = sealing_key.ok_or_else(|| {
                     AgeError::InvalidPivData(format!(
@@ -456,7 +466,7 @@ fn unseal_piv_data_entry(
     nonce: [u8; SEALED_NONCE_LEN],
     ciphertext: &[u8],
     sealing_key: &SealingKey,
-) -> Result<Zeroizing<Vec<u8>>, AgeError> {
+) -> Result<SecretSlice<u8>, AgeError> {
     let nonce = Nonce::from(nonce);
 
     let mut aad = Vec::with_capacity(object_id.len() + binding.len() + entry_name.len());
@@ -479,7 +489,7 @@ fn unseal_piv_data_entry(
             ))
         })?;
 
-    Ok(Zeroizing::new(plaintext))
+    Ok(SecretSlice::from(plaintext))
 }
 
 /// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding for `id-alg-ml-kem-768`
@@ -574,30 +584,23 @@ pub(crate) fn open_and_verify_hybrid_key(
 ) -> Result<DecapsulationKey768, AgeError> {
     check_hybrid_pin_policy(entry, pin_policy)?;
     let der = entry.open(slot_data_object_tag(slot), binding, sealing_key)?;
-    expand_and_verify_mlkem768_seed(&der, expected_ek)
+    expand_and_verify_mlkem768_seed(der.expose_secret(), expected_ek)
 }
 
 #[cfg(test)]
-mod tests {
-    use p256::{SecretKey, elliptic_curve::sec1::ToSec1Point};
+pub(crate) mod test_helpers {
+    use aes_gcm::{
+        Aes256Gcm, Nonce,
+        aead::{Aead, KeyInit, Payload},
+    };
 
-    use super::super::tlv::encode_ber_tlv;
-    use super::*;
+    use super::{
+        super::tlv::encode_ber_tlv, MLKEM768_SEED_LEN, PIV_DATA_MAGIC,
+        RFC9935_MLKEM768_SEED_DER_LEN, RFC9935_MLKEM768_SEED_DER_PREFIX, SEALING_KEY_OUTER_TAG,
+        SEALING_KEY_TAG,
+    };
 
-    /// Fixed 26-byte ASN.1 DER prefix for a normalized P-256 `SubjectPublicKeyInfo`
-    /// (`id-ecPublicKey`, `namedCurve` `secp256r1`, uncompressed 65-byte point).
-    const P256_SPKI_PREFIX: &[u8; 26] = &[
-        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08,
-        0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-    ];
-
-    fn test_p256_key(seed: u8) -> p256::PublicKey {
-        let mut raw = [0u8; 32];
-        raw[31] = seed;
-        SecretKey::from_slice(&raw).unwrap().public_key()
-    }
-
-    fn build_piv_data(binding: &[u8; 32], entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_piv_data(binding: &[u8; 32], entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(PIV_DATA_MAGIC);
         out.extend_from_slice(binding);
@@ -611,7 +614,7 @@ mod tests {
         out
     }
 
-    fn seal_for_test(
+    pub(crate) fn seal_for_test(
         object_id: [u8; 3],
         binding: &[u8; 32],
         entry_name: &str,
@@ -638,6 +641,40 @@ mod tests {
         sealed.extend_from_slice(&nonce);
         sealed.extend_from_slice(&ct);
         sealed
+    }
+
+    pub(crate) fn build_rfc9935_seed_der(seed: &[u8; MLKEM768_SEED_LEN]) -> Vec<u8> {
+        let mut der = Vec::with_capacity(RFC9935_MLKEM768_SEED_DER_LEN);
+        der.extend_from_slice(&RFC9935_MLKEM768_SEED_DER_PREFIX);
+        der.extend_from_slice(seed);
+        der
+    }
+
+    pub(crate) fn build_iris_tlv(sealing_key: &[u8; 32]) -> Vec<u8> {
+        let inner = encode_ber_tlv(&[SEALING_KEY_TAG], sealing_key);
+        encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use p256::{SecretKey, elliptic_curve::sec1::ToSec1Point};
+
+    use super::super::tlv::encode_ber_tlv;
+    use super::test_helpers::{build_piv_data, build_rfc9935_seed_der, seal_for_test};
+    use super::*;
+
+    /// Fixed 26-byte ASN.1 DER prefix for a normalized P-256 `SubjectPublicKeyInfo`
+    /// (`id-ecPublicKey`, `namedCurve` `secp256r1`, uncompressed 65-byte point).
+    const P256_SPKI_PREFIX: &[u8; 26] = &[
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08,
+        0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+
+    fn test_p256_key(seed: u8) -> p256::PublicKey {
+        let mut raw = [0u8; 32];
+        raw[31] = seed;
+        SecretKey::from_slice(&raw).unwrap().public_key()
     }
 
     #[test]
@@ -708,10 +745,11 @@ mod tests {
 
         let entry = parsed.hybrid_entry().expect("hybrid entry present");
         assert!(!entry.is_sealed());
+        assert!(format!("{entry:?}").contains("Plaintext([REDACTED])"));
         let opened = entry
             .open(object_id, &binding, None)
             .expect("open plaintext");
-        assert_eq!(opened.as_slice(), seed_der);
+        assert_eq!(opened.expose_secret(), seed_der);
     }
 
     #[test]
@@ -759,7 +797,7 @@ mod tests {
         let unsealed = entry
             .open(object_id, &binding, Some(&sealing_key))
             .expect("unseal succeeds");
-        assert_eq!(unsealed.as_slice(), plaintext);
+        assert_eq!(unsealed.expose_secret(), plaintext);
 
         // Wrong object_id (AAD mismatch) fails.
         let wrong_obj = slot_data_object_tag(Slot::Retired(6));
@@ -1000,7 +1038,9 @@ mod tests {
         let minimal = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &c1);
         let parsed = SealingKey::from_tlv(&minimal).unwrap();
         assert_eq!(parsed.as_bytes(), &expected_key);
-        assert_eq!(format!("{parsed:?}"), "SealingKey([REDACTED])");
+        let debug_repr = format!("{parsed:?}");
+        assert!(debug_repr.contains("SecretBox"));
+        assert!(!debug_repr.contains("165"));
 
         // With unknown single-byte and BER high-tag-number tags inside 0xE1,
         // and a sibling 0xFE LRC tag outside 0xE1.
@@ -1080,13 +1120,6 @@ mod tests {
         // Invalid high-tag-number with leading 0x80 continuation byte.
         let bad_high_tag = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &[0x9F, 0x80, 0x01, 0x00]);
         assert!(SealingKey::from_tlv(&bad_high_tag).is_err());
-    }
-
-    fn build_rfc9935_seed_der(seed: &[u8; MLKEM768_SEED_LEN]) -> Vec<u8> {
-        let mut der = Vec::with_capacity(RFC9935_MLKEM768_SEED_DER_LEN);
-        der.extend_from_slice(&RFC9935_MLKEM768_SEED_DER_PREFIX);
-        der.extend_from_slice(seed);
-        der
     }
 
     #[test]
