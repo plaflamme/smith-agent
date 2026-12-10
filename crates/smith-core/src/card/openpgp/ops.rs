@@ -151,10 +151,26 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
     ops: &mut S,
     pw_ref: u8,
     serial: Serial,
+    allow_cache: bool,
     pin_provider: &dyn PinProvider,
     prompt: &PromptContext,
     mut op: impl FnMut(&mut S) -> Result<Vec<u8>, TransportError>,
 ) -> Result<Option<Vec<u8>>, crate::Error> {
+    if !allow_cache {
+        if !pin_provider.verify_pin(
+            PinRequest {
+                applet: Applet::OpenPgp,
+                serial,
+                allow_cache: false,
+                context: Some(prompt),
+            },
+            &mut |pin| classify_openpgp_verify(ops.verify_pin(pw_ref, pin)),
+        )? {
+            return Ok(None);
+        }
+        return Ok(Some(op(ops)?));
+    }
+
     match op(ops) {
         Ok(out) => Ok(Some(out)),
         Err(TransportError::Apdu {
@@ -179,11 +195,13 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_checked<S: OpenPgpOps + ?Sized>(
     ops: &mut S,
     pw_ref: u8,
     current_serial: Serial,
     expected_serial: Serial,
+    allow_cache: bool,
     pin_provider: &dyn PinProvider,
     prompt: &PromptContext,
     op: impl FnMut(&mut S) -> Result<Vec<u8>, TransportError>,
@@ -197,7 +215,15 @@ fn execute_checked<S: OpenPgpOps + ?Sized>(
         return Ok(CardOperationOutcome::NotFound);
     }
 
-    match execute_with_pin(ops, pw_ref, current_serial, pin_provider, prompt, op) {
+    match execute_with_pin(
+        ops,
+        pw_ref,
+        current_serial,
+        allow_cache,
+        pin_provider,
+        prompt,
+        op,
+    ) {
         Ok(Some(output)) => Ok(CardOperationOutcome::Completed(output)),
         Ok(None) => Ok(CardOperationOutcome::UserCancelled),
         Err(err) if is_openpgp_stale_apdu_error(&err) => {
@@ -208,18 +234,20 @@ fn execute_checked<S: OpenPgpOps + ?Sized>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sign_raw_in_session(
     ops: &mut (impl OpenPgpOps + ?Sized),
     slot: KeyCrt,
     current_serial: Serial,
     expected_serial: Serial,
+    pw1_valid_multiple: bool,
     data: &[u8],
     pin_provider: &dyn PinProvider,
     prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
-    let pw_ref = match slot {
-        KeyCrt::Sign => PW1_SIGN,
-        KeyCrt::Auth => PW1_OTHER,
+    let (pw_ref, allow_cache) = match slot {
+        KeyCrt::Sign => (PW1_SIGN, pw1_valid_multiple),
+        KeyCrt::Auth => (PW1_OTHER, true),
         KeyCrt::Decrypt => {
             return Err(crate::Error::Card(
                 "OpenPGP decrypt slot cannot be used for signing".into(),
@@ -232,6 +260,7 @@ pub(super) fn sign_raw_in_session(
         pw_ref,
         current_serial,
         expected_serial,
+        allow_cache,
         pin_provider,
         prompt,
         |s| match slot {
@@ -255,6 +284,7 @@ pub(super) fn decrypt_rsa_in_session(
         PW1_OTHER,
         current_serial,
         expected_serial,
+        true,
         pin_provider,
         prompt,
         |s| s.decrypt(cryptogram),
@@ -274,6 +304,7 @@ pub(super) fn decrypt_ecdh_in_session(
         PW1_OTHER,
         current_serial,
         expected_serial,
+        true,
         pin_provider,
         prompt,
         |s| s.decrypt_ecdh(ephemeral_point),
@@ -437,6 +468,7 @@ mod tests {
             ops,
             pw_ref,
             serial,
+            true,
             pin_provider,
             &PromptContext::default(),
             |s| match slot {
@@ -780,6 +812,7 @@ mod tests {
             KeyCrt::Auth,
             serial(88),
             serial(77),
+            true,
             b"challenge",
             &provider,
             &PromptContext::default(),
@@ -800,6 +833,7 @@ mod tests {
             KeyCrt::Auth,
             serial(77),
             serial(77),
+            true,
             b"challenge",
             &provider,
             &PromptContext::default(),
@@ -815,6 +849,7 @@ mod tests {
             KeyCrt::Auth,
             serial(77),
             serial(77),
+            true,
             b"challenge",
             &cancel_provider,
             &PromptContext::default(),
@@ -973,6 +1008,120 @@ mod tests {
         assert_eq!(outcome2, CardOperationOutcome::Completed(vec![0x66; 32]));
         assert_eq!(provider.pinentry().prompts(), 1);
         assert_eq!(ops2.verified_refs, vec![PW1_OTHER]);
+    }
+
+    #[tokio::test]
+    async fn forcesig_disables_pin_cache_for_pw1_sign_and_prompts_every_signature() {
+        let (provider, _sweeper) = MemoryCachedPinProvider::new(
+            MockPinentry::new(Some("123456")),
+            Duration::from_secs(60),
+            None,
+        );
+
+        // Prime the in-memory PIN cache via Auth (PW1_OTHER).
+        let mut auth_ops = MockOps::new(false, vec![0xAA; 64]);
+        assert_eq!(
+            sign_raw_in_session(
+                &mut auth_ops,
+                KeyCrt::Auth,
+                serial(77),
+                serial(77),
+                false,
+                b"challenge",
+                &provider,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            CardOperationOutcome::Completed(vec![0xAA; 64])
+        );
+        assert_eq!(provider.pinentry().prompts(), 1);
+        assert_eq!(auth_ops.verified_refs, vec![PW1_OTHER]);
+
+        // With pw1_valid_multiple = false (forcesig), every Sign (PW1_SIGN) must
+        // prompt pinentry directly and bypass the cached PIN.
+        for expected in [vec![0x11; 64], vec![0x22; 64]] {
+            let mut sig_ops = MockOps::new(false, expected.clone());
+            assert_eq!(
+                sign_raw_in_session(
+                    &mut sig_ops,
+                    KeyCrt::Sign,
+                    serial(77),
+                    serial(77),
+                    false,
+                    b"digest",
+                    &provider,
+                    &PromptContext::default(),
+                )
+                .unwrap(),
+                CardOperationOutcome::Completed(expected)
+            );
+            assert_eq!(sig_ops.verified_refs, vec![PW1_SIGN]);
+            assert_eq!(sig_ops.signs, 1);
+        }
+        assert_eq!(provider.pinentry().prompts(), 3);
+
+        // With pw1_valid_multiple = true, Sign may reuse the cached PIN.
+        let mut cached_sig_ops = MockOps::new(false, vec![0x33; 64]);
+        assert_eq!(
+            sign_raw_in_session(
+                &mut cached_sig_ops,
+                KeyCrt::Sign,
+                serial(77),
+                serial(77),
+                true,
+                b"digest",
+                &provider,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            CardOperationOutcome::Completed(vec![0x33; 64])
+        );
+        assert_eq!(provider.pinentry().prompts(), 3);
+        assert_eq!(cached_sig_ops.verified_refs, vec![PW1_SIGN]);
+    }
+
+    #[test]
+    fn forcesig_disables_external_pin_cache_for_pw1_sign() {
+        use crate::pinentry::ExternalCachedPinProvider;
+
+        let provider = ExternalCachedPinProvider::new(MockPinentry::new(Some("123456")));
+
+        let mut sig_forcesig = MockOps::new(false, vec![0x11; 64]);
+        assert_eq!(
+            sign_raw_in_session(
+                &mut sig_forcesig,
+                KeyCrt::Sign,
+                serial(77),
+                serial(77),
+                false,
+                b"digest",
+                &provider,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            CardOperationOutcome::Completed(vec![0x11; 64])
+        );
+
+        let mut sig_multi = MockOps::new(false, vec![0x22; 64]);
+        assert_eq!(
+            sign_raw_in_session(
+                &mut sig_multi,
+                KeyCrt::Sign,
+                serial(77),
+                serial(77),
+                true,
+                b"digest",
+                &provider,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            CardOperationOutcome::Completed(vec![0x22; 64])
+        );
+
+        let calls = provider.pinentry().full_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].allow_external_cache);
+        assert!(calls[1].allow_external_cache);
     }
 
     // Ed25519 OpenPGP algorithm attributes: alg_id 0x16 + Ed25519 OID (9 bytes).

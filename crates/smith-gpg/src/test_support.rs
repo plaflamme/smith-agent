@@ -142,6 +142,7 @@ impl GpgCardBackend for MockCard {
             tries_pw1: 3,
             tries_rc: 0,
             tries_pw3: 3,
+            pw1_valid_multiple: true,
             signature_count: Some(0),
             serial: u32::try_from(full_serial.get()).ok(),
             full_serial,

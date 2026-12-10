@@ -53,6 +53,7 @@ pub struct OpenPgpCardStatus {
     pub tries_pw1: u8,
     pub tries_rc: u8,
     pub tries_pw3: u8,
+    pub pw1_valid_multiple: bool,
     pub signature_count: Option<u32>,
     pub serial: Option<u32>,
     pub full_serial: Serial,
@@ -73,6 +74,12 @@ impl OpenPgpCardStatus {
             tries_pw1: status.tries_pw1,
             tries_rc: status.tries_rc,
             tries_pw3: status.tries_pw3,
+            // Fail closed (assume forcesig / single-use PW1_SIGN): `keyroost-transport`
+            // <= 0.17 parses DO 0xC4 byte 0 (`pw1_valid_multiple`) but does not expose
+            // it on `OpenPgpStatus`. Wire this up to `status.pw1_valid_multiple` once
+            // `smith-agent` bumps to a `keyroost-transport` version containing
+            // <https://github.com/framefilter/keyroost/pull/324>.
+            pw1_valid_multiple: false,
             signature_count: status.signature_count,
             serial: status.serial(),
             full_serial,
@@ -155,6 +162,7 @@ fn execute_openpgp_request(
                 slot,
                 status.full_serial,
                 expected_serial,
+                status.pw1_valid_multiple,
                 &data,
                 pin_provider,
                 &prompt,
@@ -749,6 +757,7 @@ mod tests {
                 tries_pw1: 3,
                 tries_rc: 0,
                 tries_pw3: 3,
+                pw1_valid_multiple: true,
                 signature_count: Some(1),
                 serial: u32::try_from(entry.serial.get()).ok(),
                 full_serial: entry.serial,

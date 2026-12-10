@@ -322,6 +322,29 @@ fn classify_piv_verify(res: Result<(), TransportError>) -> Result<PinVerifyResul
     }
 }
 
+const fn resolve_pin_policy(slot: Slot, pin_policy: Option<PinPolicy>) -> PinPolicy {
+    match pin_policy {
+        Some(PinPolicy::Never) => PinPolicy::Never,
+        Some(PinPolicy::Always) => PinPolicy::Always,
+        Some(PinPolicy::Once) => PinPolicy::Once,
+        Some(PinPolicy::Default) => match slot {
+            Slot::Signature => PinPolicy::Always,
+            Slot::CardAuthentication => PinPolicy::Never,
+            Slot::Authentication | Slot::KeyManagement | Slot::Retired(_) => PinPolicy::Once,
+        },
+        None => match slot {
+            Slot::Signature => PinPolicy::Always,
+            // Without GET METADATA, trying the operation first and prompting on
+            // 6982 handles both NIST default 9E (Never) and cards with custom
+            // 9E PIN policies.
+            Slot::CardAuthentication
+            | Slot::Authentication
+            | Slot::KeyManagement
+            | Slot::Retired(_) => PinPolicy::Once,
+        },
+    }
+}
+
 fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
     signer: &mut S,
     slot: Slot,
@@ -331,9 +354,9 @@ fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
     prompt: &PromptContext,
     mut op: impl FnMut(&mut S) -> Result<T, TransportError>,
 ) -> Result<Option<T>, crate::Error> {
-    match pin_policy {
-        Some(PinPolicy::Never) => Ok(Some(op(signer)?)),
-        Some(PinPolicy::Always) => {
+    match resolve_pin_policy(slot, pin_policy) {
+        PinPolicy::Never => Ok(Some(op(signer)?)),
+        PinPolicy::Always => {
             let fallback;
             let effective_prompt = if prompt.description.is_some() {
                 prompt
@@ -360,7 +383,7 @@ fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
             }
             Ok(Some(op(signer)?))
         }
-        Some(PinPolicy::Once | PinPolicy::Default) | None => match op(signer) {
+        PinPolicy::Once | PinPolicy::Default => match op(signer) {
             Ok(result) => Ok(Some(result)),
             Err(TransportError::PivSecurityNotSatisfied) => {
                 if !pin_provider.verify_pin(
@@ -1386,5 +1409,168 @@ mod tests {
             .collect::<Vec<_>>(),
             vec![Slot::Retired(1), Slot::Retired(3)]
         );
+    }
+
+    #[tokio::test]
+    async fn slot_signature_default_and_none_prompt_every_time_with_memory_cache() {
+        for policy in [Some(PinPolicy::Default), None] {
+            let (provider, _sweeper) = MemoryCachedPinProvider::new(
+                MockPinentry::new(Some("123456")),
+                Duration::from_secs(60),
+                None,
+            );
+
+            // Prime the in-memory PIN cache via Slot::Authentication (Once).
+            let mut auth = MockSigner::new(false, vec![1]);
+            assert_eq!(
+                sign_with_policy(
+                    &mut auth,
+                    Slot::Authentication,
+                    KeyAlg::EccP256,
+                    b"auth",
+                    Some(PinPolicy::Once),
+                    serial(1234),
+                    &provider,
+                    &PromptContext::default(),
+                )
+                .unwrap(),
+                Some(vec![1])
+            );
+            assert_eq!(provider.pinentry().prompts(), 1);
+
+            // Slot::Signature (9C) with Default or None must prompt on every signature
+            // and never replay the cached PIN.
+            for expected in [vec![2], vec![3]] {
+                let mut sig = MockSigner::new(false, expected.clone());
+                assert_eq!(
+                    sign_with_policy(
+                        &mut sig,
+                        Slot::Signature,
+                        KeyAlg::EccP256,
+                        b"msg",
+                        policy,
+                        serial(1234),
+                        &provider,
+                        &PromptContext::default(),
+                    )
+                    .unwrap(),
+                    Some(expected)
+                );
+                assert_eq!(sig.verifies, 1);
+                assert_eq!(sig.signs, 1);
+            }
+            assert_eq!(provider.pinentry().prompts(), 3);
+        }
+    }
+
+    #[test]
+    fn slot_signature_default_and_none_disable_external_cache_and_prompt_every_time() {
+        for policy in [Some(PinPolicy::Default), None] {
+            let provider = ExternalCachedPinProvider::new(MockPinentry::new(Some("123456")));
+
+            let mut auth = MockSigner::new(false, vec![1]);
+            assert_eq!(
+                sign_with_policy(
+                    &mut auth,
+                    Slot::Authentication,
+                    KeyAlg::EccP256,
+                    b"auth",
+                    Some(PinPolicy::Once),
+                    serial(1234),
+                    &provider,
+                    &PromptContext::default(),
+                )
+                .unwrap(),
+                Some(vec![1])
+            );
+
+            for expected in [vec![2], vec![3]] {
+                let mut sig = MockSigner::new(false, expected.clone());
+                assert_eq!(
+                    sign_with_policy(
+                        &mut sig,
+                        Slot::Signature,
+                        KeyAlg::EccP256,
+                        b"msg",
+                        policy,
+                        serial(1234),
+                        &provider,
+                        &PromptContext::default(),
+                    )
+                    .unwrap(),
+                    Some(expected)
+                );
+                assert_eq!(sig.verifies, 1);
+                assert_eq!(sig.signs, 1);
+            }
+
+            let calls = provider.pinentry().full_calls();
+            assert_eq!(calls.len(), 3);
+            assert!(calls[0].allow_external_cache);
+            assert!(!calls[1].allow_external_cache);
+            assert!(!calls[2].allow_external_cache);
+        }
+    }
+
+    #[test]
+    fn card_authentication_default_and_none_behave_safely() {
+        // Explicit Default on Slot::CardAuthentication (9E) resolves to Never.
+        let mut signer_default = MockSigner::new(true, vec![9]);
+        let provider_default = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+        assert_eq!(
+            sign_with_policy(
+                &mut signer_default,
+                Slot::CardAuthentication,
+                KeyAlg::EccP256,
+                b"msg",
+                Some(PinPolicy::Default),
+                serial(1234),
+                &provider_default,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            Some(vec![9])
+        );
+        assert_eq!(provider_default.pinentry().prompts(), 0);
+        assert_eq!(signer_default.verifies, 0);
+
+        // Missing metadata (None) on 9E tries the operation without prompting first...
+        let mut signer_none_no_pin = MockSigner::new(true, vec![10]);
+        let provider_none_no_pin = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+        assert_eq!(
+            sign_with_policy(
+                &mut signer_none_no_pin,
+                Slot::CardAuthentication,
+                KeyAlg::EccP256,
+                b"msg",
+                None,
+                serial(1234),
+                &provider_none_no_pin,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            Some(vec![10])
+        );
+        assert_eq!(provider_none_no_pin.pinentry().prompts(), 0);
+
+        // ...and prompts if the card has a custom PIN policy and returns 6982.
+        let mut signer_none_custom_pin = MockSigner::new(false, vec![11]);
+        let provider_none_custom_pin = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+        assert_eq!(
+            sign_with_policy(
+                &mut signer_none_custom_pin,
+                Slot::CardAuthentication,
+                KeyAlg::EccP256,
+                b"msg",
+                None,
+                serial(1234),
+                &provider_none_custom_pin,
+                &PromptContext::default(),
+            )
+            .unwrap(),
+            Some(vec![11])
+        );
+        assert_eq!(provider_none_custom_pin.pinentry().prompts(), 1);
+        assert_eq!(signer_none_custom_pin.verifies, 1);
     }
 }
