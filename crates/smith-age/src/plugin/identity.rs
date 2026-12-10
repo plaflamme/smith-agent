@@ -1,6 +1,6 @@
-//! `age-plugin` `identity-v1` handler backed by [`AgePivBackend`].
+//! `age-plugin` `identity-v1` handler backed by [`SyncAgePivBackend`].
 
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, io};
 
 use age_core::format::{FileKey, Stanza};
 use age_plugin::{
@@ -12,28 +12,26 @@ use smith_core::card::{CardOperationOutcome, Serial};
 use crate::{
     error::AgeError,
     piv::{
-        AgePivBackend, ParsedPivCertificate,
-        kem::{PivDhP256HkdfSha256, PivKemPrivateKey},
+        ParsedPivCertificate, SyncAgePivBackend,
+        kem::{HybridKeyRef, PivDhP256HkdfSha256, PivKemPrivateKey, PivMlKem768P256},
         retired_slot_to_byte,
     },
     stub::{PLUGIN_NAME, Stub, StubBinding},
     tag::{TaggedRecipient, TaggedStanza},
 };
 
-/// `age-plugin` `identity-v1` implementation backed by [`AgePivBackend`].
+/// `age-plugin` `identity-v1` implementation backed by [`SyncAgePivBackend`].
 pub(crate) struct AgeIdentityPlugin {
-    backend: Arc<dyn AgePivBackend>,
-    rt: tokio::runtime::Handle,
+    backend: SyncAgePivBackend,
     stubs: Vec<(usize, Stub)>,
 }
 
 impl AgeIdentityPlugin {
-    /// Construct a new identity plugin handler using `backend` and `rt` for async PIV calls.
+    /// Construct a new identity plugin handler using `backend` for PIV calls.
     #[must_use]
-    pub(crate) fn new(backend: Arc<dyn AgePivBackend>, rt: tokio::runtime::Handle) -> Self {
+    pub(crate) fn new(backend: SyncAgePivBackend) -> Self {
         Self {
             backend,
-            rt,
             stubs: Vec::new(),
         }
     }
@@ -42,7 +40,7 @@ impl AgeIdentityPlugin {
         &self,
         stub: &Stub,
         cache: &mut HashMap<(Serial, u8), Result<ParsedPivCertificate, String>>,
-    ) -> Result<TaggedRecipient, String> {
+    ) -> Result<(TaggedRecipient, ParsedPivCertificate), String> {
         let slot_byte = retired_slot_to_byte(stub.slot)
             .ok_or_else(|| "slot is not a PIV retired slot".to_owned())?;
         let key = (stub.serial, slot_byte);
@@ -50,10 +48,7 @@ impl AgeIdentityPlugin {
         let parsed = if let Some(cached) = cache.get(&key) {
             cached.clone()?
         } else {
-            let result = match self
-                .rt
-                .block_on(self.backend.read_certificate(stub.serial, stub.slot))
-            {
+            let result = match self.backend.read_certificate(stub.serial, stub.slot) {
                 Ok(CardOperationOutcome::Completed(cert_info)) => {
                     ParsedPivCertificate::try_from(&cert_info.cert).map_err(|err| err.to_string())
                 }
@@ -83,7 +78,7 @@ impl AgeIdentityPlugin {
         };
 
         if stub.binding.matches_recipient(&recipient) {
-            Ok(recipient)
+            Ok((recipient, parsed))
         } else {
             Err("PIV slot certificate public key does not match identity stub".into())
         }
@@ -94,24 +89,40 @@ impl AgeIdentityPlugin {
         stanza: &TaggedStanza,
         stub: &Stub,
         recipient: &TaggedRecipient,
+        parsed_cert: &ParsedPivCertificate,
     ) -> Result<FileKey, AgeError> {
         match (stanza, recipient) {
             (TaggedStanza::P256V2(line), TaggedRecipient::P256(p256_recipient)) => {
                 let sk_recip = PivKemPrivateKey::new(
-                    &*self.backend,
-                    &self.rt,
-                    stub.serial,
-                    stub.slot,
-                    stub.pin_prompt_description(),
+                    &self.backend,
+                    stub,
                     p256_recipient.hpke_public_key(),
+                    (),
                 );
                 line.unwrap_file_key::<PivDhP256HkdfSha256<'_>>(p256_recipient, &sk_recip)
                     .map_err(|err| sk_recip.take_error().unwrap_or(err))
             }
-            (TaggedStanza::MlKem768P256V2(_), TaggedRecipient::MlKem768P256(_)) => {
-                Err(AgeError::Crypto(
-                    "mlkem768p256tagv2 PIV hybrid decryption is not yet implemented".into(),
-                ))
+            (
+                TaggedStanza::MlKem768P256V2(line),
+                TaggedRecipient::MlKem768P256(hybrid_recipient),
+            ) => {
+                let Some(ek_pq) = parsed_cert.mlkem768_ek.as_ref() else {
+                    return Err(AgeError::InvalidCertificate(
+                        "PIV slot certificate does not contain an ML-KEM-768 public key extension"
+                            .into(),
+                    ));
+                };
+                let sk_recip = PivKemPrivateKey::new(
+                    &self.backend,
+                    stub,
+                    hybrid_recipient.hpke_public_key(),
+                    HybridKeyRef {
+                        ek_pq,
+                        p256_public_key: &parsed_cert.public_key,
+                    },
+                );
+                line.unwrap_file_key::<PivMlKem768P256<'_>>(hybrid_recipient, &sk_recip)
+                    .map_err(|err| sk_recip.take_error().unwrap_or(err))
             }
             _ => Err(AgeError::InvalidStanza(
                 "stanza scheme does not match recipient".into(),
@@ -182,18 +193,19 @@ impl IdentityPluginV1 for AgeIdentityPlugin {
                     .collect();
 
                 for (stub_index, stub) in matching_stubs {
-                    let recipient = match self.resolve_stub_recipient(&stub, &mut cert_cache) {
-                        Ok(recipient) => recipient,
-                        Err(message) => {
-                            file_errors.push(identity::Error::Identity {
-                                index: stub_index,
-                                message,
-                            });
-                            continue;
-                        }
-                    };
+                    let (recipient, parsed_cert) =
+                        match self.resolve_stub_recipient(&stub, &mut cert_cache) {
+                            Ok(resolved) => resolved,
+                            Err(message) => {
+                                file_errors.push(identity::Error::Identity {
+                                    index: stub_index,
+                                    message,
+                                });
+                                continue;
+                            }
+                        };
 
-                    match self.unwrap_stanza(&tagged_stanza, &stub, &recipient) {
+                    match self.unwrap_stanza(&tagged_stanza, &stub, &recipient, &parsed_cert) {
                         Ok(file_key) => {
                             unwrapped = Some(file_key);
                             break;

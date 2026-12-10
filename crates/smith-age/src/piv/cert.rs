@@ -123,6 +123,91 @@ impl TryFrom<&x509_cert::Certificate> for ParsedPivCertificate {
 }
 
 #[cfg(test)]
+pub(crate) fn build_hybrid_cert_for_test(
+    secret_key: &p256::SecretKey,
+    ek_pq: &EncapsulationKey768,
+    cn: &str,
+) -> x509_cert::Certificate {
+    use ml_kem::KeyExport;
+    use std::time::Duration;
+    use x509_cert::{
+        Certificate,
+        builder::{Builder, CertificateBuilder, Profile},
+        certificate::TbsCertificate,
+        der::{
+            Encode,
+            asn1::{BitString, OctetString, UtcTime},
+        },
+        ext::Extension,
+        name::Name,
+        serial_number::SerialNumber,
+        spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfo},
+        time::{Time, Validity},
+    };
+
+    struct HybridTestProfile {
+        subject: Name,
+        extension: Extension,
+    }
+
+    impl Profile for HybridTestProfile {
+        fn get_issuer(&self, subject: &Name) -> Name {
+            subject.clone()
+        }
+
+        fn get_subject(&self) -> Name {
+            self.subject.clone()
+        }
+
+        fn build_extensions(
+            &self,
+            _spk: SubjectPublicKeyInfoRef<'_>,
+            _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+            _tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            Ok(vec![self.extension.clone()])
+        }
+    }
+
+    let signing_key = p256::ecdsa::SigningKey::from(secret_key);
+    let public_key = secret_key.public_key();
+    let subject: Name = format!("CN={cn},O=SomeOrg,C=CA").parse().unwrap();
+    let validity = Validity::new(
+        Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000)).unwrap()),
+        Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(2_000_000_000)).unwrap()),
+    );
+    let spki = SubjectPublicKeyInfo::from_key(&public_key).unwrap();
+    let ek_spki_der = SubjectPublicKeyInfo {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: ID_ALG_ML_KEM_768,
+            parameters: None,
+        },
+        subject_public_key: BitString::from_bytes(&ek_pq.to_bytes()).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    let extension = Extension {
+        extn_id: PIV_HYBRID_MLKEM768_EXT_OID,
+        critical: true,
+        extn_value: OctetString::new(ek_spki_der).unwrap(),
+    };
+
+    let mut builder = CertificateBuilder::new(
+        HybridTestProfile { subject, extension },
+        SerialNumber::new(&[0x01, 0x02, 0x03, 0x04]).unwrap(),
+        validity,
+        spki,
+    )
+    .unwrap();
+    let _tbs = builder.finalize(&signing_key).unwrap();
+    let cert = builder
+        .assemble(BitString::from_bytes(&[]).unwrap(), &signing_key)
+        .unwrap();
+    let der = cert.to_der().expect("encode hybrid cert");
+    Certificate::from_der(&der).expect("decode hybrid cert")
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

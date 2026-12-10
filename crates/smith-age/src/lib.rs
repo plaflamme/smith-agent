@@ -11,5 +11,5 @@ pub(crate) mod stub;
 pub(crate) mod tag;
 
 pub use error::AgeError;
-pub use piv::{AGE_PIV_SLOTS, AgePivBackend};
+pub use piv::AGE_PIV_SLOTS;
 pub use server::AgeAgent;

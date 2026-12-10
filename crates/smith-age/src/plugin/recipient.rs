@@ -1,6 +1,6 @@
-//! `age-plugin` `recipient-v1` handler backed by [`AgePivBackend`].
+//! `age-plugin` `recipient-v1` handler backed by [`SyncAgePivBackend`].
 
-use std::{collections::HashSet, io, sync::Arc};
+use std::{collections::HashSet, io};
 
 use age_core::format::{FileKey, Stanza};
 use age_plugin::{
@@ -10,25 +10,23 @@ use age_plugin::{
 use smith_core::card::CardOperationOutcome;
 
 use crate::{
-    piv::{AgePivBackend, ParsedPivCertificate},
+    piv::{ParsedPivCertificate, SyncAgePivBackend},
     stub::{PLUGIN_NAME, Stub, StubBinding},
     tag::TaggedRecipient,
 };
 
-/// `age-plugin` `recipient-v1` implementation backed by [`AgePivBackend`].
+/// `age-plugin` `recipient-v1` implementation backed by [`SyncAgePivBackend`].
 pub(crate) struct AgeRecipientPlugin {
-    backend: Arc<dyn AgePivBackend>,
-    rt: tokio::runtime::Handle,
+    backend: SyncAgePivBackend,
     recipients: Vec<TaggedRecipient>,
 }
 
 impl AgeRecipientPlugin {
-    /// Construct a new recipient plugin handler using `backend` and `rt` for async PIV calls.
+    /// Construct a new recipient plugin handler using `backend` for PIV calls.
     #[must_use]
-    pub(crate) fn new(backend: Arc<dyn AgePivBackend>, rt: tokio::runtime::Handle) -> Self {
+    pub(crate) fn new(backend: SyncAgePivBackend) -> Self {
         Self {
             backend,
-            rt,
             recipients: Vec::new(),
         }
     }
@@ -70,8 +68,8 @@ impl RecipientPluginV1 for AgeRecipientPlugin {
         })?;
 
         let outcome = self
-            .rt
-            .block_on(self.backend.read_certificate(stub.serial, stub.slot))
+            .backend
+            .read_certificate(stub.serial, stub.slot)
             .map_err(|err| recipient::Error::Identity {
                 index,
                 message: err.to_string(),
@@ -171,6 +169,8 @@ impl RecipientPluginV1 for AgeRecipientPlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use age_core::secrecy::ExposeSecret;
     use hpke::{
         Serializable,
@@ -181,10 +181,14 @@ mod tests {
         BoxFuture,
         card::{PivCertificateInfo, PivSlot, Serial},
         pinentry::PromptContext,
+        secrecy::SecretSlice,
     };
     use zeroize::Zeroizing;
 
-    use crate::tag::mlkem768p256::{Recipient as PqRecipient, RecipientLine as PqRecipientLine};
+    use crate::{
+        piv::{AgePivBackend, HybridKeyAgreeOutput},
+        tag::mlkem768p256::{Recipient as PqRecipient, RecipientLine as PqRecipientLine},
+    };
 
     use super::*;
 
@@ -213,6 +217,27 @@ mod tests {
             _peer_public_key: &[u8],
             _prompt: &PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
+        {
+            Box::pin(async { Ok(CardOperationOutcome::NotFound) })
+        }
+
+        fn read_data_object(
+            &self,
+            _serial: Serial,
+            _tag: [u8; 3],
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
+        {
+            Box::pin(async { Ok(CardOperationOutcome::Completed(None)) })
+        }
+
+        fn hybrid_key_agree(
+            &self,
+            _serial: Serial,
+            _slot: PivSlot,
+            _peer_public_key: &[u8],
+            _sealing_key_object_tag: Option<[u8; 3]>,
+            _prompt: &PromptContext,
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             Box::pin(async { Ok(CardOperationOutcome::NotFound) })
         }
@@ -258,8 +283,9 @@ mod tests {
 
     #[tokio::test]
     async fn recipient_plugin_tagpq_encryption_and_postquantum_label() {
-        let backend: Arc<dyn AgePivBackend> = Arc::new(NoopBackend);
-        let mut plugin = AgeRecipientPlugin::new(backend, tokio::runtime::Handle::current());
+        let backend =
+            SyncAgePivBackend::new(Arc::new(NoopBackend), tokio::runtime::Handle::current());
+        let mut plugin = AgeRecipientPlugin::new(backend);
         assert!(plugin.labels().is_empty());
 
         let (sk, pk) = MlKem768P256::derive_keypair(&[0x21u8; 32]);
@@ -292,8 +318,9 @@ mod tests {
 
     #[tokio::test]
     async fn recipient_plugin_classical_has_no_postquantum_label() {
-        let backend: Arc<dyn AgePivBackend> = Arc::new(NoopBackend);
-        let mut plugin = AgeRecipientPlugin::new(backend, tokio::runtime::Handle::current());
+        let backend =
+            SyncAgePivBackend::new(Arc::new(NoopBackend), tokio::runtime::Handle::current());
+        let mut plugin = AgeRecipientPlugin::new(backend);
 
         let sk = SecretKey::from_bytes(&[0x33u8; 32].into()).unwrap();
         let compressed =
@@ -308,8 +335,9 @@ mod tests {
 
     #[tokio::test]
     async fn recipient_plugin_refuses_mixed_pq_and_classical_recipients() {
-        let backend: Arc<dyn AgePivBackend> = Arc::new(NoopBackend);
-        let mut plugin = AgeRecipientPlugin::new(backend, tokio::runtime::Handle::current());
+        let backend =
+            SyncAgePivBackend::new(Arc::new(NoopBackend), tokio::runtime::Handle::current());
+        let mut plugin = AgeRecipientPlugin::new(backend);
 
         let (_pq_sk, pq_pk) = MlKem768P256::derive_keypair(&[0x22u8; 32]);
         let p256_sk = SecretKey::from_bytes(&[0x44u8; 32].into()).unwrap();

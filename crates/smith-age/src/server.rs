@@ -13,7 +13,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    piv::AgePivBackend,
+    piv::{AgePivBackend, SyncAgePivBackend},
     plugin::{self, AgeIdentityPlugin, AgeRecipientPlugin},
     query,
 };
@@ -30,7 +30,7 @@ pub struct AgeAgent {
 impl AgeAgent {
     /// Construct an [`AgeAgent`] backed by any [`AgePivBackend`].
     #[must_use]
-    pub fn new(backend: Arc<dyn AgePivBackend>) -> Self {
+    pub(crate) fn new(backend: Arc<dyn AgePivBackend>) -> Self {
         Self { backend }
     }
 
@@ -110,13 +110,12 @@ async fn handle_connection(agent: AgeAgent, mut stream: ActivityStream) -> io::R
         "recipient-v1" => {
             let std_stream = stream.into_std()?;
             std_stream.set_nonblocking(false)?;
-            let backend = Arc::clone(&agent.backend);
-            let rt = Handle::current();
+            let backend = SyncAgePivBackend::new(Arc::clone(&agent.backend), Handle::current());
             spawn_blocking(move || {
                 let res = plugin::run_recipient_v1(
                     &std_stream,
                     &std_stream,
-                    AgeRecipientPlugin::new(backend, rt),
+                    AgeRecipientPlugin::new(backend),
                 );
                 let _ = std_stream.shutdown(std::net::Shutdown::Both);
                 res
@@ -127,13 +126,12 @@ async fn handle_connection(agent: AgeAgent, mut stream: ActivityStream) -> io::R
         "identity-v1" => {
             let std_stream = stream.into_std()?;
             std_stream.set_nonblocking(false)?;
-            let backend = Arc::clone(&agent.backend);
-            let rt = Handle::current();
+            let backend = SyncAgePivBackend::new(Arc::clone(&agent.backend), Handle::current());
             spawn_blocking(move || {
                 let res = plugin::run_identity_v1(
                     &std_stream,
                     &std_stream,
-                    AgeIdentityPlugin::new(backend, rt),
+                    AgeIdentityPlugin::new(backend),
                 );
                 let _ = std_stream.shutdown(std::net::Shutdown::Both);
                 res
@@ -180,17 +178,36 @@ mod tests {
     use age_core::secrecy::ExposeSecret;
     use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
     use p256::{SecretKey, ecdh::diffie_hellman};
-    use smith_core::card::{
-        CardOperationOutcome, PivCertificateInfo, PivPinPolicy as PinPolicy, PivSlot as Slot,
-        PivTouchPolicy as TouchPolicy, Serial,
+    use smith_core::{
+        card::{
+            CardOperationOutcome, PivCertificateInfo, PivPinPolicy as PinPolicy, PivSlot as Slot,
+            PivTouchPolicy as TouchPolicy, Serial,
+        },
+        secrecy::{SecretBox, SecretSlice},
     };
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use x509_cert::builder::Builder;
     use zeroize::Zeroizing;
 
-    use crate::stub::{Stub, StubBinding};
-    use crate::tag::p256::{Recipient, RecipientLine};
+    use crate::{
+        piv::{
+            HybridKeyAgreeOutput,
+            cert::build_hybrid_cert_for_test,
+            data::{
+                p256_spki_binding, slot_data_object_tag,
+                test_helpers::{
+                    build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
+                },
+            },
+        },
+        stub::{Stub, StubBinding},
+        tag::{
+            mlkem768p256::{Recipient as HybridRecipient, RecipientLine as HybridRecipientLine},
+            p256::{Recipient, RecipientLine},
+        },
+    };
+    use ml_kem::{DecapsulationKey768, Seed};
 
     use super::*;
 
@@ -233,12 +250,17 @@ mod tests {
         slot: Slot,
         secret_key: SecretKey,
         cert: x509_cert::Certificate,
+        pin_policy: Option<PinPolicy>,
+        piv_data: Option<Vec<u8>>,
+        sealing_key_object: Option<Vec<u8>>,
     }
 
     struct MockAgeBackend {
         slots: Vec<MockSlot>,
         read_cert_calls: AtomicUsize,
         key_agree_calls: AtomicUsize,
+        read_data_calls: AtomicUsize,
+        hybrid_key_agree_calls: AtomicUsize,
     }
 
     impl MockAgeBackend {
@@ -247,6 +269,8 @@ mod tests {
                 slots,
                 read_cert_calls: AtomicUsize::new(0),
                 key_agree_calls: AtomicUsize::new(0),
+                read_data_calls: AtomicUsize::new(0),
+                hybrid_key_agree_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -262,7 +286,7 @@ mod tests {
                     slot: s.slot,
                     serial: s.serial,
                     cert: s.cert.clone(),
-                    pin_policy: Some(PinPolicy::Once),
+                    pin_policy: s.pin_policy,
                     touch_policy: Some(TouchPolicy::Never),
                 })
                 .collect();
@@ -284,7 +308,7 @@ mod tests {
                     slot: s.slot,
                     serial: s.serial,
                     cert: s.cert.clone(),
-                    pin_policy: Some(PinPolicy::Once),
+                    pin_policy: s.pin_policy,
                     touch_policy: Some(TouchPolicy::Never),
                 });
             Box::pin(async move {
@@ -321,6 +345,63 @@ mod tests {
                 )))
             })
         }
+
+        fn read_data_object(
+            &self,
+            serial: Serial,
+            tag: [u8; 3],
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
+        {
+            self.read_data_calls.fetch_add(1, Ordering::SeqCst);
+            let card_exists = self.slots.iter().any(|s| s.serial == serial);
+            let data = self
+                .slots
+                .iter()
+                .find(|s| s.serial == serial && slot_data_object_tag(s.slot) == tag)
+                .and_then(|s| s.piv_data.clone())
+                .map(SecretSlice::from);
+            Box::pin(async move {
+                if !card_exists {
+                    return Ok(CardOperationOutcome::NotFound);
+                }
+                Ok(CardOperationOutcome::Completed(data))
+            })
+        }
+
+        fn hybrid_key_agree(
+            &self,
+            serial: Serial,
+            slot: Slot,
+            peer_public_key: &[u8],
+            sealing_key_object_tag: Option<[u8; 3]>,
+            _prompt: &smith_core::pinentry::PromptContext,
+        ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
+        {
+            self.hybrid_key_agree_calls.fetch_add(1, Ordering::SeqCst);
+            let peer_bytes = peer_public_key.to_vec();
+            let found = self
+                .slots
+                .iter()
+                .find(|s| s.serial == serial && s.slot == slot)
+                .map(|s| {
+                    let sealing = sealing_key_object_tag
+                        .and_then(|_| s.sealing_key_object.clone())
+                        .map(SecretSlice::from);
+                    (s.secret_key.clone(), sealing, s.pin_policy)
+                });
+            Box::pin(async move {
+                let Some((secret, sealing_key_object, pin_policy)) = found else {
+                    return Ok(CardOperationOutcome::NotFound);
+                };
+                let peer_pk = p256::PublicKey::from_sec1_bytes(&peer_bytes).unwrap();
+                let shared = diffie_hellman(secret.to_nonzero_scalar(), peer_pk.as_affine());
+                Ok(CardOperationOutcome::Completed(HybridKeyAgreeOutput {
+                    shared_secret: SecretBox::new(Box::new((*shared.raw_secret_bytes()).into())),
+                    sealing_key_object,
+                    pin_policy,
+                }))
+            })
+        }
     }
 
     fn spawn_test_agent(
@@ -348,7 +429,74 @@ mod tests {
             slot,
             secret_key,
             cert,
+            pin_policy: Some(PinPolicy::Once),
+            piv_data: None,
+            sealing_key_object: None,
         }
+    }
+
+    fn make_hybrid_mock_slot(
+        p256_seed: u8,
+        mlkem_seed_byte: u8,
+        serial_num: u128,
+        slot: Slot,
+        cn: &str,
+        sealed: bool,
+        pin_policy: Option<PinPolicy>,
+    ) -> (MockSlot, HybridRecipient, Stub) {
+        let mut scalar = [0u8; 32];
+        scalar[31] = p256_seed;
+        let secret_key = SecretKey::from_slice(&scalar).unwrap();
+        let mlkem_seed = [mlkem_seed_byte; 64];
+        let dk = DecapsulationKey768::from_seed(Seed::from(mlkem_seed));
+        let ek_pq = dk.encapsulation_key().clone();
+        let cert = build_hybrid_cert_for_test(&secret_key, &ek_pq, cn);
+        let binding = p256_spki_binding(&secret_key.public_key());
+        let seed_der = build_rfc9935_seed_der(&mlkem_seed);
+
+        let (piv_data, sealing_key_object) = if sealed {
+            let sealing_key = [0x5Au8; 32];
+            let sealed_val = seal_for_test(
+                slot_data_object_tag(slot),
+                &binding,
+                "c2sp.org/piv-hybrid",
+                [0x24u8; 12],
+                &seed_der,
+                &sealing_key,
+            );
+            (
+                Some(build_piv_data(
+                    &binding,
+                    &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)],
+                )),
+                Some(build_iris_tlv(&sealing_key)),
+            )
+        } else {
+            (
+                Some(build_piv_data(
+                    &binding,
+                    &[(b"c2sp.org/piv-hybrid", 0x00, &seed_der)],
+                )),
+                None,
+            )
+        };
+
+        let serial = Serial::new(serial_num).unwrap();
+        let recipient = HybridRecipient::from_keys(&ek_pq, &secret_key.public_key());
+        let stub = Stub::new(serial, slot, StubBinding::TagPq(recipient.pk_sha256())).unwrap();
+        (
+            MockSlot {
+                serial,
+                slot,
+                secret_key,
+                cert,
+                pin_policy,
+                piv_data,
+                sealing_key_object,
+            },
+            recipient,
+            stub,
+        )
     }
 
     async fn read_plugin_stanza(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Stanza {
@@ -613,5 +761,266 @@ mod tests {
 
         let unknown = query(&sock_path, "bogus-cmd\n").await;
         assert_eq!(unknown, "");
+    }
+
+    #[tokio::test]
+    async fn e2e_hybrid_recipient_and_identity_v1_round_trip_over_unix_socket() {
+        let (slot_sealed, recip_sealed, stub_sealed) = make_hybrid_mock_slot(
+            31,
+            0x61,
+            2001,
+            Slot::Retired(1),
+            "alice-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+        let (slot_plain, _recip_plain, stub_plain) = make_hybrid_mock_slot(
+            32,
+            0x62,
+            2002,
+            Slot::Retired(2),
+            "bob-pq",
+            false,
+            Some(PinPolicy::Never),
+        );
+
+        let backend = Arc::new(MockAgeBackend::new(vec![slot_sealed, slot_plain]));
+        let (_dir, sock_path, _tracker) = spawn_test_agent(Arc::clone(&backend));
+
+        let file_key_bytes = [0x9Au8; FILE_KEY_BYTES];
+
+        // 1. Wrap via recipient-v1 using age1tagpq1... recipient and TagPq stub.
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (rx, mut tx) = stream.into_split();
+        let mut rx = BufReader::new(rx);
+
+        tx.write_all(b"recipient-v1\n").await.unwrap();
+        let recip_str = recip_sealed.to_string();
+        let stub_plain_str = stub_plain.to_string();
+        write_plugin_stanza(&mut tx, "extension-labels", &[], &[]).await;
+        write_plugin_stanza(&mut tx, "add-recipient", &[&recip_str], &[]).await;
+        write_plugin_stanza(&mut tx, "add-identity", &[&stub_plain_str], &[]).await;
+        write_plugin_stanza(&mut tx, "wrap-file-key", &[], &file_key_bytes).await;
+        write_plugin_stanza(&mut tx, "done", &[], &[]).await;
+
+        let labels_cmd = read_plugin_stanza(&mut rx).await;
+        assert_eq!(labels_cmd.tag, "labels");
+        assert_eq!(labels_cmd.args, vec!["postquantum"]);
+        write_plugin_stanza(&mut tx, "ok", &[], &[]).await;
+
+        let mut wrapped_stanzas = Vec::new();
+        for _ in 0..2 {
+            let cmd = read_plugin_stanza(&mut rx).await;
+            assert_eq!(cmd.tag, "recipient-stanza");
+            assert_eq!(cmd.args[0], "0");
+            assert_eq!(cmd.args[1], "mlkem768p256tagv2");
+            let inner = Stanza {
+                tag: cmd.args[1].clone(),
+                args: cmd.args[2..].to_vec(),
+                body: cmd.body,
+            };
+            assert!(HybridRecipientLine::from_stanza(&inner).is_ok());
+            wrapped_stanzas.push(inner);
+            write_plugin_stanza(&mut tx, "ok", &[], &[]).await;
+        }
+        let done_cmd = read_plugin_stanza(&mut rx).await;
+        assert_eq!(done_cmd.tag, "done");
+
+        // 2. Unwrap with sealed (PIN=once) stub AND with plaintext (PIN=never) stub.
+        for stub in [stub_sealed, stub_plain] {
+            let stream = UnixStream::connect(&sock_path).await.unwrap();
+            let (rx, mut tx) = stream.into_split();
+            let mut rx = BufReader::new(rx);
+
+            tx.write_all(b"identity-v1\n").await.unwrap();
+            let stub_str = stub.to_string();
+            write_plugin_stanza(&mut tx, "add-identity", &[&stub_str], &[]).await;
+            for s in &wrapped_stanzas {
+                let mut meta = vec!["0", s.tag.as_str()];
+                for arg in &s.args {
+                    meta.push(arg.as_str());
+                }
+                write_plugin_stanza(&mut tx, "recipient-stanza", &meta, &s.body).await;
+            }
+            write_plugin_stanza(&mut tx, "done", &[], &[]).await;
+
+            let fk_cmd = read_plugin_stanza(&mut rx).await;
+            assert_eq!(fk_cmd.tag, "file-key");
+            assert_eq!(fk_cmd.args, vec!["0"]);
+            assert_eq!(fk_cmd.body, file_key_bytes);
+            write_plugin_stanza(&mut tx, "ok", &[], &[]).await;
+
+            let done_cmd = read_plugin_stanza(&mut rx).await;
+            assert_eq!(done_cmd.tag, "done");
+        }
+
+        assert_eq!(backend.hybrid_key_agree_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn e2e_hybrid_identity_v1_tag_mismatch_and_pin_policy_mismatch() {
+        // Tag mismatch short-circuits before any card I/O.
+        let (slot1, _recip1, stub1) = make_hybrid_mock_slot(
+            41,
+            0x71,
+            3001,
+            Slot::Retired(1),
+            "alice-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+        let (_other_slot, recip_other, _other_stub) = make_hybrid_mock_slot(
+            42,
+            0x72,
+            3002,
+            Slot::Retired(2),
+            "other-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+
+        let backend = Arc::new(MockAgeBackend::new(vec![slot1]));
+        let (_dir, sock_path, _tracker) = spawn_test_agent(Arc::clone(&backend));
+
+        let fk = FileKey::init_with_mut(|b| b.copy_from_slice(&[0x33; FILE_KEY_BYTES]));
+        let non_matching_stanza: Stanza = recip_other.wrap_file_key(&fk, &mut rand::rng()).into();
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (rx, mut tx) = stream.into_split();
+        let mut rx = BufReader::new(rx);
+
+        tx.write_all(b"identity-v1\n").await.unwrap();
+        let stub1_str = stub1.to_string();
+        write_plugin_stanza(&mut tx, "add-identity", &[&stub1_str], &[]).await;
+        let mut meta = vec!["0", non_matching_stanza.tag.as_str()];
+        for arg in &non_matching_stanza.args {
+            meta.push(arg.as_str());
+        }
+        write_plugin_stanza(
+            &mut tx,
+            "recipient-stanza",
+            &meta,
+            &non_matching_stanza.body,
+        )
+        .await;
+        write_plugin_stanza(&mut tx, "done", &[], &[]).await;
+
+        let done_cmd = read_plugin_stanza(&mut rx).await;
+        assert_eq!(done_cmd.tag, "done");
+        assert_eq!(backend.read_cert_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.read_data_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.hybrid_key_agree_calls.load(Ordering::SeqCst), 0);
+
+        // PIN policy mismatch: plaintext piv-data on a PIN=once slot must fail.
+        let (bad_slot, bad_recip, bad_stub) = make_hybrid_mock_slot(
+            43,
+            0x73,
+            3003,
+            Slot::Retired(3),
+            "bad-policy-pq",
+            false,
+            Some(PinPolicy::Once),
+        );
+        let bad_backend = Arc::new(MockAgeBackend::new(vec![bad_slot]));
+        let (_dir2, sock_path2, _tracker2) = spawn_test_agent(Arc::clone(&bad_backend));
+
+        let matching_stanza: Stanza = bad_recip.wrap_file_key(&fk, &mut rand::rng()).into();
+        let stream = UnixStream::connect(&sock_path2).await.unwrap();
+        let (rx, mut tx) = stream.into_split();
+        let mut rx = BufReader::new(rx);
+
+        tx.write_all(b"identity-v1\n").await.unwrap();
+        let bad_stub_str = bad_stub.to_string();
+        write_plugin_stanza(&mut tx, "add-identity", &[&bad_stub_str], &[]).await;
+        let mut meta = vec!["0", matching_stanza.tag.as_str()];
+        for arg in &matching_stanza.args {
+            meta.push(arg.as_str());
+        }
+        write_plugin_stanza(&mut tx, "recipient-stanza", &meta, &matching_stanza.body).await;
+        write_plugin_stanza(&mut tx, "done", &[], &[]).await;
+
+        let err_cmd = read_plugin_stanza(&mut rx).await;
+        assert_eq!(err_cmd.tag, "error");
+        let err_msg = String::from_utf8(err_cmd.body).unwrap();
+        assert!(
+            err_msg.contains("inconsistent with slot PIN policy"),
+            "unexpected error message: {err_msg}"
+        );
+        write_plugin_stanza(&mut tx, "ok", &[], &[]).await;
+
+        let done_cmd = read_plugin_stanza(&mut rx).await;
+        assert_eq!(done_cmd.tag, "done");
+    }
+
+    #[tokio::test]
+    async fn e2e_hybrid_list_and_identity_queries_and_warnings() {
+        async fn query(sock_path: &std::path::Path, cmd: &str) -> String {
+            let mut stream = UnixStream::connect(sock_path).await.unwrap();
+            stream.write_all(cmd.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).await.unwrap();
+            out
+        }
+
+        let (valid_slot, valid_recip, valid_stub) = make_hybrid_mock_slot(
+            51,
+            0x81,
+            4001,
+            Slot::Retired(1),
+            "valid-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+        let (mut missing_slot, missing_recip, missing_stub) = make_hybrid_mock_slot(
+            52,
+            0x82,
+            4002,
+            Slot::Retired(2),
+            "missing-data-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+        missing_slot.piv_data = None;
+
+        let (mut unusable_slot, unusable_recip, unusable_stub) = make_hybrid_mock_slot(
+            53,
+            0x83,
+            4003,
+            Slot::Retired(3),
+            "unusable-data-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+        unusable_slot.piv_data = Some(b"c2sp.org/piv-data\x00\x01".to_vec());
+
+        let backend = Arc::new(MockAgeBackend::new(vec![
+            valid_slot,
+            missing_slot,
+            unusable_slot,
+        ]));
+        let (_dir, sock_path, _tracker) = spawn_test_agent(backend);
+
+        let listed = query(&sock_path, "list\n").await;
+        assert!(listed.contains(&valid_recip.to_string()));
+        assert!(listed.contains(&missing_recip.to_string()));
+        assert!(listed.contains(&unusable_recip.to_string()));
+        assert!(listed.contains("# Warning: piv-data object is missing"));
+        assert!(listed.contains("# Warning: piv-data object is malformed or unusable"));
+
+        // Valid slot alone must not emit any warning.
+        let valid_only = query(&sock_path, "identity serial=4001 slot=0x82\n").await;
+        assert!(valid_only.contains(&valid_recip.to_string()));
+        assert!(valid_only.contains(&valid_stub.to_string()));
+        assert!(!valid_only.contains("# Warning:"));
+
+        // Missing piv-data slot emits warning alongside TagPq stub.
+        let missing_only = query(&sock_path, "identity serial=4002 slot=0x83\n").await;
+        assert!(missing_only.contains(&missing_stub.to_string()));
+        assert!(missing_only.contains("# Warning: piv-data object is missing"));
+
+        // Unusable piv-data slot emits warning alongside TagPq stub.
+        let unusable_only = query(&sock_path, "identity serial=4003 slot=0x84\n").await;
+        assert!(unusable_only.contains(&unusable_stub.to_string()));
+        assert!(unusable_only.contains("# Warning: piv-data object is malformed or unusable"));
     }
 }

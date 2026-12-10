@@ -1,11 +1,18 @@
 use std::fmt::Write as _;
 
-use smith_core::card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot, Serial};
-use tracing::debug;
+use smith_core::{
+    card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot, Serial},
+    secrecy::ExposeSecret,
+};
+use tracing::{debug, warn};
 
 use crate::{
     error::AgeError,
-    piv::{AgePivBackend, ParsedPivCertificate, retired_slot_from_byte, retired_slot_to_byte},
+    piv::{
+        AgePivBackend, ParsedPivCertificate,
+        data::{SlotDataStatus, classify_slot_data, p256_spki_binding, slot_data_object_tag},
+        retired_slot_from_byte, retired_slot_to_byte,
+    },
     stub::{Stub, StubBinding},
     tag::TaggedRecipient,
 };
@@ -61,9 +68,12 @@ pub fn parse_identity_query(args: &str) -> Result<(Option<Serial>, Option<Slot>)
     Ok((serial, slot))
 }
 
-/// List `age1tag1...` recipients for P-256 certificates found in PIV retired slots.
+/// List `age1tag1...` and `age1tagpq1...` recipients for P-256 and hybrid
+/// ML-KEM-768+P-256 certificates found in PIV retired slots.
 ///
-/// Non-P-256 certificates and unparseable certificates are skipped.
+/// Non-P-256 certificates and unparseable certificates are skipped. For hybrid
+/// slots, inspects `0x5fa100 | slot` and emits a `# Warning:` comment if the
+/// `c2sp.org/piv-hybrid` seed is missing or unusable.
 ///
 /// # Errors
 ///
@@ -91,8 +101,13 @@ pub async fn list_recipients(
                 continue;
             }
         };
-        let recipient = TaggedRecipient::from_p256_public_key(parsed.public_key);
+        let recipient = recipient_for_cert(&parsed);
         write_cert_metadata(&mut out, &cert, &parsed);
+        if parsed.mlkem768_ek.is_some()
+            && let Some(warning) = hybrid_piv_data_warning(backend, &cert, &parsed).await
+        {
+            let _ = writeln!(out, "# Warning: {warning}");
+        }
         let _ = writeln!(out, "{recipient}");
     }
 
@@ -100,7 +115,7 @@ pub async fn list_recipients(
 }
 
 /// Export `AGE-PLUGIN-SMITH-AGENT-1...` identity file text for matching P-256
-/// certificates in PIV retired slots (`0x82..=0x95`).
+/// and hybrid ML-KEM-768+P-256 certificates in PIV retired slots (`0x82..=0x95`).
 ///
 /// # Errors
 ///
@@ -158,18 +173,82 @@ pub async fn export_identities(
                 continue;
             }
         };
-        let recipient = TaggedRecipient::from_p256_public_key(parsed.public_key);
+        let recipient = recipient_for_cert(&parsed);
         let stub = Stub::new(
             cert.serial,
             cert.slot,
             StubBinding::for_recipient(&recipient),
         )?;
         write_cert_metadata(&mut out, &cert, &parsed);
+        if parsed.mlkem768_ek.is_some()
+            && let Some(warning) = hybrid_piv_data_warning(backend, &cert, &parsed).await
+        {
+            let _ = writeln!(out, "# Warning: {warning}");
+        }
         let _ = writeln!(out, "# Recipient: {recipient}");
         let _ = writeln!(out, "{stub}");
     }
 
     Ok(out)
+}
+
+fn recipient_for_cert(parsed: &ParsedPivCertificate) -> TaggedRecipient {
+    if let Some(ek_pq) = &parsed.mlkem768_ek {
+        TaggedRecipient::from_hybrid_keys(ek_pq, &parsed.public_key)
+    } else {
+        TaggedRecipient::from_p256_public_key(parsed.public_key)
+    }
+}
+
+async fn hybrid_piv_data_warning(
+    backend: &dyn AgePivBackend,
+    cert: &PivCertificateInfo,
+    parsed: &ParsedPivCertificate,
+) -> Option<String> {
+    let warning = match backend
+        .read_data_object(cert.serial, slot_data_object_tag(cert.slot))
+        .await
+    {
+        Ok(CardOperationOutcome::Completed(raw)) => {
+            let binding = p256_spki_binding(&parsed.public_key);
+            match classify_slot_data(raw.as_ref().map(ExposeSecret::expose_secret), &binding) {
+                SlotDataStatus::Bound {
+                    has_hybrid_key: true,
+                } => return None,
+                SlotDataStatus::Missing => {
+                    "piv-data object is missing; hybrid decryption will fail".to_owned()
+                }
+                SlotDataStatus::StaleOrUnknown => {
+                    "piv-data object is stale or not bound to slot P-256 key; hybrid decryption will fail".to_owned()
+                }
+                SlotDataStatus::Unusable => {
+                    "piv-data object is malformed or unusable; hybrid decryption will fail".to_owned()
+                }
+                SlotDataStatus::Bound {
+                    has_hybrid_key: false,
+                } => {
+                    "piv-data object does not contain a c2sp.org/piv-hybrid seed; hybrid decryption will fail".to_owned()
+                }
+            }
+        }
+        Ok(CardOperationOutcome::NotFound) => {
+            "card not found while reading piv-data object; hybrid decryption may fail".to_owned()
+        }
+        Ok(CardOperationOutcome::UserCancelled) => {
+            "reading piv-data object was cancelled; hybrid decryption may fail".to_owned()
+        }
+        Err(err) => {
+            format!("failed to read piv-data object ({err}); hybrid decryption may fail")
+        }
+    };
+
+    warn!(
+        serial = %cert.serial,
+        slot = ?cert.slot,
+        warning = %warning,
+        "hybrid PIV slot has missing or unusable piv-data"
+    );
+    Some(warning)
 }
 
 fn write_cert_metadata(out: &mut String, cert: &PivCertificateInfo, parsed: &ParsedPivCertificate) {
