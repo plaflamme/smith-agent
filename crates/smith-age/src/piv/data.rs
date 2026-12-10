@@ -313,81 +313,16 @@ impl<'a> PivData<'a> {
         let mut entries = Vec::new();
 
         while !rest.is_empty() {
-            let name_len = usize::from(rest[0]);
-            if name_len == 0 {
-                return Err(AgeError::InvalidPivData(
-                    "piv-data entry name length must be non-zero".into(),
-                ));
-            }
-            // Need: 1B name_len + name_len + 1B type + 2B val_len
-            let header_len = 1 + name_len + 1 + 2;
-            if rest.len() < header_len {
-                return Err(AgeError::InvalidPivData(
-                    "truncated piv-data entry header".into(),
-                ));
-            }
-
-            let name_bytes = &rest[1..=name_len];
-            if !name_bytes.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
-                return Err(AgeError::InvalidPivData(
-                    "piv-data entry name must be printable ASCII (0x21..=0x7E)".into(),
-                ));
-            }
-            let name = std::str::from_utf8(name_bytes).map_err(|_| {
-                AgeError::InvalidPivData("piv-data entry name is not valid UTF-8".into())
-            })?;
+            let (name, value, remaining) = parse_next_entry(rest)?;
+            rest = remaining;
 
             if !seen_names.insert(name) {
                 return Err(AgeError::InvalidPivData(format!(
                     "duplicate piv-data entry name '{name}'"
                 )));
             }
-
-            let entry_type = rest[1 + name_len];
-            let val_len = usize::from(u16::from_be_bytes([
-                rest[1 + name_len + 1],
-                rest[1 + name_len + 2],
-            ]));
-
-            let after_header = &rest[header_len..];
-            if after_header.len() < val_len {
-                return Err(AgeError::InvalidPivData(format!(
-                    "truncated piv-data value for entry '{name}'"
-                )));
-            }
-
-            let (val_bytes, remaining) = after_header.split_at(val_len);
-            rest = remaining;
-
-            match entry_type {
-                ENTRY_TYPE_PLAINTEXT => entries.push(PivDataEntry {
-                    name,
-                    value: PivDataEntryValue::Plaintext(val_bytes),
-                }),
-                ENTRY_TYPE_SEALED => {
-                    let Some((&nonce, ciphertext)) =
-                        val_bytes.split_first_chunk::<SEALED_NONCE_LEN>()
-                    else {
-                        return Err(AgeError::InvalidPivData(format!(
-                            "sealed piv-data entry '{name}' is too short ({} bytes, minimum {})",
-                            val_bytes.len(),
-                            SEALED_NONCE_LEN + SEALED_TAG_LEN
-                        )));
-                    };
-                    if ciphertext.len() < SEALED_TAG_LEN {
-                        return Err(AgeError::InvalidPivData(format!(
-                            "sealed piv-data entry '{name}' is too short ({} bytes, minimum {})",
-                            val_bytes.len(),
-                            SEALED_NONCE_LEN + SEALED_TAG_LEN
-                        )));
-                    }
-                    entries.push(PivDataEntry {
-                        name,
-                        value: PivDataEntryValue::Sealed { nonce, ciphertext },
-                    });
-                }
-                // Per c2sp.org/piv-data, readers MUST ignore entries with reserved types (> 1).
-                _ => {}
+            if let Some(value) = value {
+                entries.push(PivDataEntry { name, value });
             }
         }
 
@@ -410,6 +345,73 @@ impl<'a> PivData<'a> {
     #[must_use]
     pub(crate) fn hybrid_entry(&self) -> Option<&PivDataEntry<'a>> {
         self.entry(PIV_HYBRID_ENTRY_NAME)
+    }
+}
+
+/// Parse one framed `piv-data` entry (`name_len || name || type || val_len || value`)
+/// from the front of `input`, returning `(name, recognized_value, remaining)`.
+fn parse_next_entry(
+    input: &[u8],
+) -> Result<(&str, Option<PivDataEntryValue<'_>>, &[u8]), AgeError> {
+    let (&name_len, rest) = input
+        .split_first()
+        .ok_or_else(|| AgeError::InvalidPivData("unexpected end of piv-data".into()))?;
+    if name_len == 0 {
+        return Err(AgeError::InvalidPivData(
+            "piv-data entry name length must be non-zero".into(),
+        ));
+    }
+
+    let (name_bytes, rest) = rest
+        .split_at_checked(usize::from(name_len))
+        .ok_or_else(|| AgeError::InvalidPivData("truncated piv-data entry header".into()))?;
+    let name = parse_entry_name(name_bytes)?;
+
+    let (&[entry_type, len_hi, len_lo], rest) = rest
+        .split_first_chunk::<3>()
+        .ok_or_else(|| AgeError::InvalidPivData("truncated piv-data entry header".into()))?;
+    let val_len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
+
+    let (val_bytes, remaining) = rest.split_at_checked(val_len).ok_or_else(|| {
+        AgeError::InvalidPivData(format!("truncated piv-data value for entry '{name}'"))
+    })?;
+
+    let value = parse_entry_value(name, entry_type, val_bytes)?;
+    Ok((name, value, remaining))
+}
+
+fn parse_entry_name(bytes: &[u8]) -> Result<&str, AgeError> {
+    if !bytes.iter().all(u8::is_ascii_graphic) {
+        return Err(AgeError::InvalidPivData(
+            "piv-data entry name must be printable ASCII (0x21..=0x7E)".into(),
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map_err(|_| AgeError::InvalidPivData("piv-data entry name is not valid UTF-8".into()))
+}
+
+fn parse_entry_value<'a>(
+    name: &'a str,
+    entry_type: u8,
+    val_bytes: &'a [u8],
+) -> Result<Option<PivDataEntryValue<'a>>, AgeError> {
+    match entry_type {
+        ENTRY_TYPE_PLAINTEXT => Ok(Some(PivDataEntryValue::Plaintext(val_bytes))),
+        ENTRY_TYPE_SEALED => {
+            let Some((&nonce, ciphertext)) = val_bytes
+                .split_first_chunk::<SEALED_NONCE_LEN>()
+                .filter(|(_, ct)| ct.len() >= SEALED_TAG_LEN)
+            else {
+                return Err(AgeError::InvalidPivData(format!(
+                    "sealed piv-data entry '{name}' is too short ({} bytes, minimum {})",
+                    val_bytes.len(),
+                    SEALED_NONCE_LEN + SEALED_TAG_LEN
+                )));
+            };
+            Ok(Some(PivDataEntryValue::Sealed { nonce, ciphertext }))
+        }
+        // Per c2sp.org/piv-data, readers MUST ignore entries with reserved types (> 1).
+        _ => Ok(None),
     }
 }
 
