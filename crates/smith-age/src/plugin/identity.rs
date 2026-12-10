@@ -13,8 +13,7 @@ use crate::{
     error::AgeError,
     piv::{
         ParsedPivCertificate, SyncAgePivBackend,
-        kem_hybrid::{PivHybridKemPrivateKey, PivMlKem768P256},
-        kem_p256::{PivDhP256HkdfSha256, PivKemPrivateKey},
+        kem::{HybridKeyRef, PivDhP256HkdfSha256, PivKemPrivateKey, PivMlKem768P256},
         retired_slot_to_byte,
     },
     stub::{PLUGIN_NAME, Stub, StubBinding},
@@ -96,10 +95,9 @@ impl AgeIdentityPlugin {
             (TaggedStanza::P256V2(line), TaggedRecipient::P256(p256_recipient)) => {
                 let sk_recip = PivKemPrivateKey::new(
                     &self.backend,
-                    stub.serial,
-                    stub.slot,
-                    stub.pin_prompt_description(),
+                    stub,
                     p256_recipient.hpke_public_key(),
+                    (),
                 );
                 line.unwrap_file_key::<PivDhP256HkdfSha256<'_>>(p256_recipient, &sk_recip)
                     .map_err(|err| sk_recip.take_error().unwrap_or(err))
@@ -114,14 +112,14 @@ impl AgeIdentityPlugin {
                             .into(),
                     ));
                 };
-                let sk_recip = PivHybridKemPrivateKey::new(
+                let sk_recip = PivKemPrivateKey::new(
                     &self.backend,
-                    stub.serial,
-                    stub.slot,
-                    stub.pin_prompt_description(),
+                    stub,
                     hybrid_recipient.hpke_public_key(),
-                    ek_pq,
-                    &parsed_cert.public_key,
+                    HybridKeyRef {
+                        ek_pq,
+                        p256_public_key: &parsed_cert.public_key,
+                    },
                 );
                 line.unwrap_file_key::<PivMlKem768P256<'_>>(hybrid_recipient, &sk_recip)
                     .map_err(|err| sk_recip.take_error().unwrap_or(err))

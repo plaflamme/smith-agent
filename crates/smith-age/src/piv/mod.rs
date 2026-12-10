@@ -3,8 +3,7 @@
 
 pub(crate) mod cert;
 pub(crate) mod data;
-pub(crate) mod kem_hybrid;
-pub(crate) mod kem_p256;
+pub(crate) mod kem;
 mod tlv;
 
 use std::sync::Arc;

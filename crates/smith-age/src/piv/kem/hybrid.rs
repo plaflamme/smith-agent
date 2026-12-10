@@ -1,110 +1,41 @@
-use std::{cell::Cell, marker::PhantomData, rc::Rc};
+use std::marker::PhantomData;
 
 use hpke::{
-    Deserializable, HpkeError, Serializable,
+    HpkeError, Serializable,
     kem::{Kem as KemTrait, MlKem768P256, SharedSecret},
 };
 use ml_kem::{EncapsulationKey768, kem::Decapsulate};
 use rand::CryptoRng;
 use sha3::{Digest, Sha3_256};
-use smith_core::{
-    card::{CardOperationOutcome, PivSlot as Slot, Serial},
-    secrecy::ExposeSecret,
-};
-use subtle::ConstantTimeEq;
+use smith_core::{card::CardOperationOutcome, secrecy::ExposeSecret};
 
 use crate::{
     error::AgeError,
-    tag::mlkem768p256::{CT_PQ_LEN, EK_PQ_LEN},
-};
-
-use super::{
-    SyncAgePivBackend,
-    data::{
+    piv::data::{
         PivData, SEALING_KEY_OBJECT_TAG, SealingKey, open_and_verify_hybrid_key, p256_spki_binding,
         slot_data_object_tag,
     },
+    tag::mlkem768p256::{CT_PQ_LEN, EK_PQ_LEN},
 };
+
+use super::PivKemPrivateKey;
 
 /// `draft-ietf-hpke-pq-03` combiner label for `MLKEM768-P256`.
 const MLKEM768_P256_LABEL: &[u8] = b"MLKEM768-P256";
 
-/// Stand-in HPKE private key for `MLKEM768-P256` backed by a PIV card slot via
-/// [`SyncAgePivBackend`] and its C2SP `piv-data` (`0x5fa100 | slot`) object.
-#[derive(Clone)]
-pub(crate) struct PivHybridKemPrivateKey<'a> {
-    backend: &'a SyncAgePivBackend,
-    serial: Serial,
-    slot: Slot,
-    prompt_description: String,
-    pk_recip: &'a <MlKem768P256 as KemTrait>::PublicKey,
-    ek_pq: &'a EncapsulationKey768,
-    p256_public_key: &'a p256::PublicKey,
-    // Smuggles the actual error because we cannot pass it through HpkeError
-    error: Rc<Cell<Option<AgeError>>>,
+/// Hybrid-specific public key references carried by [`PivKemPrivateKey`] for `MLKEM768-P256`.
+#[derive(Clone, Copy)]
+pub(crate) struct HybridKeyRef<'a> {
+    pub(crate) ek_pq: &'a EncapsulationKey768,
+    pub(crate) p256_public_key: &'a p256::PublicKey,
 }
 
-impl<'a> PivHybridKemPrivateKey<'a> {
-    /// Construct a [`PivHybridKemPrivateKey`] for `(serial, slot)` with hybrid recipient
-    /// public key `pk_recip` (`ek_pq || ek_t`).
-    #[must_use]
-    pub(crate) fn new(
-        backend: &'a SyncAgePivBackend,
-        serial: Serial,
-        slot: Slot,
-        prompt_description: String,
-        pk_recip: &'a <MlKem768P256 as KemTrait>::PublicKey,
-        ek_pq: &'a EncapsulationKey768,
-        p256_public_key: &'a p256::PublicKey,
-    ) -> Self {
-        Self {
-            backend,
-            serial,
-            slot,
-            prompt_description,
-            pk_recip,
-            ek_pq,
-            p256_public_key,
-            error: Rc::new(Cell::new(None)),
-        }
-    }
-
-    /// Take any structured [`AgeError`] recorded during [`hpke::Kem::decap`].
-    #[must_use]
-    pub(crate) fn take_error(&self) -> Option<AgeError> {
-        self.error.take()
-    }
-}
-
-impl ConstantTimeEq for PivHybridKemPrivateKey<'_> {
-    fn ct_eq(&self, other: &Self) -> subtle::Choice {
-        self.pk_recip
-            .to_bytes()
-            .as_slice()
-            .ct_eq(other.pk_recip.to_bytes().as_slice())
-    }
-}
-
-impl Serializable for PivHybridKemPrivateKey<'_> {
-    type OutputSize = <<MlKem768P256 as KemTrait>::PrivateKey as Serializable>::OutputSize;
-
-    fn write_exact(&self, _buf: &mut [u8]) {
-        unreachable!("PivHybridKemPrivateKey cannot be serialized")
-    }
-}
-
-impl Deserializable for PivHybridKemPrivateKey<'_> {
-    fn from_bytes(_encoded: &[u8]) -> Result<Self, HpkeError> {
-        unreachable!("PivHybridKemPrivateKey cannot be deserialized")
-    }
-}
-
-/// Decapsulation-only `MLKEM768-P256` HPKE KEM implementation backed by [`PivHybridKemPrivateKey`].
+/// Decapsulation-only `MLKEM768-P256` HPKE KEM implementation backed by [`PivKemPrivateKey`].
 pub(crate) struct PivMlKem768P256<'a>(PhantomData<&'a ()>);
 
 impl<'a> KemTrait for PivMlKem768P256<'a> {
     type PublicKey = <MlKem768P256 as KemTrait>::PublicKey;
-    type PrivateKey = PivHybridKemPrivateKey<'a>;
+    type PrivateKey = PivKemPrivateKey<'a, MlKem768P256, HybridKeyRef<'a>>;
     type EncappedKey = <MlKem768P256 as KemTrait>::EncappedKey;
     type NSecret = <MlKem768P256 as KemTrait>::NSecret;
     const KEM_ID: u16 = <MlKem768P256 as KemTrait>::KEM_ID;
@@ -127,10 +58,7 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
             "PivMlKem768P256 only supports OpModeR::Base without sender authentication"
         );
 
-        let record_err = |err: AgeError| {
-            sk_recip.error.set(Some(err));
-            HpkeError::DecapError
-        };
+        let record_err = |err: AgeError| sk_recip.record_err(err);
 
         // 1. Read non-PIN-protected piv-data (0x5fa100 | slot) before prompting for PIN.
         let raw_piv_data = match sk_recip
@@ -150,7 +78,7 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
             Err(err) => return Err(record_err(AgeError::Card(err))),
         };
 
-        let binding = p256_spki_binding(sk_recip.p256_public_key);
+        let binding = p256_spki_binding(sk_recip.extra.p256_public_key);
         let piv_data = PivData::parse_bound(raw_piv_data.expose_secret(), &binding)
             .map_err(record_err)?
             .ok_or_else(|| {
@@ -168,10 +96,7 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
         // 2. Atomically execute P-256 ECDH key_agree and (if sealed) read the sealing key object.
         let enc_bytes = encapped_key.to_bytes();
         let (ct_pq_slice, ct_t_bytes) = enc_bytes.as_slice().split_at(CT_PQ_LEN);
-        let prompt = smith_core::pinentry::PromptContext {
-            description: Some(sk_recip.prompt_description.clone()),
-            env: None,
-        };
+        let prompt = sk_recip.prompt();
         let sealing_key_tag = is_sealed.then_some(SEALING_KEY_OBJECT_TAG);
         let hybrid_out = match sk_recip.backend.hybrid_key_agree(
             sk_recip.serial,
@@ -206,7 +131,7 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
             piv_data.binding(),
             hybrid_out.pin_policy,
             sealing_key.as_ref(),
-            sk_recip.ek_pq,
+            sk_recip.extra.ek_pq,
         )
         .map_err(record_err)?;
 
@@ -250,6 +175,7 @@ mod tests {
         format::FileKey,
         primitives::{hpke_open, hpke_seal},
     };
+    use hpke::Deserializable;
     use ml_kem::{DecapsulationKey768, KeyExport, Seed};
     use p256::{SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
     use rand::RngExt;
@@ -263,7 +189,7 @@ mod tests {
     use super::*;
     use crate::{
         piv::{
-            AgePivBackend, HybridKeyAgreeOutput,
+            AgePivBackend, HybridKeyAgreeOutput, SyncAgePivBackend,
             data::test_helpers::{
                 build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
             },
@@ -435,6 +361,10 @@ mod tests {
             build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)]);
         let sealing_tlv = build_iris_tlv(&sealing_key);
 
+        let hybrid_ref = HybridKeyRef {
+            ek_pq: &ek_pq,
+            p256_public_key: &public_key,
+        };
         let sealed_backend = Arc::new(MockHybridPivBackend::new(
             secret_key.clone(),
             MockOutcome::Ok,
@@ -444,15 +374,7 @@ mod tests {
         ));
         let sealed_sync =
             SyncAgePivBackend::new(Arc::clone(&sealed_backend) as _, rt.handle().clone());
-        let piv_sk = PivHybridKemPrivateKey::new(
-            &sealed_sync,
-            stub.serial,
-            stub.slot,
-            stub.pin_prompt_description(),
-            &pk_recip,
-            &ek_pq,
-            &public_key,
-        );
+        let piv_sk = PivKemPrivateKey::new(&sealed_sync, &stub, &pk_recip, hybrid_ref);
         let pt = hpke_open::<PivMlKem768P256<'_>>(&enc, &piv_sk, info, &ct).expect("sealed open");
         assert_eq!(pt.expose_secret(), file_key.expose_secret());
         assert!(piv_sk.take_error().is_none());
@@ -474,15 +396,7 @@ mod tests {
         ));
         let plain_sync =
             SyncAgePivBackend::new(Arc::clone(&plain_backend) as _, rt.handle().clone());
-        let plain_sk = PivHybridKemPrivateKey::new(
-            &plain_sync,
-            stub.serial,
-            stub.slot,
-            stub.pin_prompt_description(),
-            &pk_recip,
-            &ek_pq,
-            &public_key,
-        );
+        let plain_sk = PivKemPrivateKey::new(&plain_sync, &stub, &pk_recip, hybrid_ref);
         let pt = hpke_open::<PivMlKem768P256<'_>>(&enc, &plain_sk, info, &ct).expect("plain open");
         assert_eq!(pt.expose_secret(), file_key.expose_secret());
         assert_eq!(*plain_backend.sealing_key_tags.lock().unwrap(), vec![None]);
@@ -535,17 +449,13 @@ mod tests {
             build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)]);
         let sealing_tlv = build_iris_tlv(&sealing_key);
 
+        let hybrid_ref = HybridKeyRef {
+            ek_pq: &ek_pq,
+            p256_public_key: &public_key,
+        };
         let run_decap = |backend: Arc<MockHybridPivBackend>| {
             let sync = SyncAgePivBackend::new(backend, rt.handle().clone());
-            let sk = PivHybridKemPrivateKey::new(
-                &sync,
-                stub.serial,
-                stub.slot,
-                stub.pin_prompt_description(),
-                &pk_recip,
-                &ek_pq,
-                &public_key,
-            );
+            let sk = PivKemPrivateKey::new(&sync, &stub, &pk_recip, hybrid_ref);
             assert!(hpke_open::<PivMlKem768P256<'_>>(&enc, &sk, info, &ct).is_err());
             sk.take_error()
         };

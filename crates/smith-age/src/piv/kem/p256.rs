@@ -1,95 +1,32 @@
-use std::{cell::Cell, marker::PhantomData, rc::Rc};
+use std::marker::PhantomData;
 
 use hpke::{
-    Deserializable, HpkeError, Serializable,
+    HpkeError, Serializable,
     kdf::{HkdfSha256, Kdf as KdfTrait},
     kem::{DhP256HkdfSha256, Kem as KemTrait, SharedSecret},
 };
 use rand::CryptoRng;
-use smith_core::card::{CardOperationOutcome, PivSlot as Slot, Serial};
-use subtle::ConstantTimeEq;
+use smith_core::card::CardOperationOutcome;
 
 use crate::error::AgeError;
 
-use super::SyncAgePivBackend;
+use super::PivKemPrivateKey;
 
 /// RFC 9180 §4.1 KEM suite ID for `DHKEM(P-256, HKDF-SHA256)` (`"KEM" || I2OSP(0x0010, 2)`).
 const P256_KEM_SUITE_ID: &[u8; 5] = b"KEM\x00\x10";
-
-/// Stand-in HPKE private key backed by a PIV card slot via [`SyncAgePivBackend`].
-#[derive(Clone)]
-pub(crate) struct PivKemPrivateKey<'a> {
-    backend: &'a SyncAgePivBackend,
-    serial: Serial,
-    slot: Slot,
-    prompt_description: String,
-    pk_rm: &'a <DhP256HkdfSha256 as KemTrait>::PublicKey,
-    // Smuggles the actual error because we cannot pass it through HpkeError
-    error: Rc<Cell<Option<AgeError>>>,
-}
-
-impl<'a> PivKemPrivateKey<'a> {
-    /// Construct a [`PivKemPrivateKey`] for `(serial, slot)` with recipient public key `pk_rm`.
-    #[must_use]
-    pub(crate) fn new(
-        backend: &'a SyncAgePivBackend,
-        serial: Serial,
-        slot: Slot,
-        prompt_description: String,
-        pk_rm: &'a <DhP256HkdfSha256 as KemTrait>::PublicKey,
-    ) -> Self {
-        Self {
-            backend,
-            serial,
-            slot,
-            prompt_description,
-            pk_rm,
-            error: Rc::new(Cell::new(None)),
-        }
-    }
-
-    /// Take any structured [`AgeError`] recorded during [`hpke::Kem::decap`].
-    #[must_use]
-    pub(crate) fn take_error(&self) -> Option<AgeError> {
-        self.error.take()
-    }
-}
-
-impl ConstantTimeEq for PivKemPrivateKey<'_> {
-    fn ct_eq(&self, other: &Self) -> subtle::Choice {
-        self.pk_rm
-            .to_bytes()
-            .as_slice()
-            .ct_eq(other.pk_rm.to_bytes().as_slice())
-    }
-}
-
-impl Serializable for PivKemPrivateKey<'_> {
-    type OutputSize = <<DhP256HkdfSha256 as KemTrait>::PrivateKey as Serializable>::OutputSize;
-
-    fn write_exact(&self, _buf: &mut [u8]) {
-        unreachable!("PivKemPrivateKey cannot be serialized")
-    }
-}
-
-impl Deserializable for PivKemPrivateKey<'_> {
-    fn from_bytes(_encoded: &[u8]) -> Result<Self, HpkeError> {
-        unreachable!("PivKemPrivateKey cannot be deserialized")
-    }
-}
 
 /// Decapsulation-only `DHKEM(P-256, HKDF-SHA256)` implementation backed by [`PivKemPrivateKey`].
 pub(crate) struct PivDhP256HkdfSha256<'a>(PhantomData<&'a ()>);
 
 impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
     type PublicKey = <DhP256HkdfSha256 as KemTrait>::PublicKey;
-    type PrivateKey = PivKemPrivateKey<'a>;
+    type PrivateKey = PivKemPrivateKey<'a, DhP256HkdfSha256>;
     type EncappedKey = <DhP256HkdfSha256 as KemTrait>::EncappedKey;
     type NSecret = <DhP256HkdfSha256 as KemTrait>::NSecret;
     const KEM_ID: u16 = <DhP256HkdfSha256 as KemTrait>::KEM_ID;
 
     fn sk_to_pk(sk: &Self::PrivateKey) -> Self::PublicKey {
-        sk.pk_rm.clone()
+        sk.pk_recip.clone()
     }
 
     fn derive_keypair(_ikm: &[u8]) -> (Self::PrivateKey, Self::PublicKey) {
@@ -107,10 +44,7 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
         );
 
         let enc_bytes = encapped_key.to_bytes();
-        let prompt = smith_core::pinentry::PromptContext {
-            description: Some(sk_recip.prompt_description.clone()),
-            env: None,
-        };
+        let prompt = sk_recip.prompt();
         let dh = match sk_recip.backend.key_agree(
             sk_recip.serial,
             sk_recip.slot,
@@ -119,23 +53,18 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
         ) {
             Ok(CardOperationOutcome::Completed(dh)) => dh,
             Ok(CardOperationOutcome::UserCancelled) => {
-                sk_recip.error.set(Some(AgeError::UserCancelled));
-                return Err(HpkeError::DecapError);
+                return Err(sk_recip.record_err(AgeError::UserCancelled));
             }
             Ok(CardOperationOutcome::NotFound) => {
-                sk_recip.error.set(Some(AgeError::NotFound));
-                return Err(HpkeError::DecapError);
+                return Err(sk_recip.record_err(AgeError::NotFound));
             }
-            Err(err) => {
-                sk_recip.error.set(Some(AgeError::Card(err)));
-                return Err(HpkeError::DecapError);
-            }
+            Err(err) => return Err(sk_recip.record_err(AgeError::Card(err))),
         };
 
         // RFC 9180 §4.1 DHKEM(P-256, HKDF-SHA256):
         // kem_context = concat(enc, pkRm)
         // shared_secret = ExtractAndExpand(dh, kem_context)
-        let pk_rm_bytes = sk_recip.pk_rm.to_bytes();
+        let pk_rm_bytes = sk_recip.pk_recip.to_bytes();
         let kem_context = [enc_bytes.as_slice(), pk_rm_bytes.as_slice()].concat();
 
         let mut shared_secret = SharedSecret::<Self>::default();
@@ -145,10 +74,9 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
             &kem_context,
             &mut shared_secret.0,
         ) {
-            sk_recip.error.set(Some(AgeError::Crypto(format!(
+            return Err(sk_recip.record_err(AgeError::Crypto(format!(
                 "DHKEM extract_and_expand failed: {err}"
             ))));
-            return Err(HpkeError::DecapError);
         }
 
         Ok(shared_secret)
@@ -175,6 +103,7 @@ mod tests {
         primitives::{hpke_open, hpke_seal},
         secrecy::ExposeSecret,
     };
+    use hpke::Deserializable;
     use p256::{SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
     use rand::RngExt;
     use smith_core::{
@@ -186,7 +115,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        piv::{AgePivBackend, HybridKeyAgreeOutput},
+        piv::{AgePivBackend, HybridKeyAgreeOutput, SyncAgePivBackend},
         stub::{Stub, StubBinding},
     };
 
@@ -314,13 +243,7 @@ mod tests {
         // Successful decapsulation
         let ok_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::Ok));
         let ok_sync = SyncAgePivBackend::new(Arc::clone(&ok_backend) as _, rt.handle().clone());
-        let piv_sk = PivKemPrivateKey::new(
-            &ok_sync,
-            stub.serial,
-            stub.slot,
-            stub.pin_prompt_description(),
-            &pk_recip,
-        );
+        let piv_sk = PivKemPrivateKey::new(&ok_sync, &stub, &pk_recip, ());
         let pt = hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &piv_sk, info, &ct).expect("open");
         assert_eq!(pt.expose_secret().len(), FILE_KEY_BYTES);
         assert_eq!(pt.expose_secret(), file_key.expose_secret());
@@ -335,13 +258,7 @@ mod tests {
         let cancel_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::UserCancelled));
         let cancel_sync =
             SyncAgePivBackend::new(Arc::clone(&cancel_backend) as _, rt.handle().clone());
-        let cancel_sk = PivKemPrivateKey::new(
-            &cancel_sync,
-            stub.serial,
-            stub.slot,
-            stub.pin_prompt_description(),
-            &pk_recip,
-        );
+        let cancel_sk = PivKemPrivateKey::new(&cancel_sync, &stub, &pk_recip, ());
         assert!(hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &cancel_sk, info, &ct).is_err());
         assert!(matches!(
             cancel_sk.take_error(),
@@ -353,13 +270,7 @@ mod tests {
         let missing_backend = Arc::new(MockPivBackend::new(sk, MockOutcome::NotFound));
         let missing_sync =
             SyncAgePivBackend::new(Arc::clone(&missing_backend) as _, rt.handle().clone());
-        let missing_sk = PivKemPrivateKey::new(
-            &missing_sync,
-            stub.serial,
-            stub.slot,
-            stub.pin_prompt_description(),
-            &pk_recip,
-        );
+        let missing_sk = PivKemPrivateKey::new(&missing_sync, &stub, &pk_recip, ());
         assert!(hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &missing_sk, info, &ct).is_err());
         assert!(matches!(missing_sk.take_error(), Some(AgeError::NotFound)));
         assert_eq!(missing_backend.calls.load(Ordering::SeqCst), 1);
