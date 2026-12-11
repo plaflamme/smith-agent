@@ -15,6 +15,8 @@ multi-ecosystem-groups:
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    cooldown:
+      default-days: 7
     groups:
       gha:
         patterns: ["*"]
@@ -22,6 +24,8 @@ updates:
       interval: "weekly"
   - package-ecosystem: "cargo"
     directory: "/"
+    cooldown:
+      default-days: 7
     schedule:
       interval: "weekly"
     groups:
@@ -31,7 +35,7 @@ updates:
   - package-ecosystem: "rust-toolchain"
     directory: "/"
     cooldown:
-      default-days: 0
+      default-days: 7
     multi-ecosystem-group: "toolchain"
     patterns: ["*"]
   - package-ecosystem: "nix"
@@ -39,4 +43,4 @@ updates:
     multi-ecosystem-group: "toolchain"
     patterns: ["*"]
     cooldown:
-      default-days: 0
+      default-days: 7
