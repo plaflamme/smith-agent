@@ -109,13 +109,19 @@ in
     assert final_pid == agent_pid, f"smithd PID changed from {agent_pid} to {final_pid}"
 
     # Verify pinentry was called twice: once for PW1_OTHER (SSH Auth, reused by GPG Decrypt)
-    # and once for PW1_SIGN (GPG Sign)
+    # and once for PW1_SIGN (GPG Sign), both with agent-controlled descriptions
     pinentry_log = pinentry.read_log()
-    assert "SETDESC Please unlock OpenPGP card 05397FB1" in pinentry_log, (
+    assert "SETDESC Please unlock OpenPGP card 05397FB1 to sign (slot AUT)" in pinentry_log, (
         f"Missing SSH SETDESC in pinentry log:\n{pinentry_log}"
     )
-    assert "Test User <test@example.com>" in pinentry_log, (
+    assert "SETDESC Please unlock OpenPGP card 05397FB1 to sign (slot SIG)" in pinentry_log, (
         f"Missing GPG SETDESC in pinentry log:\n{pinentry_log}"
+    )
+    assert "Test User <test@example.com>" not in pinentry_log, (
+        f"Client SETKEYDESC must not be forwarded to pinentry:\n{pinentry_log}"
+    )
+    assert "OPTION " not in pinentry_log, (
+        f"Client OPTIONs must not be forwarded to pinentry:\n{pinentry_log}"
     )
     assert pinentry_log.count("GETPIN") == 2, f"Expected 2 GETPIN calls, got:\n{pinentry_log}"
   '';

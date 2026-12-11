@@ -44,22 +44,20 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
         );
 
         let enc_bytes = encapped_key.to_bytes();
-        let prompt = sk_recip.prompt();
-        let dh = match sk_recip.backend.key_agree(
-            sk_recip.serial,
-            sk_recip.slot,
-            enc_bytes.as_slice(),
-            &prompt,
-        ) {
-            Ok(CardOperationOutcome::Completed(dh)) => dh,
-            Ok(CardOperationOutcome::UserCancelled) => {
-                return Err(sk_recip.record_err(AgeError::UserCancelled));
-            }
-            Ok(CardOperationOutcome::NotFound) => {
-                return Err(sk_recip.record_err(AgeError::NotFound));
-            }
-            Err(err) => return Err(sk_recip.record_err(AgeError::Card(err))),
-        };
+        let dh =
+            match sk_recip
+                .backend
+                .key_agree(sk_recip.serial, sk_recip.slot, enc_bytes.as_slice())
+            {
+                Ok(CardOperationOutcome::Completed(dh)) => dh,
+                Ok(CardOperationOutcome::UserCancelled) => {
+                    return Err(sk_recip.record_err(AgeError::UserCancelled));
+                }
+                Ok(CardOperationOutcome::NotFound) => {
+                    return Err(sk_recip.record_err(AgeError::NotFound));
+                }
+                Err(err) => return Err(sk_recip.record_err(AgeError::Card(err))),
+            };
 
         // RFC 9180 §4.1 DHKEM(P-256, HKDF-SHA256):
         // kem_context = concat(enc, pkRm)
@@ -130,7 +128,6 @@ mod tests {
         secret_key: SecretKey,
         outcome: MockOutcome,
         calls: AtomicUsize,
-        last_prompt_desc: std::sync::Mutex<Option<String>>,
     }
 
     impl MockPivBackend {
@@ -139,7 +136,6 @@ mod tests {
                 secret_key,
                 outcome,
                 calls: AtomicUsize::new(0),
-                last_prompt_desc: std::sync::Mutex::new(None),
             }
         }
     }
@@ -165,11 +161,9 @@ mod tests {
             _serial: Serial,
             _slot: Slot,
             peer_public_key: &[u8],
-            prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
         {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_prompt_desc.lock().unwrap() = prompt.description.clone();
             let peer = peer_public_key.to_vec();
             let outcome = self.outcome;
             let scalar = self.secret_key.to_nonzero_scalar();
@@ -203,7 +197,6 @@ mod tests {
             _slot: Slot,
             _peer_public_key: &[u8],
             _sealing_key_object_tag: Option<[u8; 3]>,
-            _prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             Box::pin(async { Ok(CardOperationOutcome::NotFound) })
@@ -249,10 +242,6 @@ mod tests {
         assert_eq!(pt.expose_secret(), file_key.expose_secret());
         assert!(piv_sk.take_error().is_none());
         assert_eq!(ok_backend.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            ok_backend.last_prompt_desc.lock().unwrap().as_deref(),
-            Some("Please unlock age identity (PIV slot 82 on card 287454020)")
-        );
 
         // UserCancelled propagates via take_error()
         let cancel_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::UserCancelled));

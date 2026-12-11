@@ -4,7 +4,7 @@ use secrecy::SecretBox;
 
 use crate::{
     card::Serial,
-    pinentry::{Applet, PinPromptOptions, Pinentry, PinentryEnv},
+    pinentry::{PinPromptOptions, Pinentry, PromptContext},
 };
 
 pub(super) fn serial(value: u128) -> Serial {
@@ -19,8 +19,7 @@ pub(super) fn secret(pin: &str) -> SecretBox<str> {
 pub(super) struct PromptCall {
     pub(super) allow_external_cache: bool,
     pub(super) error: Option<String>,
-    pub(super) description: Option<String>,
-    pub(super) env: Option<PinentryEnv>,
+    pub(super) context: PromptContext,
 }
 
 pub(super) struct MockPinentry {
@@ -40,12 +39,12 @@ impl MockPinentry {
         self.calls.lock().unwrap().len()
     }
 
-    pub(super) fn descriptions(&self) -> Vec<Option<String>> {
+    pub(super) fn contexts(&self) -> Vec<PromptContext> {
         self.calls
             .lock()
             .unwrap()
             .iter()
-            .map(|c| c.description.clone())
+            .map(|c| c.context)
             .collect()
     }
 
@@ -57,15 +56,13 @@ impl MockPinentry {
 impl Pinentry for MockPinentry {
     fn prompt_pin(
         &self,
-        _applet: Applet,
         _serial: Serial,
         options: PinPromptOptions<'_>,
     ) -> Result<Option<SecretBox<str>>, crate::Error> {
         self.calls.lock().unwrap().push(PromptCall {
             allow_external_cache: options.allow_external_cache,
             error: options.error.map(ToOwned::to_owned),
-            description: options.context.and_then(|ctx| ctx.description.clone()),
-            env: options.context.and_then(|ctx| ctx.env.clone()),
+            context: options.context,
         });
         Ok(self
             .default_pin

@@ -427,9 +427,12 @@ async fn pksign_rsa_ecdsa_ed25519_and_inquire_data() {
     )
     .await;
 
-    // Configure pinentry OPTIONs and SETKEYDESC (+ as space and %2B as '+')
+    // Configure pinentry OPTIONs (accepted as no-op) and SETKEYDESC (+ as space and %2B as '+')
     assert_eq!(client.command("OPTION ttyname=/dev/pts/7").await.2, "OK");
-    assert_eq!(client.command("OPTION display=:0").await.2, "OK");
+    assert_eq!(
+        client.command("OPTION display=attacker.example:0").await.2,
+        "OK"
+    );
     assert_eq!(
         client
             .command("SETKEYDESC Sign+commit%0A100%25+ok%2Bmore")
@@ -473,8 +476,7 @@ async fn pksign_rsa_ecdsa_ed25519_and_inquire_data() {
     assert_eq!(term, "OK");
     assert_eq!(data, encode_eddsa_sig(&[0x33; 32], &[0x44; 32]));
 
-    // Verify card received DigestInfo-prefixed RSA input, raw ECDSA digest, raw Ed25519 data,
-    // and the decoded SETKEYDESC + PinentryEnv.
+    // Verify card received DigestInfo-prefixed RSA input, raw ECDSA digest, and raw Ed25519 data.
     let calls = card.sign_calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].slot, Some(KeyCrt::Sign));
@@ -484,18 +486,6 @@ async fn pksign_rsa_ecdsa_ed25519_and_inquire_data() {
     let mut expected_rsa_in = SHA256_DIGEST_INFO_PREFIX.to_vec();
     expected_rsa_in.extend_from_slice(&[0xAB; 32]);
     assert_eq!(calls[0].input, expected_rsa_in);
-    assert_eq!(
-        calls[0].prompt.description.as_deref(),
-        Some("Sign commit\n100% ok+more")
-    );
-    assert_eq!(
-        calls[0].prompt.env,
-        Some(PinentryEnv {
-            ttyname: Some("/dev/pts/7".to_owned()),
-            display: Some(":0".to_owned()),
-            ..Default::default()
-        })
-    );
 
     assert_eq!(calls[1].input, vec![0xCD; 32]);
     assert_eq!(calls[2].input, b"hello world");
@@ -914,7 +904,7 @@ async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
         "OK"
     );
 
-    // RESET clears key, hash, and key_desc, but preserves OPTION ttyname
+    // RESET clears key, hash, and key_desc
     assert_eq!(client.command("RESET").await.2, "OK");
     let (_, _, term) = client.command("PKSIGN").await;
     assert!(term.starts_with(&format!(
@@ -922,7 +912,7 @@ async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
         gpg_err_make(GPG_ERR_SOURCE_GPGAGENT, GPG_ERR_NO_SECKEY)
     )));
 
-    // Re-select key and sign: key_desc is None, PinentryEnv still has ttyname
+    // Re-select key and sign: prompt is always agent-controlled
     assert_eq!(client.command(&format!("SIGKEY {ed_kg}")).await.2, "OK");
     assert_eq!(
         client
@@ -934,14 +924,7 @@ async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
     assert_eq!(client.command("PKSIGN").await.2, "OK");
     let calls = card.sign_calls();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].prompt.description, None);
-    assert_eq!(
-        calls[0].prompt.env,
-        Some(PinentryEnv {
-            ttyname: Some("/dev/pts/9".to_owned()),
-            ..Default::default()
-        })
-    );
+    assert_eq!(calls[0].slot, Some(KeyCrt::Sign));
 
     // Line exceeding MAX_LINE_LEN returns INV_DATA without breaking the connection
     let overlong = format!("NOP {}", "x".repeat(MAX_LINE_LEN + 50));
@@ -951,6 +934,81 @@ async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
         gpg_err_make(GPG_ERR_SOURCE_GPGAGENT, GPG_ERR_INV_DATA)
     )));
     assert_eq!(client.command("NOP").await.2, "OK");
+
+    client.command("BYE").await;
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn option_and_setkeydesc_are_noops_and_prompts_are_agent_controlled() {
+    let (ed_info, ed_kg) = ed25519_key_info(KeyCrt::Sign, 15);
+    let (rsa_info, rsa_kg) = rsa_key_info(KeyCrt::Decrypt, 15);
+    let card = MockCard::new(vec![ed_info, rsa_info]);
+    card.push_sign(Ok(CardOperationOutcome::Completed(vec![0x55; 64])));
+    card.push_rsa_decrypt(Ok(CardOperationOutcome::Completed(b"plain".to_vec())));
+
+    let (mut client, handle) = spawn_server(
+        card.clone(),
+        None,
+        GpgKeyCache::new(),
+        None,
+        DEFAULT_AGENT_VERSION.to_owned(),
+    )
+    .await;
+
+    // All OPTION variants return OK as a wire-compatible no-op; empty OPTION returns INV_DATA.
+    for opt in [
+        "OPTION display=attacker.example:0",
+        "OPTION xauthority=/tmp/evil",
+        "OPTION ttyname=/dev/pts/99",
+        "OPTION ttytype=xterm-256color",
+        "OPTION lc-ctype=C",
+        "OPTION lc-messages=C",
+        "OPTION allow-pinentry-notify",
+    ] {
+        assert_eq!(client.command(opt).await.2, "OK");
+    }
+    let (_, _, empty_opt_err) = client.command("OPTION").await;
+    assert!(empty_opt_err.starts_with(&format!(
+        "ERR {} ",
+        gpg_err_make(GPG_ERR_SOURCE_GPGAGENT, GPG_ERR_INV_DATA)
+    )));
+
+    // SETKEYDESC (including ANSI escapes or spoofed text) returns OK and is ignored.
+    assert_eq!(
+        client
+            .command("SETKEYDESC %1B[2J%1B[H%1B]0;evil%07Spoofed+prompt")
+            .await
+            .2,
+        "OK"
+    );
+    assert_eq!(client.command(&format!("SIGKEY {ed_kg}")).await.2, "OK");
+    assert_eq!(
+        client
+            .command(&format!("SETHASH 8 {}", "aa".repeat(32)))
+            .await
+            .2,
+        "OK"
+    );
+    assert_eq!(client.command("PKSIGN").await.2, "OK");
+
+    // PKDECRYPT also uses an agent-controlled description with card serial and DEC slot.
+    assert_eq!(client.command("SETKEYDESC Spoofed+decrypt").await.2, "OK");
+    assert_eq!(client.command(&format!("SETKEY {rsa_kg}")).await.2, "OK");
+    let (_, _, term) = client.command("PKDECRYPT").await;
+    assert_eq!(term, "INQUIRE CIPHERTEXT");
+    client.send_line("D (7:enc-val(3:rsa(1:a4:ABCD)))").await;
+    client.send_line("END").await;
+    let (_, _, term) = client.read_until_terminal().await;
+    assert_eq!(term, "OK");
+
+    let sign_calls = card.sign_calls();
+    assert_eq!(sign_calls.len(), 1);
+    assert_eq!(sign_calls[0].slot, Some(KeyCrt::Sign));
+
+    let decrypt_calls = card.rsa_decrypt_calls();
+    assert_eq!(decrypt_calls.len(), 1);
+    assert_eq!(decrypt_calls[0].expected_serial, Serial::new(15).unwrap());
 
     client.command("BYE").await;
     handle.await.unwrap();

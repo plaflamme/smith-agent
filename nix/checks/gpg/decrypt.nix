@@ -75,10 +75,17 @@ in
     run_user(f"gpg --batch --no-autostart --decrypt -o {tmp_dir}/decrypted {tmp_dir}/payload.gpg")
     run_user(f"cmp {tmp_dir}/payload {tmp_dir}/decrypted")
 
-    # Verify mockPinentry was invoked with the GPG key description and GETPIN count
+    # Verify mockPinentry was invoked with the agent-controlled description,
+    # without forwarding client SETKEYDESC or OPTION lines
     pinentry_log = pinentry.read_log()
-    assert "Test User <test@example.com>" in pinentry_log, (
-        f"Missing key description in pinentry log:\n{pinentry_log}"
+    assert "SETDESC Please unlock OpenPGP card 05397FB1 to decrypt (slot DEC)" in pinentry_log, (
+        f"Missing agent-controlled SETDESC in pinentry log:\n{pinentry_log}"
+    )
+    assert "Test User <test@example.com>" not in pinentry_log, (
+        f"Client SETKEYDESC must not be forwarded to pinentry:\n{pinentry_log}"
+    )
+    assert "OPTION " not in pinentry_log, (
+        f"Client OPTIONs must not be forwarded to pinentry:\n{pinentry_log}"
     )
     assert pinentry_log.count("GETPIN") == 2, f"Expected 2 GETPIN calls, got:\n{pinentry_log}"
   '';

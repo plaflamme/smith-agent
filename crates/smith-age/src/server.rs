@@ -324,7 +324,6 @@ mod tests {
             serial: Serial,
             slot: Slot,
             peer_public_key: &[u8],
-            _prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
         {
             self.key_agree_calls.fetch_add(1, Ordering::SeqCst);
@@ -374,7 +373,6 @@ mod tests {
             slot: Slot,
             peer_public_key: &[u8],
             sealing_key_object_tag: Option<[u8; 3]>,
-            _prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             self.hybrid_key_agree_calls.fetch_add(1, Ordering::SeqCst);

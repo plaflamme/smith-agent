@@ -25,3 +25,9 @@ When you enable GPG, `smithd` listens on `$XDG_RUNTIME_DIR/gnupg/S.gpg-agent` on
    ```bash
    gpg-connect-agent reloadagent /bye
    ```
+
+## Pinentry, Assuan `OPTION`s, and `SETKEYDESC`
+
+For security reasons, `smithd` does not support client-supplied GPG Assuan `OPTION`s (`display`, `xauthority`, `ttyname`, `ttytype`, `lc-ctype`, `lc-messages`, etc.) or `SETKEYDESC`. Forwarding client-controlled display or TTY options to `pinentry` would allow a client on a forwarded or sandboxed GPG socket to redirect the PIN prompt to an untrusted display or arbitrary local TTY/device path, and accepting client-supplied `SETKEYDESC` text would allow prompt spoofing. For client compatibility during `gpg` sessions, both `OPTION` and `SETKEYDESC` are ignored and return `OK` without forwarding any client-supplied environment or description to `pinentry`; `smithd` always constructs the PIN prompt description itself from the card serial, operation, and slot.
+
+Instead, `smithd` spawns `pinentry` using its own process environment consistently across SSH, GPG, and `age`. This assumes a local desktop session with a GUI/D-Bus/Wayland/macOS `pinentry` (for example `pinentry-gnome3`, `pinentry-qt`, or `pinentry-mac`); terminal-only `pinentry-curses` / `pinentry-tty` under a background user service and X11/session forwarding over the GPG socket are not supported.
