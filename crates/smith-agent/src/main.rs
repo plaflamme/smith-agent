@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "linux", feature(fd_view))]
+
 mod activation;
 mod cli;
 mod config;

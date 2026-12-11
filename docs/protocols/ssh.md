@@ -14,7 +14,7 @@ Use `--applet <auto|piv|openpgp|both>` to control which applets `smithd` exposes
 1. Point `SSH_AUTH_SOCK` to the `smithd` SSH socket (handled automatically by the Home Manager module):
 
    ```bash
-   export SSH_AUTH_SOCK=/tmp/smithd-ssh.sock
+   export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/smithd/ssh.socket"
    ```
 
 2. List available public keys from your smart card:

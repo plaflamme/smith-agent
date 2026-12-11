@@ -35,12 +35,15 @@
 Run `smithd` directly with Nix:
 
 ```bash
+# Create a private socket directory first:
+mkdir -p -m 0700 "$XDG_RUNTIME_DIR/smithd"
+
 # SSH agent only:
-nix run github:plaflamme/smith-agent -- --ssh-socket /tmp/smithd-ssh.sock
+nix run github:plaflamme/smith-agent -- --ssh-socket "$XDG_RUNTIME_DIR/smithd/ssh.socket"
 
 # SSH, GPG, and age together:
 nix run github:plaflamme/smith-agent -- \
-  --ssh-socket /tmp/smithd-ssh.sock \
+  --ssh-socket "$XDG_RUNTIME_DIR/smithd/ssh.socket" \
   --gpg-socket "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent" \
   --age-socket "$XDG_RUNTIME_DIR/smithd/age.socket"
 ```

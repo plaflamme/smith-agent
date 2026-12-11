@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::io::IntoRawFd;
+use std::{collections::BTreeMap, os::fd::AsFd as _};
 
 use libsystemd::activation::{IsType as _, receive_descriptors_with_names};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixSocket};
 
 use super::unix_listener_from_raw_fd;
 use crate::protocol::Protocol;
@@ -65,8 +66,23 @@ pub fn activated_listeners()
     Ok(Some(listeners))
 }
 
+/// Binds a Unix-domain socket.
+pub(super) fn bind_unix_socket(path: &std::path::Path) -> std::io::Result<UnixListener> {
+    super::warn_if_parent_insecure(path, true)?;
+    let socket = UnixSocket::new_stream()?;
+    // tokio::net::UnixSocket will have set_permissions directly
+    // https://github.com/tokio-rs/tokio/pull/8381
+    socket
+        .as_fd()
+        .to_view::<std::fs::File>()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    socket.bind(path)?;
+    socket.listen(64)
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::resolve_systemd_protocol;
     use crate::protocol::Protocol;
 
