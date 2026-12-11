@@ -148,14 +148,6 @@ impl ssh_agent_lib::agent::Session for SshAgent {
         Ok(())
     }
 
-    async fn lock(&mut self, _key: String) -> Result<(), AgentError> {
-        debug!("lock");
-        self.disconnect().await;
-        self.clear_pin_cache();
-        self.clear_identity_cache();
-        Ok(())
-    }
-
     async fn extension(&mut self, extension: Extension) -> Result<Option<Extension>, AgentError> {
         let details = extension.details.as_ref();
         debug!(
@@ -250,8 +242,7 @@ mod tests {
     };
     use crate::error::SshError;
     use smith_core::{
-        ConnectionMode,
-        card::{CardFilter, OpenPgpCard, PivCard, Serial},
+        card::Serial,
         pin_cache::MemoryCachedPinProvider,
         pinentry::{Applet, DirectPinProvider, PinProvider, SystemPinentry},
         secrecy::SecretBox,
@@ -375,23 +366,6 @@ mod tests {
 
     fn default_pin_provider() -> Arc<dyn PinProvider> {
         Arc::new(DirectPinProvider::new(SystemPinentry::default()))
-    }
-
-    fn mock_piv_applet() -> Arc<dyn SshBackend> {
-        Arc::new(crate::backend::CachedSshBackend::new(PivCard::new(
-            CardFilter::new(Some("mock-reader".to_owned()), None),
-            None,
-            default_pin_provider(),
-            ConnectionMode::Persistent,
-        )))
-    }
-
-    fn mock_openpgp_applet() -> Arc<dyn SshBackend> {
-        Arc::new(crate::backend::CachedSshBackend::new(OpenPgpCard::new(
-            CardFilter::new(Some("mock-reader".to_owned()), None),
-            default_pin_provider(),
-            ConnectionMode::Persistent,
-        )))
     }
 
     #[test]
@@ -520,17 +494,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_all_identities_and_lock_disconnect_cleanly() {
-        let mut agent = SshAgent::new(
-            vec![mock_piv_applet(), mock_openpgp_applet()],
-            default_pin_provider(),
-        );
-
-        agent.remove_all_identities().await.unwrap();
-        agent.lock("passphrase".to_owned()).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn remove_all_identities_disconnects_and_clears_all_caches() {
         let (pin_provider, _sweeper) =
             MemoryCachedPinProvider::new(SystemPinentry::default(), Duration::from_secs(60), None);
@@ -589,52 +552,6 @@ mod tests {
         assert!(!second.has_cached_identity(&cred_b));
         assert!(!cloned_agent.backends[0].has_cached_identity(&cred_a));
         assert!(!cloned_agent.backends[1].has_cached_identity(&cred_b));
-    }
-
-    #[tokio::test]
-    async fn lock_disconnects_and_clears_all_caches() {
-        let (pin_provider, _sweeper) =
-            MemoryCachedPinProvider::new(SystemPinentry::default(), Duration::from_secs(60), None);
-        let pin_provider = Arc::new(pin_provider);
-        pin_provider.seed_pin(
-            Applet::Piv,
-            Serial::new(1).unwrap(),
-            SecretBox::from(Box::<str>::from("123456")),
-        );
-
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let cred_a = test_credential(0x24);
-        let cred_b = test_credential(0x25);
-        let first = Arc::new(
-            MockSshBackend::new("first", MockSignBehavior::NotFound, Arc::clone(&calls))
-                .with_cached(vec![cred_a.clone()]),
-        );
-        let second = Arc::new(
-            MockSshBackend::new("second", MockSignBehavior::NotFound, Arc::clone(&calls))
-                .with_cached(vec![cred_b.clone()]),
-        );
-
-        let mut agent = SshAgent::new(
-            vec![
-                Arc::clone(&first) as Arc<dyn SshBackend>,
-                Arc::clone(&second) as Arc<dyn SshBackend>,
-            ],
-            Arc::clone(&pin_provider) as Arc<dyn PinProvider>,
-        );
-
-        agent.lock("passphrase".to_owned()).await.unwrap();
-
-        assert!(
-            pin_provider
-                .cached_pin(Applet::Piv, Serial::new(1).unwrap())
-                .is_none()
-        );
-        assert_eq!(first.disconnect_count(), 1);
-        assert_eq!(second.disconnect_count(), 1);
-        assert_eq!(first.clear_cache_count(), 1);
-        assert_eq!(second.clear_cache_count(), 1);
-        assert!(!first.has_cached_identity(&cred_a));
-        assert!(!second.has_cached_identity(&cred_b));
     }
 
     #[tokio::test]
