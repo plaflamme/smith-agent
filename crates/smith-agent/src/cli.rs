@@ -286,5 +286,8 @@ mod tests {
         // SAFETY: `getrlimit` succeeded and initialized `limit`.
         let limit = unsafe { limit.assume_init() };
         assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(prctl::get_dumpable(), Ok(false));
     }
 }
