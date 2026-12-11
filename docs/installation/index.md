@@ -7,8 +7,11 @@
 ### Nix
 
 ```bash
+# Create a private socket directory first:
+mkdir -p -m 0700 "$XDG_RUNTIME_DIR/smithd"
+
 # SSH agent only:
-nix run github:plaflamme/smith-agent -- --ssh-socket /tmp/smithd-ssh.sock
+nix run github:plaflamme/smith-agent -- --ssh-socket "$XDG_RUNTIME_DIR/smithd/ssh.socket"
 
 # GPG agent only:
 nix run github:plaflamme/smith-agent -- --gpg-socket "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent"
@@ -18,7 +21,7 @@ nix run github:plaflamme/smith-agent -- --age-socket "$XDG_RUNTIME_DIR/smithd/ag
 
 # SSH, GPG, and age together:
 nix run github:plaflamme/smith-agent -- \
-  --ssh-socket /tmp/smithd-ssh.sock \
+  --ssh-socket "$XDG_RUNTIME_DIR/smithd/ssh.socket" \
   --gpg-socket "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent" \
   --age-socket "$XDG_RUNTIME_DIR/smithd/age.socket"
 ```
@@ -38,7 +41,7 @@ cargo install --git https://github.com/plaflamme/smith-agent --locked smith-agen
 Then run `smithd` with the socket flags you need:
 
 ```bash
-smithd --ssh-socket /tmp/smithd-ssh.sock
+smithd --ssh-socket "$XDG_RUNTIME_DIR/smithd/ssh.socket"
 ```
 
 > **Build requirements:** Requires Rust 1.85+ (edition 2024). On Linux, building `smith-agent` also requires `pkg-config` and PC/SC development headers (`libpcsclite-dev` on Debian/Ubuntu, `pcsc-lite-devel` on Fedora, `pcsclite` on Arch). macOS uses the built-in `PCSC` framework.

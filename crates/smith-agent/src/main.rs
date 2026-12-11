@@ -1,3 +1,5 @@
+#![feature(fd_view)]
+
 mod activation;
 mod cli;
 mod config;

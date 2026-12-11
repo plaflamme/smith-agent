@@ -349,6 +349,7 @@ in
             ListenStream = [ "%t/${cfg.ssh.socket}" ];
             FileDescriptorName = "ssh";
             SocketMode = "0600";
+            DirectoryMode = "0700";
           };
           Install.WantedBy = [ "sockets.target" ];
         };

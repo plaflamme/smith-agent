@@ -2322,6 +2322,7 @@ dependencies = [
  "smith-core",
  "smith-gpg",
  "smith-ssh",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
