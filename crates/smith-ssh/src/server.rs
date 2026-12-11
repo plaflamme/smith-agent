@@ -109,6 +109,18 @@ impl ssh_agent_lib::agent::Session for SshAgent {
             debug!("sign({})", format_credential(&request.credential));
         }
 
+        if let Err(err) = self
+            .session_bindings
+            .authorize_sign(&request.credential, &request.data)
+        {
+            warn!(
+                credential = %format_credential(&request.credential),
+                %err,
+                "rejected sign request violating session-bind@openssh.com policy"
+            );
+            return Err(AgentError::Failure);
+        }
+
         let rsa_sig_hash = if request.flags & 0x02 != 0 {
             Some(HashAlg::Sha256)
         } else if request.flags & 0x04 != 0 {
@@ -141,15 +153,11 @@ impl ssh_agent_lib::agent::Session for SshAgent {
     }
 
     async fn remove_all_identities(&mut self) -> Result<(), AgentError> {
+        if self.session_bindings.is_forwarding() {
+            warn!("rejected remove_all_identities on forwarded SSH agent connection");
+            return Err(AgentError::Failure);
+        }
         debug!("remove_all_identities");
-        self.disconnect().await;
-        self.clear_pin_cache();
-        self.clear_identity_cache();
-        Ok(())
-    }
-
-    async fn lock(&mut self, _key: String) -> Result<(), AgentError> {
-        debug!("lock");
         self.disconnect().await;
         self.clear_pin_cache();
         self.clear_identity_cache();
@@ -250,8 +258,7 @@ mod tests {
     };
     use crate::error::SshError;
     use smith_core::{
-        ConnectionMode,
-        card::{CardFilter, OpenPgpCard, PivCard, Serial},
+        card::Serial,
         pin_cache::MemoryCachedPinProvider,
         pinentry::{Applet, DirectPinProvider, PinProvider, SystemPinentry},
         secrecy::SecretBox,
@@ -375,23 +382,6 @@ mod tests {
 
     fn default_pin_provider() -> Arc<dyn PinProvider> {
         Arc::new(DirectPinProvider::new(SystemPinentry::default()))
-    }
-
-    fn mock_piv_applet() -> Arc<dyn SshBackend> {
-        Arc::new(crate::backend::CachedSshBackend::new(PivCard::new(
-            CardFilter::new(Some("mock-reader".to_owned()), None),
-            None,
-            default_pin_provider(),
-            ConnectionMode::Persistent,
-        )))
-    }
-
-    fn mock_openpgp_applet() -> Arc<dyn SshBackend> {
-        Arc::new(crate::backend::CachedSshBackend::new(OpenPgpCard::new(
-            CardFilter::new(Some("mock-reader".to_owned()), None),
-            default_pin_provider(),
-            ConnectionMode::Persistent,
-        )))
     }
 
     #[test]
@@ -520,17 +510,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_all_identities_and_lock_disconnect_cleanly() {
-        let mut agent = SshAgent::new(
-            vec![mock_piv_applet(), mock_openpgp_applet()],
-            default_pin_provider(),
-        );
-
-        agent.remove_all_identities().await.unwrap();
-        agent.lock("passphrase".to_owned()).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn remove_all_identities_disconnects_and_clears_all_caches() {
         let (pin_provider, _sweeper) =
             MemoryCachedPinProvider::new(SystemPinentry::default(), Duration::from_secs(60), None);
@@ -589,52 +568,6 @@ mod tests {
         assert!(!second.has_cached_identity(&cred_b));
         assert!(!cloned_agent.backends[0].has_cached_identity(&cred_a));
         assert!(!cloned_agent.backends[1].has_cached_identity(&cred_b));
-    }
-
-    #[tokio::test]
-    async fn lock_disconnects_and_clears_all_caches() {
-        let (pin_provider, _sweeper) =
-            MemoryCachedPinProvider::new(SystemPinentry::default(), Duration::from_secs(60), None);
-        let pin_provider = Arc::new(pin_provider);
-        pin_provider.seed_pin(
-            Applet::Piv,
-            Serial::new(1).unwrap(),
-            SecretBox::from(Box::<str>::from("123456")),
-        );
-
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let cred_a = test_credential(0x24);
-        let cred_b = test_credential(0x25);
-        let first = Arc::new(
-            MockSshBackend::new("first", MockSignBehavior::NotFound, Arc::clone(&calls))
-                .with_cached(vec![cred_a.clone()]),
-        );
-        let second = Arc::new(
-            MockSshBackend::new("second", MockSignBehavior::NotFound, Arc::clone(&calls))
-                .with_cached(vec![cred_b.clone()]),
-        );
-
-        let mut agent = SshAgent::new(
-            vec![
-                Arc::clone(&first) as Arc<dyn SshBackend>,
-                Arc::clone(&second) as Arc<dyn SshBackend>,
-            ],
-            Arc::clone(&pin_provider) as Arc<dyn PinProvider>,
-        );
-
-        agent.lock("passphrase".to_owned()).await.unwrap();
-
-        assert!(
-            pin_provider
-                .cached_pin(Applet::Piv, Serial::new(1).unwrap())
-                .is_none()
-        );
-        assert_eq!(first.disconnect_count(), 1);
-        assert_eq!(second.disconnect_count(), 1);
-        assert_eq!(first.clear_cache_count(), 1);
-        assert_eq!(second.clear_cache_count(), 1);
-        assert!(!first.has_cached_identity(&cred_a));
-        assert!(!second.has_cached_identity(&cred_b));
     }
 
     #[tokio::test]
@@ -723,5 +656,137 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Failure));
+    }
+
+    #[tokio::test]
+    async fn lock_returns_unsupported() {
+        let mut agent = SshAgent::new(Vec::new(), default_pin_provider());
+        let err = agent.lock("passphrase".to_owned()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::Proto(ssh_agent_lib::proto::ProtoError::UnsupportedCommand { command: 22 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn remove_all_identities_rejected_on_forwarded_connection() {
+        use signature::Signer;
+        use ssh_agent_lib::ssh_key::private::Ed25519Keypair;
+
+        let (pin_provider, _sweeper) =
+            MemoryCachedPinProvider::new(SystemPinentry::default(), Duration::from_secs(60), None);
+        let pin_provider = Arc::new(pin_provider);
+        pin_provider.seed_pin(
+            Applet::Piv,
+            Serial::new(1).unwrap(),
+            SecretBox::from(Box::<str>::from("123456")),
+        );
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let cred = test_credential(0x50);
+        let backend = Arc::new(
+            MockSshBackend::new("backend", MockSignBehavior::NotFound, Arc::clone(&calls))
+                .with_cached(vec![cred.clone()]),
+        );
+
+        let mut agent = SshAgent::new(
+            vec![Arc::clone(&backend) as Arc<dyn SshBackend>],
+            Arc::clone(&pin_provider) as Arc<dyn PinProvider>,
+        );
+
+        let keypair = Ed25519Keypair::from_seed(&[0x51; 32]);
+        let bind = SessionBind {
+            host_key: KeyData::Ed25519(keypair.public),
+            session_id: b"fwd-sid".to_vec(),
+            signature: keypair.sign(b"fwd-sid"),
+            is_forwarding: true,
+        };
+        agent
+            .extension(Extension::new_message(bind).unwrap())
+            .await
+            .unwrap();
+
+        let err = agent.remove_all_identities().await.unwrap_err();
+        assert!(matches!(err, AgentError::Failure));
+        assert!(
+            pin_provider
+                .cached_pin(Applet::Piv, Serial::new(1).unwrap())
+                .is_some()
+        );
+        assert_eq!(backend.disconnect_count(), 0);
+        assert_eq!(backend.clear_cache_count(), 0);
+        assert!(backend.has_cached_identity(&cred));
+    }
+
+    #[tokio::test]
+    async fn sign_enforces_session_bind_on_bound_connection() {
+        use signature::Signer;
+        use ssh_agent_lib::{ssh_encoding::Encode, ssh_key::private::Ed25519Keypair};
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let cred = test_credential(0x60);
+        let expected_sig = test_signature(0xEE);
+        let backend = Arc::new(
+            MockSshBackend::new(
+                "backend",
+                MockSignBehavior::Signed(expected_sig.clone()),
+                Arc::clone(&calls),
+            )
+            .with_cached(vec![cred.clone()]),
+        );
+        let mut agent = SshAgent::new(vec![backend], default_pin_provider());
+
+        let host_kp = Ed25519Keypair::from_seed(&[0x61; 32]);
+        let session_id = b"bound-auth-sid";
+        let bind = SessionBind {
+            host_key: KeyData::Ed25519(host_kp.public),
+            session_id: session_id.to_vec(),
+            signature: host_kp.sign(session_id),
+            is_forwarding: false,
+        };
+        agent
+            .extension(Extension::new_message(bind).unwrap())
+            .await
+            .unwrap();
+
+        // Arbitrary payload is rejected before calling any backend.
+        let err = agent
+            .sign(SignRequest {
+                credential: cred.clone(),
+                data: b"not-a-userauth-request".to_vec(),
+                flags: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Failure));
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Matching SSH_MSG_USERAUTH_REQUEST succeeds and invokes the backend.
+        let mut payload = Vec::new();
+        session_id.as_slice().encode(&mut payload).unwrap();
+        50u8.encode(&mut payload).unwrap();
+        "alice".encode(&mut payload).unwrap();
+        "ssh-connection".encode(&mut payload).unwrap();
+        "publickey".encode(&mut payload).unwrap();
+        1u8.encode(&mut payload).unwrap();
+        cred.key_data()
+            .algorithm()
+            .as_str()
+            .encode(&mut payload)
+            .unwrap();
+        let mut key_blob = Vec::new();
+        cred.key_data().encode(&mut key_blob).unwrap();
+        key_blob.encode(&mut payload).unwrap();
+
+        let sig = agent
+            .sign(SignRequest {
+                credential: cred,
+                data: payload,
+                flags: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sig, expected_sig);
+        assert_eq!(*calls.lock().unwrap(), vec!["backend"]);
     }
 }

@@ -15,7 +15,7 @@ PIN caching stores your smart card PIN between operations so you do not have to 
 | Mode | Storage | Trade-offs | Best use case |
 | --- | --- | --- | --- |
 | `none` (default) | Card state only | Prompts on every operation in `ephemeral` mode | Single-applet `persistent` mode, or maximum security |
-| `memory` | Encrypted in process RAM (AES-256-GCM) | Cleared on exit, idle, or lock | `ephemeral` mode, multi-applet |
+| `memory` | Encrypted in process RAM (AES-256-GCM) | Cleared on exit, idle, or `ssh-add -D` | `ephemeral` mode, multi-applet |
 | `pinentry` | Instructs `pinentry` [to allow external caches](https://gorbe.io/posts/gnupg/pinentry/documentation/#passphrase-caching) | Persists on disk and is accessible to desktop session processes | Desktop environments with GNOME Keyring, KWallet, or Keychain |
 
 ### Notes
