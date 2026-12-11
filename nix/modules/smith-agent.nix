@@ -389,6 +389,13 @@ in
         };
         Service = {
           ExecStart = lib.concatMapStringsSep " " lib.escapeShellArg agentArgs;
+          UMask = "0077";
+          LimitCORE = 0;
+          NoNewPrivileges = true;
+          MemoryDenyWriteExecute = true;
+          RestrictRealtime = true;
+          LockPersonality = true;
+          SystemCallArchitectures = "native";
         };
       };
     };
