@@ -1,10 +1,10 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::{collections::BTreeMap, os::fd::AsFd};
 
-use tokio::net::{UnixListener, UnixSocket};
+use tokio::net::UnixListener;
 
 use crate::protocol::Protocol;
 
@@ -12,11 +12,15 @@ use crate::protocol::Protocol;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::activated_listeners;
+#[cfg(target_os = "linux")]
+use linux::bind_unix_socket;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::activated_listeners;
+#[cfg(target_os = "macos")]
+use macos::bind_unix_socket;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn activated_listeners()
@@ -25,18 +29,29 @@ pub fn activated_listeners()
 }
 
 /// Warns when `path`'s parent directory lets other users replace or race the socket path.
-fn warn_if_parent_insecure(path: &Path) {
+///
+/// When `advisory` is `false`, returns `Err` when the parent is world-writable.
+fn warn_if_parent_insecure(path: &Path, advisory: bool) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let Ok(metadata) = std::fs::metadata(parent) else {
-        return;
+
+    let metadata = match std::fs::metadata(parent) {
+        Ok(metadata) => metadata,
+        Err(_) if advisory => return Ok(()),
+        Err(e) => return Err(e),
     };
+
     let mode = metadata.permissions().mode();
     let world_writable = mode & 0o002 != 0;
     let sticky = mode & 0o1000 != 0;
-    if world_writable && !sticky {
+    if world_writable && !advisory {
+        return Err(std::io::Error::other(format!(
+            "socket parent directory {} is world-writable, use a private 0700 directory to create the socket",
+            parent.display()
+        )));
+    } else if world_writable && !sticky {
         tracing::warn!(
             socket = %path.display(),
             directory = %parent.display(),
@@ -50,23 +65,10 @@ fn warn_if_parent_insecure(path: &Path) {
             "socket directory is shared with other users; prefer a private 0700 directory such as $XDG_RUNTIME_DIR/smithd"
         );
     }
+    Ok(())
 }
 
-/// Binds a Unix-domain socket.
-fn bind_unix_socket(path: &Path) -> std::io::Result<UnixListener> {
-    warn_if_parent_insecure(path);
-    let socket = UnixSocket::new_stream()?;
-    // tokio::net::UnixSocket will have set_permissions directly
-    // https://github.com/tokio-rs/tokio/pull/8381
-    socket
-        .as_fd()
-        .to_view::<std::fs::File>()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    socket.bind(path)?;
-    socket.listen(64)
-}
-
-/// Binds every configured socket with mode `0600`.
+/// Binds every configured socket.
 pub fn bind_sockets(
     sockets: BTreeMap<Protocol, PathBuf>,
 ) -> std::io::Result<BTreeMap<Protocol, UnixListener>> {
@@ -97,7 +99,11 @@ mod tests {
 
     #[tokio::test]
     async fn bind_sockets_creates_owner_only_sockets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+
         let ssh = dir.path().join("ssh.sock");
         let age = dir.path().join("age.sock");
 

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
 
 use tokio::net::UnixListener;
 
@@ -42,4 +43,14 @@ pub fn activated_listeners()
     }
 
     Ok(Some(listeners))
+}
+
+/// Binds a Unix-domain socket and set its permission.
+///
+/// This suffers from TOCTOU, so setting the parent directory's permissions correctly is required.
+pub(super) fn bind_unix_socket(path: &std::path::Path) -> std::io::Result<UnixListener> {
+    super::warn_if_parent_insecure(path, false)?;
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
