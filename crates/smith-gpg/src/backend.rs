@@ -4,7 +4,6 @@ use keyroost_openpgp::{AlgorithmAttributes, KeyCrt};
 use smith_core::{
     Cache, Error,
     card::{CardOperationOutcome, OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
-    pinentry::PromptContext,
 };
 
 use crate::keygrip::Keygrip;
@@ -34,21 +33,18 @@ pub(crate) trait GpgCardBackend: Clone + Send + Sync + 'static {
         slot: KeyCrt,
         expected_serial: Serial,
         data: &[u8],
-        prompt: &PromptContext,
     ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send;
 
     fn decrypt_rsa(
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-        prompt: &PromptContext,
     ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send;
 
     fn decrypt_ecdh(
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-        prompt: &PromptContext,
     ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send;
 
     fn disconnect(&self) -> impl Future<Output = ()> + Send;
@@ -71,27 +67,24 @@ impl GpgCardBackend for OpenPgpCard {
         slot: KeyCrt,
         expected_serial: Serial,
         data: &[u8],
-        prompt: &PromptContext,
     ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send {
-        OpenPgpCard::sign_raw(self, slot, expected_serial, data, prompt)
+        OpenPgpCard::sign_raw(self, slot, expected_serial, data)
     }
 
     fn decrypt_rsa(
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-        prompt: &PromptContext,
     ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send {
-        OpenPgpCard::decrypt_rsa(self, expected_serial, cryptogram, prompt)
+        OpenPgpCard::decrypt_rsa(self, expected_serial, cryptogram)
     }
 
     fn decrypt_ecdh(
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-        prompt: &PromptContext,
     ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send {
-        OpenPgpCard::decrypt_ecdh(self, expected_serial, ephemeral_point, prompt)
+        OpenPgpCard::decrypt_ecdh(self, expected_serial, ephemeral_point)
     }
 
     fn disconnect(&self) -> impl Future<Output = ()> + Send {

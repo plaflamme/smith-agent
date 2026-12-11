@@ -368,37 +368,37 @@ impl<P> MemoryCachedPinProvider<P> {
 impl<P: Pinentry + Send + Sync> PinProvider for MemoryCachedPinProvider<P> {
     fn verify_pin(
         &self,
-        request: PinRequest<'_>,
+        request: PinRequest,
         verify: &mut dyn FnMut(&[u8]) -> Result<PinVerifyResult, crate::Error>,
     ) -> Result<bool, crate::Error> {
+        let applet = request.context.applet();
         if request.allow_cache
-            && let Some(cached_pin) = self.cache.get(request.applet, request.serial)
+            && let Some(cached_pin) = self.cache.get(applet, request.serial)
         {
             let verify_result = verify(&cached_pin);
             drop(cached_pin);
 
             match verify_result {
                 Ok(PinVerifyResult::Accepted) => {
-                    self.cache.touch(request.applet, request.serial);
+                    self.cache.touch(applet, request.serial);
                     return Ok(true);
                 }
                 Ok(PinVerifyResult::Rejected(_)) => {
                     tracing::debug!(
-                        applet = %request.applet,
+                        %applet,
                         serial = %request.serial,
                         "cached PIN rejected by card, evicting and re-prompting"
                     );
-                    self.cache.evict(request.applet, request.serial);
+                    self.cache.evict(applet, request.serial);
                 }
                 Err(err) => {
-                    self.cache.evict(request.applet, request.serial);
+                    self.cache.evict(applet, request.serial);
                     return Err(err);
                 }
             }
         }
 
         let Some(fresh_pin) = self.pinentry.prompt_pin(
-            request.applet,
             request.serial,
             PinPromptOptions {
                 allow_external_cache: false,
@@ -414,7 +414,7 @@ impl<P: Pinentry + Send + Sync> PinProvider for MemoryCachedPinProvider<P> {
         match verify_result {
             PinVerifyResult::Accepted => {
                 if request.allow_cache {
-                    self.cache.insert(request.applet, request.serial, fresh_pin);
+                    self.cache.insert(applet, request.serial, fresh_pin);
                 } else {
                     drop(fresh_pin);
                 }
@@ -736,7 +736,6 @@ mod tests {
     impl Pinentry for StubPinentry {
         fn prompt_pin(
             &self,
-            _applet: Applet,
             _serial: crate::card::Serial,
             options: PinPromptOptions<'_>,
         ) -> Result<Option<SecretBox<str>>, crate::Error> {
@@ -744,6 +743,20 @@ mod tests {
             *self.prompts.lock().unwrap() += 1;
             let pin = self.responses.lock().unwrap().pop_front().flatten();
             Ok(pin.map(secret))
+        }
+    }
+
+    fn piv_ctx() -> crate::pinentry::PromptContext {
+        crate::pinentry::PromptContext {
+            operation: crate::pinentry::PromptOperation::Sign,
+            slot: crate::pinentry::PromptSlot::Piv(keyroost_piv::Slot::Authentication),
+        }
+    }
+
+    fn openpgp_ctx() -> crate::pinentry::PromptContext {
+        crate::pinentry::PromptContext {
+            operation: crate::pinentry::PromptOperation::Sign,
+            slot: crate::pinentry::PromptSlot::OpenPgp(keyroost_openpgp::KeyCrt::Sign),
         }
     }
 
@@ -755,10 +768,9 @@ mod tests {
             None,
         );
         let req = PinRequest {
-            applet: Applet::Piv,
             serial: s(1),
             allow_cache: true,
-            context: None,
+            context: piv_ctx(),
         };
 
         // Miss -> prompt -> cache
@@ -832,10 +844,9 @@ mod tests {
             provider
                 .verify_pin(
                     PinRequest {
-                        applet: Applet::OpenPgp,
                         serial: s(5),
                         allow_cache: false,
-                        context: None,
+                        context: openpgp_ctx(),
                     },
                     &mut |pin| {
                         assert_eq!(pin, b"fresh");
@@ -857,10 +868,9 @@ mod tests {
         let err = provider
             .verify_pin(
                 PinRequest {
-                    applet: Applet::OpenPgp,
                     serial: s(5),
                     allow_cache: true,
-                    context: None,
+                    context: openpgp_ctx(),
                 },
                 &mut |_| Err(crate::Error::Card("blocked".into())),
             )

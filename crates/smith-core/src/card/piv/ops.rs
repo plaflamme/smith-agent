@@ -8,7 +8,9 @@ use crate::{
         CardOperationOutcome, Serial,
         piv::{PivCertificateInfo, PivKeyInfo},
     },
-    pinentry::{Applet, PinProvider, PinRequest, PinVerifyResult, PromptContext},
+    pinentry::{
+        PinProvider, PinRequest, PinVerifyResult, PromptContext, PromptOperation, PromptSlot,
+    },
 };
 
 pub(super) trait PivSigner {
@@ -210,15 +212,13 @@ fn is_piv_stale_apdu_error(err: &crate::Error) -> bool {
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
     session: &mut S,
     slot: Slot,
     current_serial: Serial,
     expected_serial: Serial,
     pin_provider: &dyn PinProvider,
-    prompt: &PromptContext,
-    op_name: &'static str,
+    operation: PromptOperation,
     op: impl FnMut(&mut S) -> Result<T, TransportError>,
 ) -> Result<CardOperationOutcome<T>, crate::Error> {
     if current_serial != expected_serial {
@@ -239,7 +239,7 @@ fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
         pin_policy,
         current_serial,
         pin_provider,
-        prompt,
+        operation,
         op,
     ) {
         Ok(Some(value)) => Ok(CardOperationOutcome::Completed(value)),
@@ -247,7 +247,7 @@ fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
         Err(err) if is_piv_stale_apdu_error(&err) => {
             tracing::debug!(
                 slot = ?slot,
-                op = op_name,
+                op = %operation,
                 "PIV slot operation failed with stale APDU error: {err}"
             );
             Ok(CardOperationOutcome::NotFound)
@@ -256,7 +256,6 @@ fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn sign_raw_in_session(
     session: &mut (impl PivSlotSession + ?Sized),
     slot: Slot,
@@ -265,7 +264,6 @@ pub(super) fn sign_raw_in_session(
     expected_serial: Serial,
     prepared: &[u8],
     pin_provider: &dyn PinProvider,
-    prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     run_slot_op_in_session(
         session,
@@ -273,13 +271,11 @@ pub(super) fn sign_raw_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        prompt,
-        "sign",
+        PromptOperation::Sign,
         |s| s.sign(slot, key_alg, prepared),
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn key_agree_in_session(
     session: &mut (impl PivSlotSession + ?Sized),
     slot: Slot,
@@ -288,7 +284,6 @@ pub(super) fn key_agree_in_session(
     expected_serial: Serial,
     peer_public_key: &[u8],
     pin_provider: &dyn PinProvider,
-    prompt: &PromptContext,
 ) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
     run_slot_op_in_session(
         session,
@@ -296,8 +291,7 @@ pub(super) fn key_agree_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        prompt,
-        "key_agree",
+        PromptOperation::Decrypt,
         |s| {
             s.key_agree(slot, key_alg, peer_public_key)
                 .map(Zeroizing::new)
@@ -351,31 +345,21 @@ fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
     pin_policy: Option<PinPolicy>,
     serial: Serial,
     pin_provider: &dyn PinProvider,
-    prompt: &PromptContext,
+    operation: PromptOperation,
     mut op: impl FnMut(&mut S) -> Result<T, TransportError>,
 ) -> Result<Option<T>, crate::Error> {
+    let context = PromptContext {
+        operation,
+        slot: PromptSlot::Piv(slot),
+    };
     match resolve_pin_policy(slot, pin_policy) {
         PinPolicy::Never => Ok(Some(op(signer)?)),
         PinPolicy::Always => {
-            let fallback;
-            let effective_prompt = if prompt.description.is_some() {
-                prompt
-            } else {
-                fallback = PromptContext {
-                    description: Some(format!(
-                        "Please unlock PIV slot {:02x} on card {serial}",
-                        slot.key_ref()
-                    )),
-                    env: prompt.env.clone(),
-                };
-                &fallback
-            };
             if !pin_provider.verify_pin(
                 PinRequest {
-                    applet: Applet::Piv,
                     serial,
                     allow_cache: false,
-                    context: Some(effective_prompt),
+                    context,
                 },
                 &mut |pin| classify_piv_verify(signer.verify_pin(pin)),
             )? {
@@ -388,10 +372,9 @@ fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
             Err(TransportError::PivSecurityNotSatisfied) => {
                 if !pin_provider.verify_pin(
                     PinRequest {
-                        applet: Applet::Piv,
                         serial,
                         allow_cache: true,
-                        context: Some(prompt),
+                        context,
                     },
                     &mut |pin| classify_piv_verify(signer.verify_pin(pin)),
                 )? {
@@ -405,7 +388,6 @@ fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
 }
 
 #[cfg(test)]
-#[expect(clippy::too_many_arguments)]
 fn sign_with_policy(
     signer: &mut (impl PivSigner + ?Sized),
     slot: Slot,
@@ -414,7 +396,6 @@ fn sign_with_policy(
     pin_policy: Option<PinPolicy>,
     serial: Serial,
     pin_provider: &dyn PinProvider,
-    prompt: &PromptContext,
 ) -> Result<Option<Vec<u8>>, crate::Error> {
     run_with_pin_policy(
         signer,
@@ -422,7 +403,7 @@ fn sign_with_policy(
         pin_policy,
         serial,
         pin_provider,
-        prompt,
+        PromptOperation::Sign,
         |s| s.sign(slot, alg, prepared),
     )
 }
@@ -442,8 +423,8 @@ mod tests {
         },
         pin_cache::MemoryCachedPinProvider,
         pinentry::{
-            Applet, DirectPinProvider, ExternalCachedPinProvider, PinPromptOptions, Pinentry,
-            PromptContext,
+            DirectPinProvider, ExternalCachedPinProvider, PinPromptOptions, Pinentry,
+            PromptContext, PromptOperation, PromptSlot,
         },
     };
     use keyroost_piv::{KeyAlg, PinPolicy, Slot, TouchPolicy};
@@ -477,7 +458,6 @@ mod tests {
     impl Pinentry for SequencePinentry {
         fn prompt_pin(
             &self,
-            _applet: Applet,
             _serial: Serial,
             _options: PinPromptOptions<'_>,
         ) -> Result<Option<SecretBox<str>>, crate::Error> {
@@ -636,7 +616,6 @@ mod tests {
             Some(PinPolicy::Never),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap_err();
         assert!(matches!(res, crate::Error::Transport(_)));
@@ -653,7 +632,6 @@ mod tests {
             Some(PinPolicy::Never),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(res, Some(vec![1, 2, 3]));
@@ -675,41 +653,20 @@ mod tests {
             Some(PinPolicy::Always),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
         assert_eq!(res, Some(vec![4, 5, 6]));
         assert_eq!(provider.pinentry().prompts(), 1);
         assert_eq!(
-            provider.pinentry().descriptions(),
-            vec![Some("Please unlock PIV slot 9c on card 1234".to_owned())]
+            provider.pinentry().contexts(),
+            vec![PromptContext {
+                operation: PromptOperation::Sign,
+                slot: PromptSlot::Piv(Slot::Signature),
+            }]
         );
         assert_eq!(signer.verifies, 1);
         assert_eq!(signer.signs, 1);
-
-        // Explicit prompt_desc still takes precedence over default description.
-        sign_with_policy(
-            &mut signer,
-            Slot::Signature,
-            KeyAlg::EccP256,
-            b"msg",
-            Some(PinPolicy::Always),
-            serial(1234),
-            &provider,
-            &PromptContext {
-                description: Some("Custom prompt".to_owned()),
-                env: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            provider.pinentry().descriptions(),
-            vec![
-                Some("Please unlock PIV slot 9c on card 1234".to_owned()),
-                Some("Custom prompt".to_owned()),
-            ]
-        );
     }
 
     #[test]
@@ -725,7 +682,6 @@ mod tests {
             Some(PinPolicy::Always),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
@@ -747,7 +703,6 @@ mod tests {
             Some(PinPolicy::Once),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
@@ -770,7 +725,6 @@ mod tests {
             Some(PinPolicy::Once),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
@@ -793,7 +747,6 @@ mod tests {
             Some(PinPolicy::Once),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
@@ -816,7 +769,6 @@ mod tests {
                 policy,
                 serial(1234),
                 &provider,
-                &PromptContext::default(),
             )
             .unwrap();
             assert_eq!(res, Some(vec![42]));
@@ -834,7 +786,6 @@ mod tests {
                 policy,
                 serial(1234),
                 &provider_cached,
-                &PromptContext::default(),
             )
             .unwrap();
             assert_eq!(res_cached, Some(vec![43]));
@@ -858,7 +809,6 @@ mod tests {
             Some(PinPolicy::Once),
             serial(1234),
             &provider,
-            &PromptContext::default(),
         )
         .unwrap_err();
 
@@ -919,7 +869,6 @@ mod tests {
                 Some(PinPolicy::Once),
                 serial(1234),
                 &provider,
-                &PromptContext::default(),
             )
             .unwrap(),
             Some(vec![1, 2, 3])
@@ -934,7 +883,6 @@ mod tests {
                 Some(PinPolicy::Once),
                 serial(1234),
                 &provider,
-                &PromptContext::default(),
             )
             .unwrap(),
             Some(vec![4, 5, 6])
@@ -952,7 +900,6 @@ mod tests {
                 Some(PinPolicy::Always),
                 serial(1234),
                 &provider,
-                &PromptContext::default(),
             )
             .unwrap(),
             Some(vec![7, 8, 9])
@@ -1045,7 +992,6 @@ mod tests {
             serial(42),
             b"challenge",
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
@@ -1068,7 +1014,6 @@ mod tests {
             serial(42),
             b"challenge",
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
 
@@ -1095,7 +1040,6 @@ mod tests {
             serial(42),
             b"challenge",
             &provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(outcome, CardOperationOutcome::NotFound);
@@ -1110,7 +1054,6 @@ mod tests {
             serial(42),
             b"challenge",
             &cancel_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(cancel_outcome, CardOperationOutcome::UserCancelled);
@@ -1134,7 +1077,6 @@ mod tests {
             serial(42),
             &peer_point,
             &never_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1157,7 +1099,6 @@ mod tests {
             serial(42),
             &peer_point,
             &once_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1184,7 +1125,6 @@ mod tests {
             serial(42),
             &peer_point,
             &cached_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(cached_provider.pinentry().prompts(), 1);
@@ -1199,7 +1139,6 @@ mod tests {
             serial(42),
             &peer_point,
             &cached_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(res, CardOperationOutcome::Completed(expected_secret));
@@ -1226,7 +1165,6 @@ mod tests {
             serial(42),
             &peer_point,
             &retry_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1248,7 +1186,6 @@ mod tests {
             serial(42),
             &peer_point,
             &wrong_provider,
-            &PromptContext::default(),
         )
         .unwrap_err();
         assert!(matches!(wrong_err, crate::Error::Transport(_)));
@@ -1264,7 +1201,6 @@ mod tests {
             serial(42),
             &peer_point,
             &cancel_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(res, CardOperationOutcome::UserCancelled);
@@ -1303,7 +1239,6 @@ mod tests {
                 serial(42),
                 &peer_point,
                 &provider,
-                &PromptContext::default(),
             )
             .unwrap();
             assert_eq!(res, CardOperationOutcome::NotFound);
@@ -1320,7 +1255,6 @@ mod tests {
             serial(42),
             &peer_point,
             &mismatch_provider,
-            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(res, CardOperationOutcome::NotFound);
@@ -1431,7 +1365,6 @@ mod tests {
                     Some(PinPolicy::Once),
                     serial(1234),
                     &provider,
-                    &PromptContext::default(),
                 )
                 .unwrap(),
                 Some(vec![1])
@@ -1451,7 +1384,6 @@ mod tests {
                         policy,
                         serial(1234),
                         &provider,
-                        &PromptContext::default(),
                     )
                     .unwrap(),
                     Some(expected)
@@ -1478,7 +1410,6 @@ mod tests {
                     Some(PinPolicy::Once),
                     serial(1234),
                     &provider,
-                    &PromptContext::default(),
                 )
                 .unwrap(),
                 Some(vec![1])
@@ -1495,7 +1426,6 @@ mod tests {
                         policy,
                         serial(1234),
                         &provider,
-                        &PromptContext::default(),
                     )
                     .unwrap(),
                     Some(expected)
@@ -1526,7 +1456,6 @@ mod tests {
                 Some(PinPolicy::Default),
                 serial(1234),
                 &provider_default,
-                &PromptContext::default(),
             )
             .unwrap(),
             Some(vec![9])
@@ -1546,7 +1475,6 @@ mod tests {
                 None,
                 serial(1234),
                 &provider_none_no_pin,
-                &PromptContext::default(),
             )
             .unwrap(),
             Some(vec![10])
@@ -1565,7 +1493,6 @@ mod tests {
                 None,
                 serial(1234),
                 &provider_none_custom_pin,
-                &PromptContext::default(),
             )
             .unwrap(),
             Some(vec![11])

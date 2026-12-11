@@ -6,7 +6,6 @@ use smith_core::{
     Error,
     assuan::{GPG_ERR_CANCELED, GPG_ERR_INV_DATA, GPG_ERR_NO_SECKEY},
     card::CardOperationOutcome,
-    pinentry::PromptContext,
 };
 
 use super::{
@@ -98,10 +97,8 @@ where
         "resolved key for PKSIGN"
     );
 
-    let prompt = state.prompt_context();
-
     let (attrs, outcome) = match execute_sign(
-        &ctx.card, ctx, keygrip, &cached, from_cache, hash_algo, &digest, &prompt,
+        &ctx.card, ctx, keygrip, &cached, from_cache, hash_algo, &digest,
     )
     .await
     {
@@ -151,7 +148,6 @@ async fn respond_pksign_outcome<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn execute_sign<C: GpgCardBackend>(
     card: &C,
     ctx: &ServerContext<C>,
@@ -160,14 +156,11 @@ async fn execute_sign<C: GpgCardBackend>(
     from_cache: bool,
     hash_algo: Option<GpgHashAlgo>,
     digest: &[u8],
-    prompt: &PromptContext,
 ) -> Result<(AlgorithmAttributes, CardOperationOutcome<Vec<u8>>), (u32, String)> {
     let prepared = prepare_sign_input(cached.attrs, hash_algo, digest)?;
     let expected_serial = cached.serial;
 
-    let first_attempt = card
-        .sign_raw(cached.slot, expected_serial, &prepared, prompt)
-        .await;
+    let first_attempt = card.sign_raw(cached.slot, expected_serial, &prepared).await;
 
     let should_rescan = from_cache
         && (matches!(&first_attempt, Ok(CardOperationOutcome::NotFound))
@@ -189,7 +182,7 @@ async fn execute_sign<C: GpgCardBackend>(
 
     let fresh_prepared = prepare_sign_input(fresh.attrs, hash_algo, digest)?;
     let outcome = card
-        .sign_raw(fresh.slot, fresh.serial, &fresh_prepared, prompt)
+        .sign_raw(fresh.slot, fresh.serial, &fresh_prepared)
         .await
         .map_err(|err| map_card_error(&err))?;
     Ok((fresh.attrs, outcome))

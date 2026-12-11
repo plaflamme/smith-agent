@@ -3,9 +3,7 @@ use std::str::FromStr;
 use tokio::io::AsyncWrite;
 use tracing::trace;
 
-use smith_core::assuan::{
-    GPG_ERR_INV_DATA, GPG_ERR_NO_DATA, GPG_ERR_NOT_IMPLEMENTED, percent_decode,
-};
+use smith_core::assuan::{GPG_ERR_INV_DATA, GPG_ERR_NO_DATA, GPG_ERR_NOT_IMPLEMENTED};
 
 use super::{
     ConnectionState, GpgHashAlgo, ServerContext,
@@ -15,7 +13,6 @@ use crate::keygrip::Keygrip;
 
 pub(super) async fn handle_option<W: AsyncWrite + Unpin>(
     args: &str,
-    state: &mut ConnectionState,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
     let args = args.trim();
@@ -24,31 +21,12 @@ pub(super) async fn handle_option<W: AsyncWrite + Unpin>(
         return Ok(());
     }
 
-    let (name, value) = if let Some((n, v)) = args.split_once('=') {
-        (n.trim(), v.trim())
-    } else if let Some((n, v)) = args.split_once(char::is_whitespace) {
-        (n.trim(), v.trim())
-    } else {
-        (args, "")
-    };
+    let name = args
+        .split_once('=')
+        .or_else(|| args.split_once(char::is_whitespace))
+        .map_or(args, |(n, _)| n.trim());
 
-    let opt_name = name.to_ascii_lowercase();
-    let opt_val = (!value.is_empty()).then(|| value.to_owned());
-    let field = match opt_name.as_str() {
-        "ttyname" => &mut state.pinentry_env.ttyname,
-        "ttytype" => &mut state.pinentry_env.ttytype,
-        "display" => &mut state.pinentry_env.display,
-        "xauthority" => &mut state.pinentry_env.xauthority,
-        "lc-ctype" => &mut state.pinentry_env.lc_ctype,
-        "lc-messages" => &mut state.pinentry_env.lc_messages,
-        _ => {
-            trace!(option = %name, "ignoring unrecognized Assuan OPTION");
-            return write_line(writer, "OK").await;
-        }
-    };
-    trace!(option = %opt_name, value = ?opt_val, "set Assuan OPTION");
-    *field = opt_val;
-
+    trace!(option = %name, "ignoring GPG Assuan OPTION");
     write_line(writer, "OK").await
 }
 
@@ -102,28 +80,9 @@ pub(super) async fn handle_getinfo<W: AsyncWrite + Unpin, C>(
 }
 
 pub(super) async fn handle_setkeydesc<W: AsyncWrite + Unpin>(
-    args: &str,
-    state: &mut ConnectionState,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
-    let encoded = args.trim();
-    if encoded.is_empty() {
-        state.key_desc = None;
-        return write_line(writer, "OK").await;
-    }
-
-    // In gpg-agent SETKEYDESC, '+' encodes a space before %XX decoding.
-    let plus_decoded = encoded.replace('+', " ");
-    let mut bytes = Vec::with_capacity(plus_decoded.len());
-    if let Err(msg) = percent_decode(&plus_decoded, &mut bytes) {
-        return send_err(writer, GPG_ERR_INV_DATA, msg).await;
-    }
-
-    state.key_desc = Some(String::from_utf8_lossy(&bytes).into_owned());
-    trace!(
-        len = state.key_desc.as_ref().map_or(0, String::len),
-        "set GPG key description"
-    );
+    trace!("ignoring GPG Assuan SETKEYDESC");
     write_line(writer, "OK").await
 }
 

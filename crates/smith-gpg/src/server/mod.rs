@@ -17,7 +17,7 @@ use smith_core::{
     assuan::{GPG_ERR_INV_DATA, GPG_ERR_UNKNOWN_COMMAND},
     card::OpenPgpCard,
     idle::ActivityListener,
-    pinentry::{PinProvider, PinentryEnv, PromptContext},
+    pinentry::PinProvider,
 };
 
 use crate::{
@@ -199,29 +199,12 @@ impl GpgHashAlgo {
 pub(super) struct ConnectionState {
     pub(super) selected_key: Option<Keygrip>,
     pub(super) hash: Option<(GpgHashAlgo, Vec<u8>)>,
-    pub(super) key_desc: Option<String>,
-    pub(super) pinentry_env: PinentryEnv,
 }
 
 impl ConnectionState {
     fn reset(&mut self) {
         self.selected_key = None;
         self.hash = None;
-        self.key_desc = None;
-    }
-
-    pub(super) fn prompt_context(&self) -> PromptContext {
-        let env = &self.pinentry_env;
-        let has_env = env.ttyname.is_some()
-            || env.ttytype.is_some()
-            || env.display.is_some()
-            || env.xauthority.is_some()
-            || env.lc_ctype.is_some()
-            || env.lc_messages.is_some();
-        PromptContext {
-            description: self.key_desc.clone(),
-            env: has_env.then(|| env.clone()),
-        }
     }
 }
 
@@ -325,13 +308,13 @@ where
             return Ok(false);
         }
         "OPTION" => {
-            session::handle_option(args, state, writer).await?;
+            session::handle_option(args, writer).await?;
         }
         "GETINFO" => {
             session::handle_getinfo(args, ctx, writer).await?;
         }
         "SETKEYDESC" => {
-            session::handle_setkeydesc(args, state, writer).await?;
+            session::handle_setkeydesc(writer).await?;
         }
         "CLEAR_PASSPHRASE" | "RELOADAGENT" => {
             debug!(command = %cmd, "clearing GPG agent caches and disconnecting card");

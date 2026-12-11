@@ -17,7 +17,7 @@ use crate::{
             serve_in_transaction,
         },
     },
-    pinentry::{PinProvider, PromptContext},
+    pinentry::PinProvider,
 };
 
 use ops::{
@@ -99,19 +99,16 @@ enum OpenPgpRequest {
         slot: KeyCrt,
         expected_serial: Serial,
         data: Vec<u8>,
-        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
     DecryptRsa {
         expected_serial: Serial,
         cryptogram: Vec<u8>,
-        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
     DecryptEcdh {
         expected_serial: Serial,
         ephemeral_point: Vec<u8>,
-        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
 }
@@ -154,7 +151,6 @@ fn execute_openpgp_request(
             slot,
             expected_serial,
             data,
-            prompt,
             reply,
         } => {
             let result = sign_raw_in_session(
@@ -165,7 +161,6 @@ fn execute_openpgp_request(
                 status.pw1_valid_multiple,
                 &data,
                 pin_provider,
-                &prompt,
             )
             .map(|outcome| (status.full_serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -173,7 +168,6 @@ fn execute_openpgp_request(
         OpenPgpRequest::DecryptRsa {
             expected_serial,
             cryptogram,
-            prompt,
             reply,
         } => {
             let result = decrypt_rsa_in_session(
@@ -182,7 +176,6 @@ fn execute_openpgp_request(
                 expected_serial,
                 &cryptogram,
                 pin_provider,
-                &prompt,
             )
             .map(|outcome| (status.full_serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -190,7 +183,6 @@ fn execute_openpgp_request(
         OpenPgpRequest::DecryptEcdh {
             expected_serial,
             ephemeral_point,
-            prompt,
             reply,
         } => {
             let result = decrypt_ecdh_in_session(
@@ -199,7 +191,6 @@ fn execute_openpgp_request(
                 expected_serial,
                 &ephemeral_point,
                 pin_provider,
-                &prompt,
             )
             .map(|outcome| (status.full_serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -454,14 +445,12 @@ impl OpenPgpCard {
         slot: KeyCrt,
         expected_serial: Serial,
         data: &[u8],
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| OpenPgpRequest::SignRaw {
                 slot,
                 expected_serial: expected,
                 data: data.to_vec(),
-                prompt: Box::new(prompt.clone()),
                 reply,
             })
             .await
@@ -476,14 +465,12 @@ impl OpenPgpCard {
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| {
                 OpenPgpRequest::DecryptRsa {
                     expected_serial: expected,
                     cryptogram: cryptogram.to_vec(),
-                    prompt: Box::new(prompt.clone()),
                     reply,
                 }
             })
@@ -499,14 +486,12 @@ impl OpenPgpCard {
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| {
                 OpenPgpRequest::DecryptEcdh {
                     expected_serial: expected,
                     ephemeral_point: ephemeral_point.to_vec(),
-                    prompt: Box::new(prompt.clone()),
                     reply,
                 }
             })
@@ -521,7 +506,6 @@ mod tests {
         ops::{OpenPgpOps, OpenPgpSlotSession},
         session::BoxedOpenPgpSession,
     };
-    use crate::pinentry::PromptContext;
     use crate::{
         card::{
             Serial,
@@ -859,12 +843,7 @@ mod tests {
             .unwrap();
 
         let sig = card
-            .sign_raw(
-                KeyCrt::Auth,
-                serial(0x2002),
-                b"msg",
-                &PromptContext::default(),
-            )
+            .sign_raw(KeyCrt::Auth, serial(0x2002), b"msg")
             .await
             .unwrap();
         assert_eq!(sig, CardOperationOutcome::Completed(vec![0xBB; 64]));
@@ -880,7 +859,7 @@ mod tests {
         ]);
 
         let dec = card
-            .decrypt_ecdh(serial(0x2002), &[0x40; 32], &PromptContext::default())
+            .decrypt_ecdh(serial(0x2002), &[0x40; 32])
             .await
             .unwrap();
         assert_eq!(dec, CardOperationOutcome::Completed(vec![0x2B; 32]));
@@ -924,12 +903,7 @@ mod tests {
         opener.set_readers(vec![("Yubico YubiKey CCID 01 00".to_owned(), entry_a)]);
 
         let outcome = card
-            .sign_raw(
-                KeyCrt::Auth,
-                serial(0x2002),
-                b"msg",
-                &PromptContext::default(),
-            )
+            .sign_raw(KeyCrt::Auth, serial(0x2002), b"msg")
             .await
             .unwrap();
         assert_eq!(outcome, CardOperationOutcome::NotFound);
@@ -965,21 +939,11 @@ mod tests {
 
         // Signing on both cards reuses their already-open persistent sessions.
         let sig_a = card
-            .sign_raw(
-                KeyCrt::Auth,
-                serial(0x1001),
-                b"msg-a",
-                &PromptContext::default(),
-            )
+            .sign_raw(KeyCrt::Auth, serial(0x1001), b"msg-a")
             .await
             .unwrap();
         let sig_b = card
-            .sign_raw(
-                KeyCrt::Auth,
-                serial(0x2002),
-                b"msg-b",
-                &PromptContext::default(),
-            )
+            .sign_raw(KeyCrt::Auth, serial(0x2002), b"msg-b")
             .await
             .unwrap();
         assert_eq!(sig_a, CardOperationOutcome::Completed(vec![0xAA; 64]));
@@ -1028,12 +992,7 @@ mod tests {
 
         // Targeting non-pinned serial 0x1001 returns NotFound without touching pinentry.
         let mismatch = card
-            .sign_raw(
-                KeyCrt::Auth,
-                serial(0x1001),
-                b"msg",
-                &PromptContext::default(),
-            )
+            .sign_raw(KeyCrt::Auth, serial(0x1001), b"msg")
             .await
             .unwrap();
         assert_eq!(mismatch, CardOperationOutcome::NotFound);
@@ -1046,7 +1005,7 @@ mod tests {
             ("Yubico YubiKey CCID 02 00".to_owned(), entry_b),
         ]);
         let dec = card
-            .decrypt_ecdh(serial(0x2002), &[0x40; 32], &PromptContext::default())
+            .decrypt_ecdh(serial(0x2002), &[0x40; 32])
             .await
             .unwrap();
         assert_eq!(dec, CardOperationOutcome::Completed(vec![0x2B; 32]));
@@ -1063,12 +1022,7 @@ mod tests {
         assert!(card.list_keys(&[KeyCrt::Auth]).await.unwrap().is_empty());
         assert!(card.card_status().await.is_err());
         let missing = card
-            .sign_raw(
-                KeyCrt::Auth,
-                serial(0x2002),
-                b"msg2",
-                &PromptContext::default(),
-            )
+            .sign_raw(KeyCrt::Auth, serial(0x2002), b"msg2")
             .await
             .unwrap();
         assert_eq!(missing, CardOperationOutcome::NotFound);

@@ -180,7 +180,6 @@ mod tests {
     use smith_core::{
         BoxFuture,
         card::{PivCertificateInfo, PivSlot, Serial},
-        pinentry::PromptContext,
         secrecy::SecretSlice,
     };
     use zeroize::Zeroizing;
@@ -215,7 +214,6 @@ mod tests {
             _serial: Serial,
             _slot: PivSlot,
             _peer_public_key: &[u8],
-            _prompt: &PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
         {
             Box::pin(async { Ok(CardOperationOutcome::NotFound) })
@@ -236,7 +234,6 @@ mod tests {
             _slot: PivSlot,
             _peer_public_key: &[u8],
             _sealing_key_object_tag: Option<[u8; 3]>,
-            _prompt: &PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             Box::pin(async { Ok(CardOperationOutcome::NotFound) })

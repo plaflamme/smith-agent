@@ -14,7 +14,6 @@ use smith_core::{
         CardOperationOutcome, PivCard, PivCertificateInfo, PivKeyAlg as KeyAlg, PivPinPolicy,
         PivSlot as Slot, Serial,
     },
-    pinentry::PromptContext,
     secrecy::{SecretBox, SecretSlice},
 };
 use zeroize::Zeroizing;
@@ -101,7 +100,6 @@ pub(crate) trait AgePivBackend: Send + Sync {
         serial: Serial,
         slot: Slot,
         peer_public_key: &[u8],
-        prompt: &PromptContext,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>;
 
     /// Read a non-PIN-protected PIV data object (e.g. `0x5FA100 | slot`) from the card
@@ -125,7 +123,6 @@ pub(crate) trait AgePivBackend: Send + Sync {
         slot: Slot,
         peer_public_key: &[u8],
         sealing_key_object_tag: Option<[u8; 3]>,
-        prompt: &PromptContext,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>;
 
     /// Tear down any cached card sessions when idle.
@@ -163,12 +160,9 @@ impl SyncAgePivBackend {
         serial: Serial,
         slot: Slot,
         peer_public_key: &[u8],
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error> {
-        self.rt.block_on(
-            self.backend
-                .key_agree(serial, slot, peer_public_key, prompt),
-        )
+        self.rt
+            .block_on(self.backend.key_agree(serial, slot, peer_public_key))
     }
 
     pub(crate) fn read_data_object(
@@ -185,14 +179,12 @@ impl SyncAgePivBackend {
         slot: Slot,
         peer_public_key: &[u8],
         sealing_key_object_tag: Option<[u8; 3]>,
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error> {
         self.rt.block_on(self.backend.hybrid_key_agree(
             serial,
             slot,
             peer_public_key,
             sealing_key_object_tag,
-            prompt,
         ))
     }
 }
@@ -217,13 +209,11 @@ impl AgePivBackend for PivCard {
         serial: Serial,
         slot: Slot,
         peer_public_key: &[u8],
-        prompt: &PromptContext,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>> {
         let peer_public_key = peer_public_key.to_vec();
-        let prompt = prompt.clone();
         Box::pin(async move {
             match self
-                .key_agree(slot, KeyAlg::EccP256, serial, &peer_public_key, &prompt)
+                .key_agree(slot, KeyAlg::EccP256, serial, &peer_public_key)
                 .await?
             {
                 CardOperationOutcome::Completed(dh) => {
@@ -263,7 +253,6 @@ impl AgePivBackend for PivCard {
         _slot: Slot,
         _peer_public_key: &[u8],
         _sealing_key_object_tag: Option<[u8; 3]>,
-        _prompt: &PromptContext,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>> {
         // Wired to PivCard::hybrid_key_agree in smith-agent-lee.1 once keyroost-transport exposes it.
         Box::pin(async {

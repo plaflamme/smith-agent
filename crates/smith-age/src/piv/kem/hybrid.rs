@@ -96,14 +96,12 @@ impl<'a> KemTrait for PivMlKem768P256<'a> {
         // 2. Atomically execute P-256 ECDH key_agree and (if sealed) read the sealing key object.
         let enc_bytes = encapped_key.to_bytes();
         let (ct_pq_slice, ct_t_bytes) = enc_bytes.as_slice().split_at(CT_PQ_LEN);
-        let prompt = sk_recip.prompt();
         let sealing_key_tag = is_sealed.then_some(SEALING_KEY_OBJECT_TAG);
         let hybrid_out = match sk_recip.backend.hybrid_key_agree(
             sk_recip.serial,
             sk_recip.slot,
             ct_t_bytes,
             sealing_key_tag,
-            &prompt,
         ) {
             Ok(CardOperationOutcome::Completed(out)) => out,
             Ok(CardOperationOutcome::UserCancelled) => {
@@ -256,7 +254,6 @@ mod tests {
             _serial: Serial,
             _slot: Slot,
             _peer_public_key: &[u8],
-            _prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error>>
         {
             Box::pin(async { Ok(CardOperationOutcome::NotFound) })
@@ -279,7 +276,6 @@ mod tests {
             _slot: Slot,
             peer_public_key: &[u8],
             sealing_key_object_tag: Option<[u8; 3]>,
-            _prompt: &smith_core::pinentry::PromptContext,
         ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             self.calls.fetch_add(1, Ordering::SeqCst);

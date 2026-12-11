@@ -23,7 +23,7 @@ use crate::{
             serve_in_transaction,
         },
     },
-    pinentry::{PinProvider, PromptContext},
+    pinentry::PinProvider,
 };
 
 use ops::{
@@ -79,7 +79,6 @@ enum PivRequest {
         key_alg: KeyAlg,
         expected_serial: Serial,
         prepared: Vec<u8>,
-        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
     KeyAgree {
@@ -87,7 +86,6 @@ enum PivRequest {
         key_alg: KeyAlg,
         expected_serial: Serial,
         peer_public_key: Vec<u8>,
-        prompt: Box<PromptContext>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
     },
 }
@@ -154,7 +152,6 @@ fn execute_piv_request(
             key_alg,
             expected_serial,
             prepared,
-            prompt,
             reply,
         } => {
             let result = sign_raw_in_session(
@@ -165,7 +162,6 @@ fn execute_piv_request(
                 expected_serial,
                 &prepared,
                 config.pin_provider.as_ref(),
-                &prompt,
             )
             .map(|outcome| (*serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -175,7 +171,6 @@ fn execute_piv_request(
             key_alg,
             expected_serial,
             peer_public_key,
-            prompt,
             reply,
         } => {
             let result = key_agree_in_session(
@@ -186,7 +181,6 @@ fn execute_piv_request(
                 expected_serial,
                 &peer_public_key,
                 config.pin_provider.as_ref(),
-                &prompt,
             )
             .map(|outcome| (*serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -464,7 +458,6 @@ impl PivCard {
         key_alg: KeyAlg,
         expected_serial: Serial,
         prepared: &[u8],
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| PivRequest::SignRaw {
@@ -472,7 +465,6 @@ impl PivCard {
                 key_alg,
                 expected_serial: expected,
                 prepared: prepared.to_vec(),
-                prompt: Box::new(prompt.clone()),
                 reply,
             })
             .await
@@ -490,7 +482,6 @@ impl PivCard {
         key_alg: KeyAlg,
         expected_serial: Serial,
         peer_public_key: &[u8],
-        prompt: &PromptContext,
     ) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| PivRequest::KeyAgree {
@@ -498,7 +489,6 @@ impl PivCard {
                 key_alg,
                 expected_serial: expected,
                 peer_public_key: peer_public_key.to_vec(),
-                prompt: Box::new(prompt.clone()),
                 reply,
             })
             .await
@@ -511,7 +501,6 @@ mod tests {
         CardOperationOutcome, PivCard, default_slots,
         ops::{PivSigner, PivSlotSession},
     };
-    use crate::pinentry::PromptContext;
     use crate::{
         ConnectionMode,
         card::{
@@ -862,13 +851,7 @@ mod tests {
 
         // Sign targeting 2002 goes directly to 01 00.
         let outcome = card
-            .sign_raw(
-                Slot::Authentication,
-                KeyAlg::Ed25519,
-                serial(2002),
-                b"msg1",
-                &PromptContext::default(),
-            )
+            .sign_raw(Slot::Authentication, KeyAlg::Ed25519, serial(2002), b"msg1")
             .await
             .unwrap();
         assert_eq!(outcome, CardOperationOutcome::Completed(vec![0xBB; 64]));
@@ -884,13 +867,7 @@ mod tests {
         ]);
 
         let outcome = card
-            .sign_raw(
-                Slot::Authentication,
-                KeyAlg::Ed25519,
-                serial(2002),
-                b"msg2",
-                &PromptContext::default(),
-            )
+            .sign_raw(Slot::Authentication, KeyAlg::Ed25519, serial(2002), b"msg2")
             .await
             .unwrap();
         assert_eq!(outcome, CardOperationOutcome::Completed(vec![0xBB; 64]));
@@ -936,13 +913,7 @@ mod tests {
         opener.set_readers(vec![("Yubico YubiKey CCID 01 00".to_owned(), entry_a)]);
 
         let outcome = card
-            .sign_raw(
-                Slot::Authentication,
-                KeyAlg::Ed25519,
-                serial(2002),
-                b"msg",
-                &PromptContext::default(),
-            )
+            .sign_raw(Slot::Authentication, KeyAlg::Ed25519, serial(2002), b"msg")
             .await
             .unwrap();
         assert_eq!(outcome, CardOperationOutcome::NotFound);
@@ -985,7 +956,6 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(1001),
                 b"msg-a",
-                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -995,7 +965,6 @@ mod tests {
                 KeyAlg::Ed25519,
                 serial(2002),
                 b"msg-b",
-                &PromptContext::default(),
             )
             .await
             .unwrap();
@@ -1040,13 +1009,7 @@ mod tests {
 
         // Explicitly targeting non-pinned serial 1001 returns NotFound without touching pinentry.
         let mismatch = card
-            .sign_raw(
-                Slot::Authentication,
-                KeyAlg::Ed25519,
-                serial(1001),
-                b"msg",
-                &PromptContext::default(),
-            )
+            .sign_raw(Slot::Authentication, KeyAlg::Ed25519, serial(1001), b"msg")
             .await
             .unwrap();
         assert_eq!(mismatch, CardOperationOutcome::NotFound);
@@ -1059,13 +1022,7 @@ mod tests {
             ("Yubico YubiKey CCID 02 00".to_owned(), entry_b),
         ]);
         let signed = card
-            .sign_raw(
-                Slot::Authentication,
-                KeyAlg::Ed25519,
-                serial(2002),
-                b"msg",
-                &PromptContext::default(),
-            )
+            .sign_raw(Slot::Authentication, KeyAlg::Ed25519, serial(2002), b"msg")
             .await
             .unwrap();
         assert_eq!(signed, CardOperationOutcome::Completed(vec![0xBB; 64]));
@@ -1081,13 +1038,7 @@ mod tests {
         let verifies_before = opener.verify_calls().len();
         assert!(card.list_keys().await.unwrap().is_empty());
         let missing = card
-            .sign_raw(
-                Slot::Authentication,
-                KeyAlg::Ed25519,
-                serial(2002),
-                b"msg2",
-                &PromptContext::default(),
-            )
+            .sign_raw(Slot::Authentication, KeyAlg::Ed25519, serial(2002), b"msg2")
             .await
             .unwrap();
         assert_eq!(missing, CardOperationOutcome::NotFound);
@@ -1176,7 +1127,6 @@ mod tests {
                 KeyAlg::EccP256,
                 serial(2002),
                 &[0x04; 65],
-                &PromptContext::default(),
             )
             .await
             .unwrap();

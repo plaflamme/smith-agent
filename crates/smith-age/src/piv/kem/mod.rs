@@ -6,10 +6,7 @@ mod p256;
 use std::{cell::Cell, rc::Rc};
 
 use hpke::{Deserializable, HpkeError, Serializable, kem::Kem as KemTrait};
-use smith_core::{
-    card::{PivSlot as Slot, Serial},
-    pinentry::PromptContext,
-};
+use smith_core::card::{PivSlot as Slot, Serial};
 use subtle::ConstantTimeEq;
 
 use crate::{error::AgeError, stub::Stub};
@@ -27,7 +24,6 @@ pub(crate) struct PivKemPrivateKey<'a, K: KemTrait, Extra = ()> {
     pub(super) backend: &'a SyncAgePivBackend,
     pub(super) serial: Serial,
     pub(super) slot: Slot,
-    prompt_description: String,
     pub(super) pk_recip: &'a K::PublicKey,
     pub(super) extra: Extra,
     // Smuggles the actual error because we cannot pass it through HpkeError
@@ -47,19 +43,9 @@ impl<'a, K: KemTrait, Extra> PivKemPrivateKey<'a, K, Extra> {
             backend,
             serial: stub.serial,
             slot: stub.slot,
-            prompt_description: stub.pin_prompt_description(),
             pk_recip,
             extra,
             error: Rc::new(Cell::new(None)),
-        }
-    }
-
-    /// Build the [`PromptContext`] for PIN entry prompts.
-    #[must_use]
-    pub(super) fn prompt(&self) -> PromptContext {
-        PromptContext {
-            description: Some(self.prompt_description.clone()),
-            env: None,
         }
     }
 
@@ -82,7 +68,6 @@ impl<K: KemTrait, Extra: Clone> Clone for PivKemPrivateKey<'_, K, Extra> {
             backend: self.backend,
             serial: self.serial,
             slot: self.slot,
-            prompt_description: self.prompt_description.clone(),
             pk_recip: self.pk_recip,
             extra: self.extra.clone(),
             error: Rc::clone(&self.error),
