@@ -6,8 +6,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream, unix::SocketAddr};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
+
+/// Default maximum number of concurrent client connections accepted by a single
+/// [`ActivityListener`].
+pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 #[derive(Clone, Debug, Default)]
 pub struct IdleTracker {
@@ -32,29 +36,59 @@ impl IdleTracker {
 }
 
 /// A [`UnixListener`] wrapper that records activity on an [`IdleTracker`] whenever a
-/// connection is accepted or non-empty data is read from or written to it.
+/// connection is accepted or non-empty data is read from or written to it, and bounds
+/// the number of concurrently active connections.
 #[derive(Debug)]
 pub struct ActivityListener {
     listener: UnixListener,
     tracker: IdleTracker,
+    conn_limit: Arc<Semaphore>,
 }
 
 impl ActivityListener {
-    /// Wrap `listener` so accepted connections report I/O activity to `tracker`.
+    /// Wrap `listener` so accepted connections report I/O activity to `tracker`,
+    /// capped at [`DEFAULT_MAX_CONNECTIONS`] concurrent active connections.
     #[must_use]
-    pub const fn new(listener: UnixListener, tracker: IdleTracker) -> Self {
-        Self { listener, tracker }
+    pub fn new(listener: UnixListener, tracker: IdleTracker) -> Self {
+        Self::with_max_connections(listener, tracker, DEFAULT_MAX_CONNECTIONS)
     }
 
-    /// Accept a new Unix-domain connection and record activity.
+    /// Wrap `listener` with a custom maximum number of concurrent active connections
+    /// (clamped to at least 1).
+    #[must_use]
+    pub fn with_max_connections(
+        listener: UnixListener,
+        tracker: IdleTracker,
+        max_connections: usize,
+    ) -> Self {
+        Self {
+            listener,
+            tracker,
+            conn_limit: Arc::new(Semaphore::new(max_connections.max(1))),
+        }
+    }
+
+    /// Accept a new Unix-domain connection and record activity, waiting if the
+    /// concurrent connection limit has been reached until an existing stream drops.
     ///
     /// # Errors
     ///
     /// Returns any I/O error raised by [`UnixListener::accept`].
     pub async fn accept(&self) -> io::Result<(ActivityStream, SocketAddr)> {
+        let permit = Arc::clone(&self.conn_limit)
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::other("connection limiter closed"))?;
         let (stream, addr) = self.listener.accept().await?;
         self.tracker.record_activity();
-        Ok((ActivityStream::new(stream, self.tracker.clone()), addr))
+        Ok((
+            ActivityStream {
+                stream,
+                tracker: self.tracker.clone(),
+                permit: Some(permit),
+            },
+            addr,
+        ))
     }
 }
 
@@ -63,13 +97,18 @@ impl ActivityListener {
 pub struct ActivityStream {
     stream: UnixStream,
     tracker: IdleTracker,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl ActivityStream {
     /// Wrap `stream` so non-empty reads and writes report activity to `tracker`.
     #[must_use]
     pub const fn new(stream: UnixStream, tracker: IdleTracker) -> Self {
-        Self { stream, tracker }
+        Self {
+            stream,
+            tracker,
+            permit: None,
+        }
     }
 
     /// Convert into a blocking [`StdActivityStream`] that continues recording activity.
@@ -81,6 +120,7 @@ impl ActivityStream {
         Ok(StdActivityStream {
             stream: self.stream.into_std()?,
             tracker: self.tracker,
+            _permit: self.permit,
         })
     }
 }
@@ -91,6 +131,7 @@ impl ActivityStream {
 pub struct StdActivityStream {
     stream: std::os::unix::net::UnixStream,
     tracker: IdleTracker,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl StdActivityStream {
@@ -380,5 +421,51 @@ mod tests {
                 .is_err(),
             "EOF should not record activity"
         );
+    }
+
+    #[tokio::test]
+    async fn activity_listener_caps_concurrent_connections_until_drop() {
+        use super::ActivityListener;
+        use tokio::net::{UnixListener, UnixStream};
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "smith-core-conn-cap-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let raw_listener = UnixListener::bind(&sock_path).unwrap();
+        let listener = ActivityListener::with_max_connections(raw_listener, IdleTracker::new(), 2);
+
+        let _c1 = UnixStream::connect(&sock_path).await.unwrap();
+        let (s1, _) = listener.accept().await.unwrap();
+
+        let _c2 = UnixStream::connect(&sock_path).await.unwrap();
+        let (s2, _) = listener.accept().await.unwrap();
+        // Converting to StdActivityStream must retain the connection permit.
+        let s2_std = s2.into_std().unwrap();
+
+        let _c3 = UnixStream::connect(&sock_path).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err(),
+            "accept must block while max_connections permits are held"
+        );
+
+        // Dropping an active stream frees a permit so the queued connection is accepted.
+        drop(s2_std);
+        let (s3, _) = tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .expect("accept should unblock after a connection drops")
+            .unwrap();
+
+        drop(s1);
+        drop(s3);
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

@@ -1013,3 +1013,63 @@ async fn option_and_setkeydesc_are_noops_and_prompts_are_agent_controlled() {
     client.command("BYE").await;
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn inquire_data_enforces_max_payload_limit() {
+    use super::io::{InquireOutcome, MAX_INQUIRE_BYTES, inquire_data};
+    use tokio::io::BufReader;
+
+    // 1. Payload of exactly MAX_INQUIRE_BYTES succeeds.
+    let chunk_size = 512;
+    let mut input = Vec::new();
+    let mut remaining = MAX_INQUIRE_BYTES;
+    while remaining > 0 {
+        let len = remaining.min(chunk_size);
+        input.extend_from_slice(b"D ");
+        input.extend(std::iter::repeat_n(b'a', len));
+        input.push(b'\n');
+        remaining -= len;
+    }
+    input.extend_from_slice(b"END\n");
+
+    let mut reader = BufReader::new(input.as_slice());
+    let mut writer = Vec::new();
+    match inquire_data(&mut reader, &mut writer, "DATA")
+        .await
+        .unwrap()
+    {
+        InquireOutcome::Data(data) => assert_eq!(data.len(), MAX_INQUIRE_BYTES),
+        other => panic!(
+            "expected Data of exact max size, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+
+    // 2. Payload exceeding MAX_INQUIRE_BYTES by 1 byte returns GPG_ERR_INV_DATA immediately.
+    let mut oversized = Vec::new();
+    let mut remaining = MAX_INQUIRE_BYTES + 1;
+    while remaining > 0 {
+        let len = remaining.min(chunk_size);
+        oversized.extend_from_slice(b"D ");
+        oversized.extend(std::iter::repeat_n(b'b', len));
+        oversized.push(b'\n');
+        remaining -= len;
+    }
+    oversized.extend_from_slice(b"END\n");
+
+    let mut reader = BufReader::new(oversized.as_slice());
+    let mut writer = Vec::new();
+    match inquire_data(&mut reader, &mut writer, "DATA")
+        .await
+        .unwrap()
+    {
+        InquireOutcome::Error(code, msg) => {
+            assert_eq!(code, GPG_ERR_INV_DATA);
+            assert_eq!(msg, "INQUIRE data too large");
+        }
+        other => panic!(
+            "expected GPG_ERR_INV_DATA on oversized payload, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
