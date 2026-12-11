@@ -8,11 +8,11 @@ description = "SSH agent (ssh-agent) protocol frontend for smith-agent"
 ecdsa = "0.16"
 keyroost-openpgp = { workspace = true }
 keyroost-piv = { workspace = true }
-p256 = "0.13"
-p384 = "0.13"
+p256 = "0.14"
+p384 = "0.14"
 p521 = "0.13"
 sha2 = "0.11"
-signature = "2"
+signature = "3"
 smith-core = { path = "../smith-core" }
 ssh-agent-lib = "0.6"
 tokio = { version = "1", default-features = false, features = ["net", "rt"] }
