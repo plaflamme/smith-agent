@@ -82,6 +82,7 @@ name = "age-plugin-smith-agent"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "zeroize",
 ]
 
 [[package]]
@@ -2358,6 +2359,7 @@ dependencies = [
  "smith-core",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

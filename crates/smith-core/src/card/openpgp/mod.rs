@@ -5,6 +5,7 @@ use std::sync::{Arc, mpsc};
 
 use keyroost_openpgp::{AlgorithmAttributes, KeyCrt, PublicKey};
 use keyroost_transport::{OpenPgpSession, OpenPgpStatus, TransportError};
+use zeroize::Zeroizing;
 
 use crate::{
     ConnectionMode,
@@ -104,12 +105,12 @@ enum OpenPgpRequest {
     DecryptRsa {
         expected_serial: Serial,
         cryptogram: Vec<u8>,
-        reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
+        reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
     },
     DecryptEcdh {
         expected_serial: Serial,
         ephemeral_point: Vec<u8>,
-        reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
+        reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
     },
 }
 
@@ -122,9 +123,10 @@ impl WorkerRequest<crate::Error> for OpenPgpRequest {
             Self::ListKeys { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
-            Self::SignRaw { reply, .. }
-            | Self::DecryptRsa { reply, .. }
-            | Self::DecryptEcdh { reply, .. } => {
+            Self::SignRaw { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::DecryptRsa { reply, .. } | Self::DecryptEcdh { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
         }
@@ -465,7 +467,7 @@ impl OpenPgpCard {
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-    ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
+    ) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| {
                 OpenPgpRequest::DecryptRsa {
@@ -486,7 +488,7 @@ impl OpenPgpCard {
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-    ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
+    ) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| {
                 OpenPgpRequest::DecryptEcdh {
@@ -501,6 +503,8 @@ impl OpenPgpCard {
 
 #[cfg(test)]
 mod tests {
+    use zeroize::Zeroizing;
+
     use super::{
         CardOperationOutcome,
         ops::{OpenPgpOps, OpenPgpSlotSession},
@@ -862,7 +866,10 @@ mod tests {
             .decrypt_ecdh(serial(0x2002), &[0x40; 32])
             .await
             .unwrap();
-        assert_eq!(dec, CardOperationOutcome::Completed(vec![0x2B; 32]));
+        assert_eq!(
+            dec,
+            CardOperationOutcome::Completed(Zeroizing::new(vec![0x2B; 32]))
+        );
         assert_eq!(
             opener.decrypt_calls(),
             vec![("Yubico YubiKey CCID 02 00".to_owned(), serial(0x2002))]
@@ -1008,7 +1015,10 @@ mod tests {
             .decrypt_ecdh(serial(0x2002), &[0x40; 32])
             .await
             .unwrap();
-        assert_eq!(dec, CardOperationOutcome::Completed(vec![0x2B; 32]));
+        assert_eq!(
+            dec,
+            CardOperationOutcome::Completed(Zeroizing::new(vec![0x2B; 32]))
+        );
         assert_eq!(
             opener.decrypt_calls(),
             vec![("Yubico YubiKey CCID 02 00".to_owned(), serial(0x2002))]

@@ -1,5 +1,6 @@
 use keyroost_openpgp::{self as pgp, KeyCrt, PW1_OTHER, PW1_SIGN, PublicKey};
 use keyroost_transport::{OpenPgpSession, TransportError};
+use zeroize::Zeroizing;
 
 use crate::{
     card::{
@@ -272,13 +273,25 @@ pub(super) fn sign_raw_in_session(
     )
 }
 
+fn wrap_zeroizing_outcome(
+    outcome: CardOperationOutcome<Vec<u8>>,
+) -> CardOperationOutcome<Zeroizing<Vec<u8>>> {
+    match outcome {
+        CardOperationOutcome::Completed(bytes) => {
+            CardOperationOutcome::Completed(Zeroizing::new(bytes))
+        }
+        CardOperationOutcome::UserCancelled => CardOperationOutcome::UserCancelled,
+        CardOperationOutcome::NotFound => CardOperationOutcome::NotFound,
+    }
+}
+
 pub(super) fn decrypt_rsa_in_session(
     ops: &mut (impl OpenPgpOps + ?Sized),
     current_serial: Serial,
     expected_serial: Serial,
     cryptogram: &[u8],
     pin_provider: &dyn PinProvider,
-) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
+) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
     execute_checked(
         ops,
         PW1_OTHER,
@@ -292,6 +305,7 @@ pub(super) fn decrypt_rsa_in_session(
         },
         |s| s.decrypt(cryptogram),
     )
+    .map(wrap_zeroizing_outcome)
 }
 
 pub(super) fn decrypt_ecdh_in_session(
@@ -300,7 +314,7 @@ pub(super) fn decrypt_ecdh_in_session(
     expected_serial: Serial,
     ephemeral_point: &[u8],
     pin_provider: &dyn PinProvider,
-) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
+) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
     execute_checked(
         ops,
         PW1_OTHER,
@@ -314,10 +328,13 @@ pub(super) fn decrypt_ecdh_in_session(
         },
         |s| s.decrypt_ecdh(ephemeral_point),
     )
+    .map(wrap_zeroizing_outcome)
 }
 
 #[cfg(test)]
 mod tests {
+    use zeroize::Zeroizing;
+
     use super::{
         OpenPgpOps, OpenPgpSlotSession, decrypt_ecdh_in_session, decrypt_rsa_in_session,
         execute_with_pin, list_keys_in_session, sign_raw_in_session,
@@ -880,7 +897,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            CardOperationOutcome::Completed(b"recovered-session-key".to_vec())
+            CardOperationOutcome::Completed(Zeroizing::new(b"recovered-session-key".to_vec()))
         );
         assert_eq!(ops.rsa_decrypts, 2);
         assert_eq!(ops.ecdh_decrypts, 0);
@@ -950,7 +967,10 @@ mod tests {
             decrypt_ecdh_in_session(&mut ops, serial(77), serial(77), &[0x40; 33], &provider)
                 .unwrap();
 
-        assert_eq!(outcome, CardOperationOutcome::Completed(vec![0x55; 32]));
+        assert_eq!(
+            outcome,
+            CardOperationOutcome::Completed(Zeroizing::new(vec![0x55; 32]))
+        );
         assert_eq!(ops.ecdh_decrypts, 2);
         assert_eq!(ops.rsa_decrypts, 0);
         assert_eq!(ops.last_input, vec![0x40; 33]);
@@ -972,7 +992,10 @@ mod tests {
         let outcome2 =
             decrypt_ecdh_in_session(&mut ops2, serial(77), serial(77), &[0x41; 33], &provider)
                 .unwrap();
-        assert_eq!(outcome2, CardOperationOutcome::Completed(vec![0x66; 32]));
+        assert_eq!(
+            outcome2,
+            CardOperationOutcome::Completed(Zeroizing::new(vec![0x66; 32]))
+        );
         assert_eq!(provider.pinentry().prompts(), 1);
         assert_eq!(ops2.verified_refs, vec![PW1_OTHER]);
     }

@@ -6,12 +6,14 @@ pub mod cache;
 pub mod card;
 pub mod error;
 pub mod idle;
+pub mod io;
 pub mod pin_cache;
 pub mod pinentry;
 pub mod protocol;
 
 pub use cache::Cache;
 pub use error::Error;
+pub use io::ZeroizingBufReader;
 pub use pin_cache::PinCacheStrategy;
 pub use protocol::{AgentContext, BoxFuture, ProtocolAgent};
 pub use secrecy;

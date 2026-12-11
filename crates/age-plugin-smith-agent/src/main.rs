@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use clap::{Args, Parser, ValueEnum};
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum StateMachine {
@@ -146,13 +147,14 @@ where
 }
 
 fn copy_streaming<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
-    let mut buf = [0u8; 8192];
+    let mut buf = Zeroizing::new([0u8; 8192]);
     loop {
-        match reader.read(&mut buf) {
+        match reader.read(&mut *buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
-                writer.write_all(&buf[..n])?;
-                writer.flush()?;
+                let res = writer.write_all(&buf[..n]).and_then(|()| writer.flush());
+                buf[..n].zeroize();
+                res?;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),

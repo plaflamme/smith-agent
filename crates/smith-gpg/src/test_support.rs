@@ -9,6 +9,7 @@ use smith_core::{
     Error,
     card::{CardOperationOutcome, OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
 };
+use zeroize::Zeroizing;
 
 use crate::backend::GpgCardBackend;
 
@@ -25,8 +26,8 @@ struct MockCardState {
     list_calls: usize,
     disconnect_calls: usize,
     sign_responses: VecDeque<Result<CardOperationOutcome<Vec<u8>>, Error>>,
-    rsa_decrypt_responses: VecDeque<Result<CardOperationOutcome<Vec<u8>>, Error>>,
-    ecdh_decrypt_responses: VecDeque<Result<CardOperationOutcome<Vec<u8>>, Error>>,
+    rsa_decrypt_responses: VecDeque<Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>>,
+    ecdh_decrypt_responses: VecDeque<Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>>,
     sign_calls: Vec<MockCallRecord>,
     rsa_decrypt_calls: Vec<MockCallRecord>,
     ecdh_decrypt_calls: Vec<MockCallRecord>,
@@ -72,7 +73,7 @@ impl MockCard {
             .lock()
             .unwrap()
             .rsa_decrypt_responses
-            .push_back(resp);
+            .push_back(resp.map(wrap_zeroizing));
     }
 
     pub(super) fn push_ecdh_decrypt(&self, resp: Result<CardOperationOutcome<Vec<u8>>, Error>) {
@@ -80,7 +81,7 @@ impl MockCard {
             .lock()
             .unwrap()
             .ecdh_decrypt_responses
-            .push_back(resp);
+            .push_back(resp.map(wrap_zeroizing));
     }
 
     pub(super) fn set_keys(&self, keys: Vec<OpenPgpKeyInfo>) {
@@ -105,6 +106,18 @@ impl MockCard {
 
     pub(super) fn ecdh_decrypt_calls(&self) -> Vec<MockCallRecord> {
         self.state.lock().unwrap().ecdh_decrypt_calls.clone()
+    }
+}
+
+fn wrap_zeroizing(
+    outcome: CardOperationOutcome<Vec<u8>>,
+) -> CardOperationOutcome<Zeroizing<Vec<u8>>> {
+    match outcome {
+        CardOperationOutcome::Completed(bytes) => {
+            CardOperationOutcome::Completed(Zeroizing::new(bytes))
+        }
+        CardOperationOutcome::UserCancelled => CardOperationOutcome::UserCancelled,
+        CardOperationOutcome::NotFound => CardOperationOutcome::NotFound,
     }
 }
 
@@ -194,7 +207,7 @@ impl GpgCardBackend for MockCard {
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-    ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send
+    ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>> + Send
     {
         let mut st = self.state.lock().unwrap();
         st.rsa_decrypt_calls.push(MockCallRecord {
@@ -213,7 +226,7 @@ impl GpgCardBackend for MockCard {
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-    ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send
+    ) -> impl std::future::Future<Output = Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>> + Send
     {
         let mut st = self.state.lock().unwrap();
         st.ecdh_decrypt_calls.push(MockCallRecord {

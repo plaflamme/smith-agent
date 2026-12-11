@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+zeroize = { version = "1", default-features = false }
 
 [lints]
 workspace = true

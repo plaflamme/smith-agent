@@ -5,6 +5,7 @@ use smith_core::{
     Cache, Error,
     card::{CardOperationOutcome, OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
 };
+use zeroize::Zeroizing;
 
 use crate::keygrip::Keygrip;
 
@@ -39,13 +40,13 @@ pub(crate) trait GpgCardBackend: Clone + Send + Sync + 'static {
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-    ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send;
+    ) -> impl Future<Output = Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>> + Send;
 
     fn decrypt_ecdh(
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-    ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send;
+    ) -> impl Future<Output = Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>> + Send;
 
     fn disconnect(&self) -> impl Future<Output = ()> + Send;
 }
@@ -75,7 +76,7 @@ impl GpgCardBackend for OpenPgpCard {
         &self,
         expected_serial: Serial,
         cryptogram: &[u8],
-    ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send {
+    ) -> impl Future<Output = Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>> + Send {
         OpenPgpCard::decrypt_rsa(self, expected_serial, cryptogram)
     }
 
@@ -83,7 +84,7 @@ impl GpgCardBackend for OpenPgpCard {
         &self,
         expected_serial: Serial,
         ephemeral_point: &[u8],
-    ) -> impl Future<Output = Result<CardOperationOutcome<Vec<u8>>, Error>> + Send {
+    ) -> impl Future<Output = Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, Error>> + Send {
         OpenPgpCard::decrypt_ecdh(self, expected_serial, ephemeral_point)
     }
 
