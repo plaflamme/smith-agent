@@ -1,6 +1,6 @@
 use std::{
     fmt::Display,
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, ErrorKind, Write},
     process::{Command, Stdio},
 };
 
@@ -10,6 +10,7 @@ use secrecy::{ExposeSecret, SecretBox};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
+    ZeroizingBufReader,
     assuan::{is_cancelled_err, percent_decode, percent_encode},
     card::Serial,
 };
@@ -308,7 +309,7 @@ impl Pinentry for SystemPinentry {
             return Err(crate::Error::Pinentry("pinentry stdout unavailable".into()));
         };
 
-        let mut reader = BufReader::new(stdout);
+        let mut reader = ZeroizingBufReader::new(stdout);
         let result = interact_assuan(&mut reader, &mut stdin, serial, options);
 
         drop(stdin);
@@ -481,11 +482,9 @@ fn interact_assuan(
                         )?;
                         continue;
                     }
-                    let pin_str =
-                        Zeroizing::new(String::from_utf8(data.to_vec()).map_err(|_| {
-                            AssuanError::Protocol("pinentry returned non-UTF-8 PIN")
-                        })?);
-                    return Ok(Some(SecretBox::from(Box::<str>::from(pin_str.as_str()))));
+                    let pin_str = std::str::from_utf8(&data)
+                        .map_err(|_| AssuanError::Protocol("pinentry returned non-UTF-8 PIN"))?;
+                    return Ok(Some(SecretBox::from(Box::<str>::from(pin_str))));
                 }
                 AssuanResponse::Err { code, .. } if is_cancelled_err(code) => {
                     return Ok(None);

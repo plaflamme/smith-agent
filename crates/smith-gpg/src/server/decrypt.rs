@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use keyroost_openpgp::{AlgorithmAttributes, Curve, EccKind};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tracing::{debug, trace};
+use zeroize::Zeroizing;
 
 use smith_core::{
     Error,
@@ -122,7 +123,7 @@ async fn respond_pkdecrypt_outcome<W: AsyncWrite + Unpin>(
     writer: &mut W,
     enc_val: &EncVal,
     attrs: AlgorithmAttributes,
-    outcome: CardOperationOutcome<Vec<u8>>,
+    outcome: CardOperationOutcome<Zeroizing<Vec<u8>>>,
 ) -> Result<(), std::io::Error> {
     match outcome {
         CardOperationOutcome::Completed(mut plaintext) => {
@@ -137,7 +138,7 @@ async fn respond_pkdecrypt_outcome<W: AsyncWrite + Unpin>(
                 )
                 && plaintext.len() == 32
             {
-                let mut prefixed = Vec::with_capacity(33);
+                let mut prefixed = Zeroizing::new(Vec::with_capacity(33));
                 prefixed.push(0x40);
                 prefixed.extend_from_slice(&plaintext);
                 plaintext = prefixed;
@@ -167,7 +168,13 @@ async fn execute_decrypt<C: GpgCardBackend>(
     cached: &GpgCachedKey,
     from_cache: bool,
     enc_val: &EncVal,
-) -> Result<(AlgorithmAttributes, CardOperationOutcome<Vec<u8>>), (u32, String)> {
+) -> Result<
+    (
+        AlgorithmAttributes,
+        CardOperationOutcome<Zeroizing<Vec<u8>>>,
+    ),
+    (u32, String),
+> {
     let expected_serial = cached.serial;
     let first_attempt = run_decrypt_op(card, cached.attrs, expected_serial, enc_val).await;
 
@@ -213,7 +220,7 @@ async fn run_decrypt_op<C: GpgCardBackend>(
     attrs: AlgorithmAttributes,
     expected_serial: Serial,
     enc_val: &EncVal,
-) -> Result<CardOperationOutcome<Vec<u8>>, DecryptOpError> {
+) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, DecryptOpError> {
     match (enc_val, attrs) {
         (EncVal::Rsa { a }, AlgorithmAttributes::Rsa(rsa)) => {
             let cryptogram =

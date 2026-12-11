@@ -15,6 +15,7 @@ tokio = { version = "1", default-features = false, features = [
     "rt",
 ] }
 tracing = "0.1"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 smith-core = { path = "../smith-core", features = ["test-support"] }

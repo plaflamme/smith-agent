@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use keyroost_transport::TransportError;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::trace;
+use zeroize::{Zeroize, Zeroizing};
 
 use smith_core::{
     Error,
@@ -179,7 +180,7 @@ pub(crate) async fn send_data_bytes<W: AsyncWrite + Unpin>(
     writer: &mut W,
     data: &[u8],
 ) -> Result<(), std::io::Error> {
-    let mut line = String::with_capacity(MAX_DATA_LINE_PAYLOAD + 3);
+    let mut line = Zeroizing::new(String::with_capacity(MAX_DATA_LINE_PAYLOAD + 3));
     line.push_str("D ");
 
     for &b in data {
@@ -188,12 +189,12 @@ pub(crate) async fn send_data_bytes<W: AsyncWrite + Unpin>(
         if (line.len() - 2) + needed > MAX_DATA_LINE_PAYLOAD {
             line.push('\n');
             writer.write_all(line.as_bytes()).await?;
-            line.clear();
+            line.zeroize();
             line.push_str("D ");
         }
 
         if needs_escape {
-            let _ = write!(line, "%{b:02X}");
+            let _ = write!(&mut *line, "%{b:02X}");
         } else {
             line.push(char::from(b));
         }

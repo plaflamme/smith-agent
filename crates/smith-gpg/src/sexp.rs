@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io::Write as _;
 
+use zeroize::Zeroizing;
+
 /// Maximum allowed list nesting depth when parsing canonical S-expressions.
 pub(crate) const MAX_NESTING_DEPTH: usize = 64;
 
@@ -384,8 +386,13 @@ pub(crate) fn encode_eddsa_sig(r: &[u8], s: &[u8]) -> Vec<u8> {
 
 /// Encode a decrypted value as canonical `(value <bytes>)`.
 #[must_use]
-pub(crate) fn encode_decrypt_value(value: &[u8]) -> Vec<u8> {
-    Sexp::List(vec![Sexp::atom(b"value"), Sexp::atom(value)]).to_canonical()
+pub(crate) fn encode_decrypt_value(value: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(16 + value.len()));
+    out.extend_from_slice(b"(5:value");
+    let _ = write!(&mut *out, "{}:", value.len());
+    out.extend_from_slice(value);
+    out.push(b')');
+    out
 }
 
 /// Encode an RSA public key as canonical `(public-key (rsa (n <n>)(e <e>)))`.
@@ -727,7 +734,7 @@ mod tests {
     #[test]
     fn encode_decrypt_value_format() {
         let encoded = encode_decrypt_value(b"\x00secret");
-        assert_eq!(encoded, b"(5:value7:\x00secret)");
+        assert_eq!(&*encoded, b"(5:value7:\x00secret)");
         assert_eq!(
             Sexp::parse(&encoded).unwrap(),
             Sexp::List(vec![

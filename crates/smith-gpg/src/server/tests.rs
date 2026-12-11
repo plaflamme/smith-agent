@@ -523,7 +523,7 @@ async fn pkdecrypt_rsa_x25519_and_inquire_cancel() {
     let (status, data, term) = client.read_until_terminal().await;
     assert_eq!(term, "OK");
     assert_eq!(status, vec!["S PADDING 0"]);
-    assert_eq!(data, encode_decrypt_value(b"rsa-session-key"));
+    assert_eq!(data, *encode_decrypt_value(b"rsa-session-key"));
 
     // 2. X25519 ECDH decryption prepends 0x40 to 32-byte shared secret
     assert_eq!(client.command(&format!("SETKEY {x25519_kg}")).await.2, "OK");
@@ -536,7 +536,7 @@ async fn pkdecrypt_rsa_x25519_and_inquire_cancel() {
     assert_eq!(status, vec!["S PADDING 0"]);
     let mut expected_shared = vec![0x40];
     expected_shared.extend_from_slice(&[0x77; 32]);
-    assert_eq!(data, encode_decrypt_value(&expected_shared));
+    assert_eq!(data, *encode_decrypt_value(&expected_shared));
 
     // 3. Client sends CAN during INQUIRE CIPHERTEXT
     let (_, _, term) = client.command("PKDECRYPT").await;
@@ -593,7 +593,7 @@ async fn pkdecrypt_handles_binary_inquire_and_strips_x25519_prefix() {
     assert_eq!(status, vec!["S PADDING 0"]);
     let mut expected_shared = vec![0x40];
     expected_shared.extend_from_slice(&[0xAB; 32]);
-    assert_eq!(data, encode_decrypt_value(&expected_shared));
+    assert_eq!(data, *encode_decrypt_value(&expected_shared));
 
     // Card must receive the raw 32-byte coordinate without the 0x40 prefix.
     assert_eq!(card.ecdh_decrypt_calls()[0].input, raw_u);
@@ -673,7 +673,7 @@ async fn pkdecrypt_normalizes_rsa_mpi_to_modulus_len() {
     let (status, data, term) = client.read_until_terminal().await;
     assert_eq!(term, "OK");
     assert_eq!(status, vec!["S PADDING 0"]);
-    assert_eq!(data, encode_decrypt_value(b"rsa4096-session-1"));
+    assert_eq!(data, *encode_decrypt_value(b"rsa4096-session-1"));
 
     // 2. Short 510-byte MPI (leading zero bytes stripped by libgcrypt):
     // card must receive a 512-byte cryptogram left-padded with two 0x00 bytes.
@@ -690,7 +690,7 @@ async fn pkdecrypt_normalizes_rsa_mpi_to_modulus_len() {
     let (status, data, term) = client.read_until_terminal().await;
     assert_eq!(term, "OK");
     assert_eq!(status, vec!["S PADDING 0"]);
-    assert_eq!(data, encode_decrypt_value(b"rsa4096-session-2"));
+    assert_eq!(data, *encode_decrypt_value(b"rsa4096-session-2"));
 
     // 3. Oversized 513-byte ciphertext with non-zero leading byte must be rejected.
     let oversized = vec![0x80u8; 513];

@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, Read, Write},
 };
 
 use age_core::{
@@ -16,6 +16,8 @@ use age_plugin::{
     recipient::{self, RecipientPluginV1},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+use smith_core::ZeroizingBufReader;
+use zeroize::Zeroize;
 
 const PLUGIN_RECIPIENT_PREFIX: &str = "age1";
 const PLUGIN_IDENTITY_PREFIX: &str = "AGE-PLUGIN-";
@@ -544,14 +546,14 @@ fn send_identity_error<R: Read, W: Write>(
 }
 
 struct IoConnection<R: Read, W: Write> {
-    input: BufReader<R>,
+    input: ZeroizingBufReader<R>,
     output: W,
 }
 
 impl<R: Read, W: Write> IoConnection<R, W> {
     fn new(reader: R, writer: W) -> Self {
         Self {
-            input: BufReader::new(reader),
+            input: ZeroizingBufReader::new(reader),
             output: writer,
         }
     }
@@ -626,7 +628,7 @@ impl<R: Read, W: Write> IoConnection<R, W> {
         let mut body = Vec::new();
         let mut line = Zeroizing::new(String::new());
         loop {
-            line.clear();
+            line.zeroize();
             if self.input.read_line(&mut line)? == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -643,15 +645,15 @@ impl<R: Read, W: Write> IoConnection<R, W> {
                 ));
             }
             if b64.len() == STANZA_BODY_COLUMNS_PER_LINE {
-                let decoded = STANDARD_NO_PAD.decode(b64).map_err(|_| {
+                let decoded = Zeroizing::new(STANDARD_NO_PAD.decode(b64).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid stanza base64")
-                })?;
+                })?);
                 body.extend_from_slice(&decoded);
             } else {
                 if !b64.is_empty() {
-                    let decoded = STANDARD_NO_PAD.decode(b64).map_err(|_| {
+                    let decoded = Zeroizing::new(STANDARD_NO_PAD.decode(b64).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "invalid stanza base64")
-                    })?;
+                    })?);
                     body.extend_from_slice(&decoded);
                 }
                 break;
