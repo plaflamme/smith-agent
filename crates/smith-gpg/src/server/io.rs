@@ -15,6 +15,9 @@ use smith_core::{
 /// Maximum encoded bytes per `D ` line (`"D "` + payload + `"\n"` <= `MAX_LINE_LEN`).
 const MAX_DATA_LINE_PAYLOAD: usize = MAX_LINE_LEN - 4;
 
+/// Maximum total decoded bytes accepted during a single Assuan `INQUIRE` exchange.
+pub(super) const MAX_INQUIRE_BYTES: usize = 64 * 1024;
+
 pub(super) enum LineRead {
     Eof,
     TooLong,
@@ -73,6 +76,12 @@ pub(super) async fn inquire_data<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         {
             if let Err(msg) = percent_decode_bytes(payload, &mut collected) {
                 return Ok(InquireOutcome::Error(GPG_ERR_INV_DATA, msg));
+            }
+            if collected.len() > MAX_INQUIRE_BYTES {
+                return Ok(InquireOutcome::Error(
+                    GPG_ERR_INV_DATA,
+                    "INQUIRE data too large",
+                ));
             }
         } else {
             return Ok(InquireOutcome::Error(
