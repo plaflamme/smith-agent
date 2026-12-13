@@ -14,6 +14,9 @@
         host.succeed(f"openssl x509 -in {cert_path} -pubkey -noout > {pub_path}")
         pubkeys[slot] = host.succeed(f"ssh-keygen -i -m PKCS8 -f {pub_path}").strip()
 
+    sock_dir = f"{tmp_dir}/run"
+    host.succeed(f"mkdir -p {sock_dir} && chmod 700 {sock_dir}")
+
     def start_agent(socket, extra_args=""):
         host.succeed(
             f"smithd --socket {socket} {extra_args} >{tmp_dir}/smithd.log 2>&1 & echo $! > {tmp_dir}/agent.pid"
@@ -25,7 +28,7 @@
         host.succeed(f"rm -f {socket} {tmp_dir}/agent.pid")
 
     # 1. Default slot set exposes 9A, 9C, and 82, but NOT 9D.
-    default_sock = f"{tmp_dir}/agent-default.sock"
+    default_sock = f"{sock_dir}/agent-default.sock"
     start_agent(default_sock)
     default_lines = host.succeed(f"SSH_AUTH_SOCK={default_sock} ssh-add -L").strip().splitlines()
     expected_default = [
@@ -41,7 +44,7 @@
     # 2. Explicit selection via comma-separated and repeated --piv-slot flags:
     #    - 9D is selectable when explicitly requested
     #    - Duplicate 9C is deduplicated preserving order
-    explicit_sock = f"{tmp_dir}/agent-explicit.sock"
+    explicit_sock = f"{sock_dir}/agent-explicit.sock"
     start_agent(explicit_sock, "--piv-slot 9c,9d --piv-slot 9c")
     explicit_lines = host.succeed(f"SSH_AUTH_SOCK={explicit_sock} ssh-add -L").strip().splitlines()
     expected_explicit = [
@@ -66,7 +69,7 @@
     stop_agent(explicit_sock)
 
     # 3. Named slot selection (auth and retired1).
-    named_sock = f"{tmp_dir}/agent-named.sock"
+    named_sock = f"{sock_dir}/agent-named.sock"
     start_agent(named_sock, "--piv-slot auth,retired1")
     named_lines = host.succeed(f"SSH_AUTH_SOCK={named_sock} ssh-add -L").strip().splitlines()
     expected_named = [
@@ -79,7 +82,7 @@
     stop_agent(named_sock)
 
     # 4. Invalid slot and --piv-slot combined with --applet=openpgp must fail.
-    host.fail(f"smithd --socket {tmp_dir}/bad.sock --piv-slot bogus")
-    host.fail(f"smithd --socket {tmp_dir}/bad.sock --applet=openpgp --piv-slot 9a")
+    host.fail(f"smithd --socket {sock_dir}/bad.sock --piv-slot bogus")
+    host.fail(f"smithd --socket {sock_dir}/bad.sock --applet=openpgp --piv-slot 9a")
   '';
 }

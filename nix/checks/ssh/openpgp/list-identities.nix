@@ -1,6 +1,10 @@
 {
+  nodes.host.home-manager.users.testuser.services.smith-agent.enable = true;
+
   testScript = ''
     import json
+
+    wait_for_agent_sockets(ssh=True)
 
     # Generate an Ed25519 key in the auth slot and an RSA-2048 key in the sign slot
     keyroostctl("openpgp key generate --slot auth --algorithm ed25519 --admin-pin env:ADMIN_PIN --yes")
@@ -9,13 +13,8 @@
     info = json.loads(keyroostctl("--json openpgp info"))
     serial = info["serial"].upper()
 
-    # Start smithd in background binding to a unix socket
-    socket = f"{tmp_dir}/agent.sock"
-    host.succeed(f"smithd --socket {socket} >{tmp_dir}/smithd.log 2>&1 &")
-    host.wait_for_file(socket)
-
     # Query smithd via ssh-add -L to list public keys
-    agent_output = host.succeed(f"SSH_AUTH_SOCK={socket} ssh-add -L").strip()
+    agent_output = run_user("ssh-add -L").strip()
     print(f"Agent output:\n{agent_output}")
 
     lines = agent_output.splitlines()
