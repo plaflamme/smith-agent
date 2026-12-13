@@ -1,4 +1,3 @@
-use keyroost_piv::x509::{SigHash, X509Error};
 use sha2::Digest;
 use ssh_agent_lib::{
     proto::{Identity, PublicCredential},
@@ -67,7 +66,7 @@ impl SshApplet for PivCard {
         data: &[u8],
         rsa_sig_hash: Option<HashAlg>,
     ) -> Result<CardOperationOutcome<Signature>, SshError> {
-        let Some(prepared) = prepare_sign_input(meta.key_alg, data)? else {
+        let Some(prepared) = prepare_sign_input(meta.key_alg, data, rsa_sig_hash)? else {
             return Ok(CardOperationOutcome::NotFound);
         };
         match self
@@ -121,18 +120,24 @@ fn key_to_identity(key: PivKeyInfo) -> Result<(Identity, PivCachedIdentity), Ssh
     Ok((identity, meta))
 }
 
-fn prepare_sign_input(key_alg: KeyAlg, data: &[u8]) -> Result<Option<Vec<u8>>, SshError> {
-    let sig_hash = match keyroost_piv::x509::signature_hash(key_alg) {
-        Ok(sig_hash) => sig_hash,
-        Err(X509Error::UnsupportedAlgorithm) => return Ok(None),
-        Err(other) => return Err(SshError::other(other)),
-    };
-
-    let prepared = match sig_hash {
-        SigHash::Sha256 => sha2::Sha256::digest(data).to_vec(),
-        SigHash::Sha384 => sha2::Sha384::digest(data).to_vec(),
-        SigHash::Sha512 => sha2::Sha512::digest(data).to_vec(),
-        SigHash::None => data.to_vec(),
+fn prepare_sign_input(
+    key_alg: KeyAlg,
+    data: &[u8],
+    rsa_sig_hash: Option<HashAlg>,
+) -> Result<Option<Vec<u8>>, SshError> {
+    let prepared = match key_alg {
+        KeyAlg::Rsa1024 | KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => {
+            let Some(modulus_len) = crate::rsa::piv_modulus_len(key_alg) else {
+                return Ok(None);
+            };
+            let digest_info = crate::rsa::digest_info(data, rsa_sig_hash)?;
+            crate::rsa::emsa_pkcs1_v15_pad(&digest_info, modulus_len)?
+        }
+        KeyAlg::EccP256 => sha2::Sha256::digest(data).to_vec(),
+        KeyAlg::EccP384 => sha2::Sha384::digest(data).to_vec(),
+        KeyAlg::EccP521 => sha2::Sha512::digest(data).to_vec(),
+        KeyAlg::Ed25519 => data.to_vec(),
+        KeyAlg::X25519 => return Ok(None),
     };
     Ok(Some(prepared))
 }
@@ -153,22 +158,15 @@ fn encode_signature(
             ecdsa::Signature::<p521::NistP521>::from_der(signature)?,
         )?),
         KeyAlg::Ed25519 => Ok(Signature::new(Algorithm::Ed25519, signature.to_vec())?),
-        KeyAlg::Rsa1024 | KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => {
-            let signature = match rsa_sig_hash {
-                Some(HashAlg::Sha256) => sha2::Sha256::digest(signature).to_vec(),
-                Some(HashAlg::Sha512) => sha2::Sha512::digest(signature).to_vec(),
-                None => signature.to_vec(),
-                Some(other) => {
-                    return Err(SshError::other(format!(
-                        "Unsupported RSA hash algorithm {other}"
-                    )));
-                }
-            };
-            Ok(Signature::new(
-                Algorithm::Rsa { hash: rsa_sig_hash },
-                signature,
-            )?)
-        }
+        // `PivSession::sign` returns the raw RSA signature block; pass it through
+        // verbatim (the requested hash is recorded in the SSH `Algorithm`).
+        KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => Ok(Signature::new(
+            Algorithm::Rsa { hash: rsa_sig_hash },
+            signature.to_vec(),
+        )?),
+        KeyAlg::Rsa1024 => Err(SshError::other(
+            "Deprecated RSA-1024 PIV keys are not supported for SSH",
+        )),
         KeyAlg::X25519 => Err(SshError::other("Unsupported signature algorithm X25519")),
     }
 }
@@ -177,6 +175,11 @@ fn ssh_public_credentials(
     key_alg: KeyAlg,
     public_key: PublicKey,
 ) -> Result<PublicCredential, SshError> {
+    if key_alg == KeyAlg::Rsa1024 {
+        return Err(SshError::other(
+            "Deprecated RSA-1024 PIV keys are not supported for SSH",
+        ));
+    }
     let key_data = match public_key {
         PublicKey::Rsa { modulus, exponent } => KeyData::Rsa(RsaPublicKey {
             n: Mpint::from_positive_bytes(&modulus)?,
@@ -210,10 +213,81 @@ fn ssh_public_credentials(
 
 #[cfg(test)]
 mod tests {
-    use super::{PivKeyInfo, key_to_identity, ssh_public_credentials};
+    use super::{
+        PivKeyInfo, encode_signature, key_to_identity, prepare_sign_input, ssh_public_credentials,
+    };
+    use sha2::Digest;
     use smith_core::card::Serial;
     use smith_core::card::{PivKeyAlg as KeyAlg, PivPublicKey as PublicKey, PivSlot as Slot};
-    use ssh_agent_lib::{proto::PublicCredential, ssh_key::public::KeyData};
+    use ssh_agent_lib::{
+        proto::PublicCredential,
+        ssh_key::{Algorithm, HashAlg, public::KeyData},
+    };
+
+    #[test]
+    fn rsa_sign_input_rejects_sha1_and_unsupported_hashes() {
+        // `HashAlg` has no SHA-1 variant: legacy `ssh-rsa` arrives as `None`.
+        let err = prepare_sign_input(KeyAlg::Rsa2048, b"data", None).unwrap_err();
+        assert!(
+            err.to_string().contains("Legacy SHA-1"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ecdsa_sign_input_ignores_rsa_sig_hash() {
+        let data = b"ssh data to sign";
+        let prepared = prepare_sign_input(KeyAlg::EccP256, data, Some(HashAlg::Sha512))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared, sha2::Sha256::digest(data).to_vec());
+    }
+
+    #[test]
+    fn rsa_signature_is_passed_through_verbatim() {
+        let raw_sig = vec![0xAB; 256];
+        let signature = encode_signature(KeyAlg::Rsa2048, &raw_sig, Some(HashAlg::Sha256)).unwrap();
+        assert_eq!(
+            signature.algorithm(),
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256)
+            }
+        );
+        assert_eq!(signature.as_bytes(), raw_sig.as_slice());
+    }
+
+    #[test]
+    fn rsa_1024_is_rejected_for_ssh() {
+        let err = ssh_public_credentials(
+            KeyAlg::Rsa1024,
+            PublicKey::Rsa {
+                modulus: vec![0x00; 128],
+                exponent: vec![0x01, 0x00, 0x01],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("RSA-1024"),
+            "unexpected error: {err}"
+        );
+
+        let err = encode_signature(KeyAlg::Rsa1024, &[0x01], Some(HashAlg::Sha256)).unwrap_err();
+        assert!(
+            err.to_string().contains("RSA-1024"),
+            "unexpected error: {err}"
+        );
+
+        let info = PivKeyInfo {
+            slot: Slot::Signature,
+            key_alg: KeyAlg::Rsa1024,
+            public_key: PublicKey::Rsa {
+                modulus: vec![0x00; 128],
+                exponent: vec![0x01, 0x00, 0x01],
+            },
+            serial: Serial::new(1234).unwrap(),
+        };
+        assert!(key_to_identity(info).is_err());
+    }
 
     #[test]
     fn rsa_public_key_with_msb_set_encodes_as_positive_mpint() {

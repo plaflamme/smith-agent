@@ -11,9 +11,10 @@ keyroost-piv = { workspace = true }
 p256 = "0.13"
 p384 = "0.13"
 p521 = "0.13"
-sha2 = "0.11"
+sha2 = { version = "0.11", features = ["oid"] }
 signature = "2"
 smith-core = { path = "../smith-core" }
+spki = "0.8"
 ssh-agent-lib = "0.6"
 tokio = { version = "1", default-features = false, features = ["net", "rt"] }
 tracing = "0.1"
