@@ -25,16 +25,6 @@ pub struct OpenPgpCachedIdentity {
 
 const SSH_OPENPGP_SLOTS: [KeyCrt; 2] = [KeyCrt::Auth, KeyCrt::Sign];
 
-// RFC 8017 §9.2 DER-encoded DigestInfo prefixes (without the digest bytes).
-const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-    0x00, 0x04, 0x20,
-];
-const SHA512_DIGEST_INFO_PREFIX: &[u8] = &[
-    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
-    0x00, 0x04, 0x40,
-];
-
 /// Check whether any `OpenPGP` applet matching `filter` has at least one usable SSH identity.
 ///
 /// # Errors
@@ -191,26 +181,7 @@ fn prepare_sign_input(
     rsa_sig_hash: Option<HashAlg>,
 ) -> Result<Vec<u8>, SshError> {
     match attrs {
-        AlgorithmAttributes::Rsa(_) => match rsa_sig_hash {
-            Some(HashAlg::Sha256) => {
-                let mut digest_info = Vec::with_capacity(SHA256_DIGEST_INFO_PREFIX.len() + 32);
-                digest_info.extend_from_slice(SHA256_DIGEST_INFO_PREFIX);
-                digest_info.extend_from_slice(&sha2::Sha256::digest(data));
-                Ok(digest_info)
-            }
-            Some(HashAlg::Sha512) => {
-                let mut digest_info = Vec::with_capacity(SHA512_DIGEST_INFO_PREFIX.len() + 64);
-                digest_info.extend_from_slice(SHA512_DIGEST_INFO_PREFIX);
-                digest_info.extend_from_slice(&sha2::Sha512::digest(data));
-                Ok(digest_info)
-            }
-            Some(other) => Err(SshError::other(format!(
-                "Unsupported RSA hash algorithm {other}"
-            ))),
-            None => Err(SshError::other(
-                "Legacy SHA-1 RSA signatures are not supported",
-            )),
-        },
+        AlgorithmAttributes::Rsa(_) => crate::rsa::digest_info(data, rsa_sig_hash),
         AlgorithmAttributes::Ecc {
             kind: EccKind::EdDsa,
             curve: Curve::Ed25519,
