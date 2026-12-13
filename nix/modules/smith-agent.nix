@@ -206,9 +206,10 @@ in
       default = null;
       example = "30m";
       description = ''
-        Idle timeout after which persistent smart-card sessions are released,
-        passed via {option}`--idle-timeout` (for example `"30s"`, `"30m"`,
-        `"1h"`, or `"0"` to disable).
+        Idle timeout after which caches are cleared, smart-card sessions are
+        released, and socket-activated daemons exit, passed via
+        {option}`--idle-timeout` (for example `"30s"`, `"30m"`, `"1h"`, or `"0"`
+        to disable).
       '';
     };
 

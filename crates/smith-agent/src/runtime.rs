@@ -191,26 +191,25 @@ pub async fn run(
         servers.push((ActivityListener::new(listener, idle_tracker.clone()), agent));
     }
 
-    let active_timeout = if connection_mode == ConnectionMode::Persistent {
-        idle_timeout.filter(|timeout| !timeout.is_zero())
-    } else {
-        None
-    };
-
     run_with_idle_management(
         servers,
         pin_provider,
         idle_tracker,
-        active_timeout,
+        resolve_active_timeout(idle_timeout),
         return_on_idle,
     )
     .await
 }
 
+fn resolve_active_timeout(idle_timeout: Option<Duration>) -> Option<Duration> {
+    idle_timeout.filter(|timeout| !timeout.is_zero())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AgentOptions, run};
+    use super::{AgentOptions, resolve_active_timeout, run};
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn run_rejects_empty_listeners() {
@@ -218,5 +217,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn resolve_active_timeout_ignores_zero_and_none() {
+        assert_eq!(resolve_active_timeout(None), None);
+        assert_eq!(resolve_active_timeout(Some(Duration::ZERO)), None);
+        assert_eq!(
+            resolve_active_timeout(Some(Duration::from_secs(30))),
+            Some(Duration::from_secs(30))
+        );
     }
 }

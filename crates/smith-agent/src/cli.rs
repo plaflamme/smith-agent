@@ -94,7 +94,7 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = ConnectionSelection::Auto)]
     pub connection: ConnectionSelection,
 
-    /// Idle timeout after which persistent smart-card sessions are released (0 disables; e.g. 30s, 30m, 1h)
+    /// Idle timeout after which caches are cleared, smart-card sessions are released, and socket-activated daemons exit (0 disables; e.g. 30s, 30m, 1h)
     #[arg(
         long,
         value_name = "DURATION",
