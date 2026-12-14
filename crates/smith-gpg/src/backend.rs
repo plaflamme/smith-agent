@@ -198,7 +198,7 @@ pub trait GpgApplet: Send + Sync + 'static {
 
 /// Per-applet backend wrapper owning a keygrip-indexed cache of discovered keys.
 ///
-/// Mirrors [`CachedSshBackend`]: cached key metadata is tried first and a single
+/// Mirrors `CachedSshBackend`: cached key metadata is tried first and a single
 /// stale-card re-scan is performed when a cached operation reports
 /// [`CardOperationOutcome::NotFound`] or a transport error.
 pub struct CachedGpgBackend<A: GpgApplet> {
