@@ -2378,7 +2378,6 @@ dependencies = [
  "sha2 0.11.3",
  "signature 2.2.0",
  "smith-core",
- "spki 0.8.1",
  "ssh-agent-lib",
  "tokio",
  "tracing",

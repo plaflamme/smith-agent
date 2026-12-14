@@ -10,6 +10,7 @@ pub mod io;
 pub mod pin_cache;
 pub mod pinentry;
 pub mod protocol;
+pub mod rsa;
 
 pub use cache::Cache;
 pub use error::Error;
