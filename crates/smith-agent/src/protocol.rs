@@ -3,7 +3,7 @@ use std::sync::Arc;
 use smith_age::AgeAgent;
 use smith_core::{AgentContext, ProtocolAgent};
 use smith_gpg::{
-    GpgAgent,
+    GpgAgent, PivGpgApplet,
     backend::{CachedGpgBackend, GpgBackend},
 };
 use smith_ssh::{
@@ -101,7 +101,10 @@ impl Protocol {
             Self::Gpg => {
                 let mut backends: Vec<Arc<dyn GpgBackend>> = Vec::new();
                 if let Some(piv) = ctx.piv.clone() {
-                    backends.push(Arc::new(CachedGpgBackend::new(piv)));
+                    backends.push(Arc::new(CachedGpgBackend::new(PivGpgApplet::new(
+                        piv,
+                        ctx.gpg_piv_slots.clone(),
+                    ))));
                 }
                 if let Some(openpgp) = ctx.openpgp.clone() {
                     backends.push(Arc::new(CachedGpgBackend::new(openpgp)));
@@ -179,6 +182,7 @@ mod tests {
             }),
             pin_provider,
             gpg_version: DEFAULT_GPG_VERSION.to_owned(),
+            gpg_piv_slots: None,
         }
     }
 

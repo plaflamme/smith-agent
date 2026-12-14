@@ -12,5 +12,6 @@ pub use backend::{
     CachedGpgBackend, GpgApplet, GpgBackend, GpgDecryptOutput, GpgHashAlgo, GpgKeyInfo, GpgOpError,
 };
 pub use keygrip::Keygrip;
+pub use piv::PivGpgApplet;
 pub use server::{DEFAULT_AGENT_VERSION, GPG_OPENPGP_SLOTS, GpgAgent};
 pub use sexp::EncVal;

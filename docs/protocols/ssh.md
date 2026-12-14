@@ -4,7 +4,7 @@
 
 ## Supported Applets and Slots
 
-- **PIV**: Exposes slots `9A`, `9C`, `9E`, and retired slots `82` to `95` by default. Use `--piv-slot` (or `services.smith-agent.pivSlots`) to select specific slots, including `9D`.
+- **PIV**: Exposes slots `9A`, `9C`, `9E`, and retired slots `82` to `95` by default. Use `--ssh-piv-slot` (or `services.smith-agent.ssh.pivSlots`) to select specific slots, including `9D`.
 - **OpenPGP**: Exposes the `AUT` and `SIG` slots.
 
 Use `--applet <auto|piv|openpgp|both>` to control which applets `smithd` exposes.

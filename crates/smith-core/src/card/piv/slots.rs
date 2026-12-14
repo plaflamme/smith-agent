@@ -1,6 +1,7 @@
 use keyroost_piv::Slot;
 
-pub(super) fn default_ssh_slots() -> Vec<Slot> {
+#[must_use]
+pub fn default_ssh_slots() -> Vec<Slot> {
     let mut slots = vec![
         Slot::Authentication,
         Slot::CardAuthentication,

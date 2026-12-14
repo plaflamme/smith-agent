@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use smith_core::{
     ConnectionMode,
-    card::{OpenPgpCard, PivCard, PivSlot, ReaderProbe, default_piv_gpg_slots, probe_readers},
+    card::{
+        OpenPgpCard, PivCard, PivSlot, ReaderProbe, default_piv_gpg_slots, default_piv_ssh_slots,
+        probe_readers,
+    },
 };
 use smith_ssh::{openpgp as ssh_openpgp, piv as ssh_piv};
 
@@ -81,23 +84,41 @@ pub fn probe_piv_identities(
 
 /// Resolve the PIV slot set used to probe for existing PIV keys.
 ///
-/// Explicit `--piv-slot` overrides always win. Otherwise, when the GPG
-/// protocol is enabled, probing covers the GPG default slot set (which
-/// includes `Slot::KeyManagement` / 9D) so cards holding keys only in GPG
-/// slots such as 9D are detected. For SSH-only setups `None` keeps
-/// `PivCard`'s built-in SSH default slots, which exclude 9D.
+/// Combines the effective slot lists of all enabled protocols that use PIV
+/// slots (`SSH` and `GPG`):
+/// - `SSH`: explicit `--ssh-piv-slot` if given, otherwise `default_piv_ssh_slots()`
+///   (which excludes `9D`).
+/// - `GPG`: explicit `--gpg-piv-slot` if given, otherwise `default_piv_gpg_slots()`
+///   (which includes `9D`).
 ///
-/// Probe slots never change which slots SSH exposes: SSH identities always
-/// come from the `PivCard` slot configuration (SSH defaults unless
-/// `--piv-slot` was given), so 9D is never exposed to SSH by default.
+/// For SSH-only setups without `--ssh-piv-slot` (or when neither SSH nor GPG is
+/// enabled), returns `None` so probing uses `PivCard`'s built-in SSH defaults.
+///
+/// Probe slots never change which slots SSH exposes: SSH identities always come
+/// from `PivCard`'s configured SSH slots, and GPG keys come from `PivGpgApplet`'s
+/// configured GPG slots.
 pub fn resolve_piv_probe_slots(
     enabled: &BTreeSet<Protocol>,
-    explicit_slots: Option<&[PivSlot]>,
+    ssh_slots: Option<&[PivSlot]>,
+    gpg_slots: Option<&[PivSlot]>,
 ) -> Option<Vec<PivSlot>> {
-    match explicit_slots {
-        Some(slots) => Some(slots.to_vec()),
-        None if enabled.contains(&Protocol::Gpg) => Some(default_piv_gpg_slots()),
-        None => None,
+    let ssh_enabled = enabled.contains(&Protocol::Ssh);
+    let gpg_enabled = enabled.contains(&Protocol::Gpg);
+
+    match (ssh_enabled, gpg_enabled) {
+        (true, false) => ssh_slots.map(<[PivSlot]>::to_vec),
+        (false, true) => Some(gpg_slots.map_or_else(default_piv_gpg_slots, <[PivSlot]>::to_vec)),
+        (true, true) => {
+            let mut merged = ssh_slots.map_or_else(default_piv_ssh_slots, <[PivSlot]>::to_vec);
+            let gpg = gpg_slots.map_or_else(default_piv_gpg_slots, <[PivSlot]>::to_vec);
+            for slot in gpg {
+                if !merged.contains(&slot) {
+                    merged.push(slot);
+                }
+            }
+            Some(merged)
+        }
+        (false, false) => None,
     }
 }
 
@@ -486,31 +507,47 @@ mod tests {
     fn resolve_piv_probe_slots_covers_gpg_discovery_slots() {
         use Protocol::{Age, Gpg, Ssh};
 
-        let explicit = vec![PivSlot::Signature];
-        // Explicit --piv-slot overrides always win, for any protocol mix.
+        let ssh_only = vec![PivSlot::Authentication];
+        let gpg_only = vec![PivSlot::Signature, PivSlot::KeyManagement];
+
+        // SSH-only: honors --ssh-piv-slot, ignores --gpg-piv-slot, defaults to None (SSH defaults).
         assert_eq!(
-            resolve_piv_probe_slots(&protos(&[Ssh, Gpg]), Some(&explicit)),
-            Some(explicit.clone())
+            resolve_piv_probe_slots(&protos(&[Ssh]), Some(&ssh_only), Some(&gpg_only)),
+            Some(ssh_only.clone())
         );
         assert_eq!(
-            resolve_piv_probe_slots(&protos(&[Ssh]), Some(&explicit)),
-            Some(explicit)
+            resolve_piv_probe_slots(&protos(&[Ssh]), None, Some(&gpg_only)),
+            None
         );
 
-        // GPG enabled without --piv-slot: probe the GPG default slot set,
-        // which includes Slot::KeyManagement (9D).
-        for enabled in [&[Gpg][..], &[Gpg, Age][..], &[Ssh, Gpg][..]] {
-            let slots = resolve_piv_probe_slots(&protos(enabled), None).expect("GPG probe slots");
+        // GPG-only (with or without age): honors --gpg-piv-slot, defaults to GPG slots (incl. 9D).
+        assert_eq!(
+            resolve_piv_probe_slots(&protos(&[Gpg]), Some(&ssh_only), Some(&gpg_only)),
+            Some(gpg_only.clone())
+        );
+        for enabled in [&[Gpg][..], &[Gpg, Age][..]] {
+            let slots = resolve_piv_probe_slots(&protos(enabled), None, None)
+                .expect("GPG default probe slots");
             assert_eq!(slots, default_piv_gpg_slots());
             assert!(slots.contains(&PivSlot::KeyManagement));
         }
 
-        // SSH-only (or nothing enabled): no explicit probe slots, so probing
-        // uses PivCard's built-in SSH default slot set, which excludes 9D
-        // (asserted in smith-core). This is the guardrail that keeps 9D from
-        // becoming a default SSH identity: probe slots never feed back into
-        // the PivCard slot configuration used for SSH exposures.
-        assert_eq!(resolve_piv_probe_slots(&protos(&[Ssh]), None), None);
-        assert_eq!(resolve_piv_probe_slots(&protos(&[]), None), None);
+        // SSH + GPG: probes the deduplicated union of both protocols' effective slot sets.
+        assert_eq!(
+            resolve_piv_probe_slots(&protos(&[Ssh, Gpg]), Some(&ssh_only), Some(&gpg_only)),
+            Some(vec![
+                PivSlot::Authentication,
+                PivSlot::Signature,
+                PivSlot::KeyManagement,
+            ])
+        );
+        let merged_defaults =
+            resolve_piv_probe_slots(&protos(&[Ssh, Gpg]), None, None).expect("merged defaults");
+        assert!(merged_defaults.contains(&PivSlot::Authentication));
+        assert!(merged_defaults.contains(&PivSlot::KeyManagement));
+
+        // Neither SSH nor GPG enabled.
+        assert_eq!(resolve_piv_probe_slots(&protos(&[]), None, None), None);
+        assert_eq!(resolve_piv_probe_slots(&protos(&[Age]), None, None), None);
     }
 }

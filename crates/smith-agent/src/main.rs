@@ -31,7 +31,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pin_cache_strategy =
         resolve_pin_cache(opts.pin_cache, opts.pin_cache_ttl, opts.pin_cache_max_ttl)?;
-    let piv_slots = resolve_piv_slots(opts.applet, opts.piv_slots.clone())?;
+    let ssh_piv_slots =
+        resolve_piv_slots("--ssh-piv-slot", opts.applet, opts.ssh_piv_slots.clone())?;
+    let gpg_piv_slots =
+        resolve_piv_slots("--gpg-piv-slot", opts.applet, opts.gpg_piv_slots.clone())?;
 
     let cli_sockets = opts.protocol_sockets();
     let (activated, enabled): (_, BTreeSet<Protocol>) = if cli_sockets.is_empty() {
@@ -53,7 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let piv_options = PivOptions {
         reader_filter: opts.reader.clone(),
         serial: opts.serial,
-        slots: piv_slots.clone(),
+        ssh_slots: ssh_piv_slots.clone(),
+        gpg_slots: gpg_piv_slots.clone(),
     };
     let openpgp_options = OpenPgpOptions {
         reader_filter: opts.reader.clone(),
@@ -69,10 +73,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("No PC/SC card found with serial {serial} (0x{serial:x}).").into());
     }
 
-    // Probe PIV keys against the GPG default slot set (including 9D) when GPG is
-    // enabled without an explicit --piv-slot, so PIV-only cards are detected.
-    // Probe slots never change the slots SSH exposes.
-    let piv_probe_slots = resolve_piv_probe_slots(&enabled, piv_slots.as_deref());
+    // Probe PIV keys against the union of enabled protocols' effective slot sets.
+    let piv_probe_slots =
+        resolve_piv_probe_slots(&enabled, ssh_piv_slots.as_deref(), gpg_piv_slots.as_deref());
 
     let resolved = resolve_config(
         opts.applet,
@@ -89,7 +92,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serial = ?opts.serial,
         protocols = ?enabled,
         piv = resolved.use_piv,
-        piv_slots = ?piv_slots,
+        ssh_piv_slots = ?ssh_piv_slots,
+        gpg_piv_slots = ?gpg_piv_slots,
         openpgp = resolved.use_openpgp,
         connection = ?resolved.connection_mode,
         pin_cache = ?opts.pin_cache,

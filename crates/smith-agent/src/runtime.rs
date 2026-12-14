@@ -17,7 +17,8 @@ use crate::protocol::{DEFAULT_GPG_VERSION, Protocol};
 pub struct PivOptions {
     pub reader_filter: Option<String>,
     pub serial: Option<Serial>,
-    pub slots: Option<Vec<PivSlot>>,
+    pub ssh_slots: Option<Vec<PivSlot>>,
+    pub gpg_slots: Option<Vec<PivSlot>>,
 }
 
 impl PivOptions {
@@ -166,12 +167,13 @@ pub async fn run(
     };
     let idle_tracker = IdleTracker::new();
 
+    let gpg_piv_slots = piv.as_ref().and_then(|opts| opts.gpg_slots.clone());
     let ctx = AgentContext {
         piv: piv.map(|opts| {
             let filter = opts.card_filter();
             PivCard::new(
                 filter,
-                opts.slots,
+                opts.ssh_slots,
                 Arc::clone(&pin_provider),
                 connection_mode,
             )
@@ -182,6 +184,7 @@ pub async fn run(
         }),
         pin_provider: Arc::clone(&pin_provider),
         gpg_version: gpg_version.unwrap_or_else(|| DEFAULT_GPG_VERSION.to_owned()),
+        gpg_piv_slots,
     };
 
     let mut servers = Vec::with_capacity(listeners.len());

@@ -30,7 +30,8 @@ let
   ++ lib.optional (cfg.reader != null) "--reader=${cfg.reader}"
   ++ lib.optional (cfg.serial != null) "--serial=${toString cfg.serial}"
   ++ lib.optional (cfg.applets != "auto") "--applet=${cfg.applets}"
-  ++ lib.optionals (cfg.pivSlots != null) (map (slot: "--piv-slot=${slot}") cfg.pivSlots)
+  ++ lib.optionals (cfg.ssh.pivSlots != null) (map (slot: "--ssh-piv-slot=${slot}") cfg.ssh.pivSlots)
+  ++ lib.optionals (cfg.gpg.pivSlots != null) (map (slot: "--gpg-piv-slot=${slot}") cfg.gpg.pivSlots)
   ++ lib.optional (cfg.connection != "auto") "--connection=${cfg.connection}"
   ++ lib.optional (cfg.idleTimeout != null) "--idle-timeout=${cfg.idleTimeout}"
   ++ lib.optional (
@@ -72,6 +73,22 @@ in
           absolute path is given).
         '';
       };
+
+      pivSlots = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        default = null;
+        example = [
+          "9a"
+          "9c"
+        ];
+        description = ''
+          Optional list of PIV slots to expose for SSH, passed via
+          {option}`--ssh-piv-slot` (for example `["9a" "9c"]`,
+          `["auth" "key-management"]`, or `["retired1"]`). When `null`, the
+          default SSH slot set (`9A`, `9C`, `9E`, and retired slots `82`–`95`)
+          is used, excluding `9D` (key management).
+        '';
+      };
     };
 
     gpg = {
@@ -105,6 +122,22 @@ in
           (for example to `pkgs.gnupg.version`) to match your installed `gpg`
           client and avoid "server is older than us" warnings. When `null`,
           `smithd` uses its built-in default (`2.4.9`).
+        '';
+      };
+
+      pivSlots = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        default = null;
+        example = [
+          "9c"
+          "9d"
+        ];
+        description = ''
+          Optional list of PIV slots to expose for GPG, passed via
+          {option}`--gpg-piv-slot` (for example `["9c" "9d"]`,
+          `["sig" "key-management"]`, or `["retired1"]`). When `null`, the
+          default GPG slot set (`9A`, `9C`, `9D`, `9E`, and retired slots
+          `82`–`95`) is used.
         '';
       };
     };
@@ -171,23 +204,6 @@ in
         protocols; `"piv"`, `"openpgp"`, and `"both"` explicitly select the
         corresponding applet(s). The GPG agent serves keys from both PIV and
         OpenPGP applets; the age plugin requires PIV.
-      '';
-    };
-
-    pivSlots = lib.mkOption {
-      type = lib.types.nullOr (lib.types.listOf lib.types.str);
-      default = null;
-      example = [
-        "9a"
-        "9c"
-      ];
-      description = ''
-        Optional list of PIV slots to expose, passed via {option}`--piv-slot`
-        (for example `["9a" "9c"]`, `["auth" "key-management"]`, or
-        `["retired1"]`). When `null`, the default SSH slot set (`9A`, `9C`,
-        `9E`, and retired slots `82`–`95`) is used, which excludes `9D`
-        (key management). GPG key discovery additionally covers `9D`
-        independently of this option.
       '';
     };
 
