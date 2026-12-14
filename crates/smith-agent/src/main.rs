@@ -13,7 +13,8 @@ use clap::Parser;
 
 use crate::cli::{Cli, PinCacheMode, harden_process_memory, resolve_pin_cache, resolve_piv_slots};
 use crate::config::{
-    probe_openpgp_identities, probe_piv_identities, probe_presence, resolve_config, select_readers,
+    probe_openpgp_identities, probe_piv_identities, probe_presence, resolve_config,
+    resolve_piv_probe_slots, select_readers,
 };
 use crate::protocol::Protocol;
 use crate::runtime::{AgentOptions, OpenPgpOptions, PivOptions};
@@ -68,13 +69,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("No PC/SC card found with serial {serial} (0x{serial:x}).").into());
     }
 
+    // Probe PIV keys against the GPG default slot set (including 9D) when GPG is
+    // enabled without an explicit --piv-slot, so PIV-only cards are detected.
+    // Probe slots never change the slots SSH exposes.
+    let piv_probe_slots = resolve_piv_probe_slots(&enabled, piv_slots.as_deref());
+
     let resolved = resolve_config(
         opts.applet,
         opts.connection,
         &enabled,
         presence,
-        || probe_piv_identities(&piv_options),
-        || probe_openpgp_identities(&openpgp_options),
+        || probe_piv_identities(&piv_options, &enabled, piv_probe_slots.as_deref()),
+        || probe_openpgp_identities(&openpgp_options, &enabled),
     )?;
 
     tracing::info!(

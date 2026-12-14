@@ -167,8 +167,10 @@ in
       default = "auto";
       description = ''
         Smart-card applet selection passed via {option}`--applet`.
-        `"auto"` enables applets that have usable SSH identities; `"piv"`,
-        `"openpgp"`, and `"both"` explicitly select the corresponding applet(s).
+        `"auto"` enables applets that hold usable keys for the enabled
+        protocols; `"piv"`, `"openpgp"`, and `"both"` explicitly select the
+        corresponding applet(s). The GPG agent serves keys from both PIV and
+        OpenPGP applets; the age plugin requires PIV.
       '';
     };
 
@@ -182,8 +184,10 @@ in
       description = ''
         Optional list of PIV slots to expose, passed via {option}`--piv-slot`
         (for example `["9a" "9c"]`, `["auth" "key-management"]`, or
-        `["retired1"]`). When `null`, the default slot set (`9A`, `9C`, `9E`,
-        and retired slots `82`–`95`) is used.
+        `["retired1"]`). When `null`, the default SSH slot set (`9A`, `9C`,
+        `9E`, and retired slots `82`–`95`) is used, which excludes `9D`
+        (key management). GPG key discovery additionally covers `9D`
+        independently of this option.
       '';
     };
 
@@ -292,10 +296,6 @@ in
       {
         assertion = cfg.ssh.enable || cfg.gpg.enable || cfg.age.enable;
         message = "services.smith-agent: at least one of `ssh.enable`, `gpg.enable`, or `age.enable` must be true.";
-      }
-      {
-        assertion = !(cfg.gpg.enable && cfg.applets == "piv");
-        message = "services.smith-agent: `gpg.enable` cannot be used with `applets = \"piv\"` because GPG agent support requires an OpenPGP applet.";
       }
       {
         assertion = !(cfg.age.enable && cfg.applets == "openpgp");
