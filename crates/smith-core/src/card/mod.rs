@@ -57,7 +57,7 @@ pub use discovery::{CardFilter, ReaderProbe, probe_readers};
 pub use openpgp::{OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo};
 pub use piv::{
     PivCard, PivCertificateInfo, PivKeyAlg, PivKeyInfo, PivPinPolicy, PivPublicKey, PivSlot,
-    PivTouchPolicy, parse_slot as parse_piv_slot,
+    PivTouchPolicy, default_gpg_slots as default_piv_gpg_slots, parse_slot as parse_piv_slot,
 };
 pub use serial::Serial;
 

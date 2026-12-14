@@ -27,15 +27,15 @@ use crate::{
 };
 
 use ops::{
-    PivSlotSession, key_agree_in_session, list_keys_in_session, read_certificate_in_session,
-    read_certificates_in_session, sign_raw_in_session,
+    PivSlotSession, decrypt_in_session, key_agree_in_session, list_keys_in_session,
+    read_certificate_in_session, read_certificates_in_session, sign_raw_in_session,
 };
 use session::{
     BoundPivSession, PivSessionOpener, SystemPivOpener, probe_yubikey_otp_serial,
     resolve_piv_serial,
 };
-pub use slots::parse_slot;
-use slots::{dedup_slots, default_slots};
+use slots::{dedup_slots, default_ssh_slots};
+pub use slots::{default_gpg_slots, parse_slot};
 
 #[derive(Clone, Debug)]
 pub struct PivKeyInfo {
@@ -62,6 +62,7 @@ struct PivConfig {
 
 enum PivRequest {
     ListKeys {
+        slots: Option<Vec<Slot>>,
         refresh: bool,
         reply: WorkerReply<(Serial, Vec<PivKeyInfo>)>,
     },
@@ -88,6 +89,13 @@ enum PivRequest {
         peer_public_key: Vec<u8>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
     },
+    Decrypt {
+        slot: Slot,
+        key_alg: KeyAlg,
+        expected_serial: Serial,
+        ciphertext: Vec<u8>,
+        reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
+    },
 }
 
 impl WorkerRequest<crate::Error> for PivRequest {
@@ -105,7 +113,7 @@ impl WorkerRequest<crate::Error> for PivRequest {
             Self::SignRaw { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
-            Self::KeyAgree { reply, .. } => {
+            Self::KeyAgree { reply, .. } | Self::Decrypt { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
         }
@@ -123,12 +131,17 @@ fn execute_piv_request(
     req: PivRequest,
 ) -> bool {
     match req {
-        PivRequest::ListKeys { refresh, reply } => {
+        PivRequest::ListKeys {
+            slots,
+            refresh,
+            reply,
+        } => {
             let result = (|| {
                 if refresh {
                     *serial = session.refresh()?;
                 }
-                let keys = list_keys_in_session(&config.slots, session, *serial)?;
+                let target_slots = slots.as_deref().unwrap_or(&config.slots);
+                let keys = list_keys_in_session(target_slots, session, *serial)?;
                 Ok((*serial, keys))
             })();
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
@@ -180,6 +193,25 @@ fn execute_piv_request(
                 *serial,
                 expected_serial,
                 &peer_public_key,
+                config.pin_provider.as_ref(),
+            )
+            .map(|outcome| (*serial, outcome));
+            reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
+        }
+        PivRequest::Decrypt {
+            slot,
+            key_alg,
+            expected_serial,
+            ciphertext,
+            reply,
+        } => {
+            let result = decrypt_in_session(
+                session,
+                slot,
+                key_alg,
+                *serial,
+                expected_serial,
+                &ciphertext,
                 config.pin_provider.as_ref(),
             )
             .map(|outcome| (*serial, outcome));
@@ -278,7 +310,7 @@ impl PivCard {
     ) -> Self {
         let slots = match slots {
             Some(slots) => dedup_slots(slots),
-            None => default_slots(),
+            None => default_ssh_slots(),
         };
 
         let driver = PivDriver {
@@ -328,7 +360,7 @@ impl PivCard {
     ) -> Result<Vec<PivKeyInfo>, crate::Error> {
         let slots = match slots {
             Some(slots) => dedup_slots(slots.to_vec()),
-            None => default_slots(),
+            None => default_ssh_slots(),
         };
         let readers = SystemReaderDiscovery.matching_readers(filter.reader_filter.as_deref())?;
         let mut all_keys = Vec::new();
@@ -399,7 +431,11 @@ impl PivCard {
             "requesting PIV keys"
         );
         self.executor
-            .scan_readers(|reply| PivRequest::ListKeys { refresh, reply })
+            .scan_readers(|reply| PivRequest::ListKeys {
+                slots: None,
+                refresh,
+                reply,
+            })
             .await
     }
 
@@ -493,12 +529,62 @@ impl PivCard {
             })
             .await
     }
+
+    /// Raw-decrypt `ciphertext` with the PIV key in `slot` on card `expected_serial`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communicating with PC/SC or verifying the PIN fails.
+    pub async fn decrypt(
+        &self,
+        slot: Slot,
+        key_alg: KeyAlg,
+        expected_serial: Serial,
+        ciphertext: &[u8],
+    ) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
+        self.executor
+            .route_operation(expected_serial, |expected, reply| PivRequest::Decrypt {
+                slot,
+                key_alg,
+                expected_serial: expected,
+                ciphertext: ciphertext.to_vec(),
+                reply,
+            })
+            .await
+    }
+
+    /// List PIV keys for `slots` only, without touching the configured default slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communicating with PC/SC fails.
+    pub async fn list_keys_for_slots(
+        &self,
+        slots: &[Slot],
+    ) -> Result<Vec<PivKeyInfo>, crate::Error> {
+        let slots = dedup_slots(slots.to_vec());
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        tracing::debug!(
+            connection_mode = ?self.executor.connection_mode(),
+            ?slots,
+            "requesting PIV keys for explicit slots"
+        );
+        self.executor
+            .scan_readers(|reply| PivRequest::ListKeys {
+                slots: Some(slots.clone()),
+                refresh: false,
+                reply,
+            })
+            .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CardOperationOutcome, PivCard, default_slots,
+        CardOperationOutcome, PivCard, default_ssh_slots,
         ops::{PivSigner, PivSlotSession},
     };
     use crate::{
@@ -527,7 +613,10 @@ mod tests {
             Arc::new(DirectPinProvider::new(SystemPinentry::default())),
             ConnectionMode::Ephemeral,
         );
-        assert_eq!(default_card.executor.driver().config.slots, default_slots());
+        assert_eq!(
+            default_card.executor.driver().config.slots,
+            default_ssh_slots()
+        );
         assert!(
             !default_card
                 .executor
@@ -700,6 +789,23 @@ mod tests {
             _slot: Slot,
             _alg: KeyAlg,
             _peer_public_key: &[u8],
+        ) -> Result<Vec<u8>, TransportError> {
+            if self.entry.pin_policy == PinPolicy::Once && !self.verified {
+                return Err(TransportError::PivSecurityNotSatisfied);
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .sign_calls
+                .push((self.reader.clone(), self.entry.serial));
+            Ok(self.entry.signature.clone())
+        }
+
+        fn decrypt(
+            &mut self,
+            _slot: Slot,
+            _alg: KeyAlg,
+            _ciphertext: &[u8],
         ) -> Result<Vec<u8>, TransportError> {
             if self.entry.pin_policy == PinPolicy::Once && !self.verified {
                 return Err(TransportError::PivSecurityNotSatisfied);
@@ -1134,5 +1240,102 @@ mod tests {
             shared,
             CardOperationOutcome::Completed(zeroize::Zeroizing::new(vec![0xBB; 64]))
         );
+    }
+
+    #[tokio::test]
+    async fn decrypt_routes_by_expected_serial_and_rejects_mismatch() {
+        let opener = Arc::new(MockPivOpener::new(vec![
+            (
+                "Yubico YubiKey CCID 00 00".to_owned(),
+                mock_piv_entry(1001, "entry-a", 0xAA),
+            ),
+            (
+                "Yubico YubiKey CCID 01 00".to_owned(),
+                mock_piv_entry(2002, "entry-b", 0xBB),
+            ),
+        ]));
+
+        let (pin_provider, _sweeper) = MemoryCachedPinProvider::new(
+            MockPinentry::new(Some("123456")),
+            Duration::from_secs(60),
+            None,
+        );
+        let pin_provider = Arc::new(pin_provider);
+        let card = PivCard::with_opener(
+            super::CardFilter::default(),
+            Some(vec![Slot::Authentication]),
+            Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
+            ConnectionMode::Ephemeral,
+            Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
+        );
+
+        // Cache the PIN up front so the Once-policy decrypt does not prompt.
+        pin_provider.seed_pin(Applet::Piv, serial(2002), secret("123456"));
+
+        let plaintext = card
+            .decrypt(
+                Slot::KeyManagement,
+                KeyAlg::Rsa2048,
+                serial(2002),
+                &[0x00; 256],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plaintext,
+            CardOperationOutcome::Completed(zeroize::Zeroizing::new(vec![0xBB; 64]))
+        );
+        assert_eq!(
+            opener.sign_calls(),
+            vec![("Yubico YubiKey CCID 01 00".to_owned(), serial(2002))]
+        );
+
+        // A serial mismatch returns NotFound without decrypting or prompting.
+        let missing = card
+            .decrypt(
+                Slot::KeyManagement,
+                KeyAlg::Rsa2048,
+                serial(9999),
+                &[0x00; 256],
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing, CardOperationOutcome::NotFound);
+        assert_eq!(
+            opener.sign_calls().len(),
+            1,
+            "serial mismatch must not reach the card"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_keys_for_slots_does_not_mutate_configured_slots() {
+        let opener = Arc::new(MockPivOpener::new(vec![(
+            "Yubico YubiKey CCID 00 00".to_owned(),
+            mock_piv_entry(1001, "entry-a", 0xAA),
+        )]));
+
+        let card = PivCard::with_opener(
+            super::CardFilter::default(),
+            Some(vec![Slot::Signature]),
+            Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
+            ConnectionMode::Ephemeral,
+            Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
+        );
+
+        // Configured for Signature only (no cert in mock), so default list_keys is empty.
+        assert!(card.list_keys().await.unwrap().is_empty());
+
+        // Caller can still query Authentication explicitly without mutating config.slots.
+        let keys = card
+            .list_keys_for_slots(&[Slot::Authentication, Slot::KeyManagement])
+            .await
+            .unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].slot, Slot::Authentication);
+        assert_eq!(card.executor.driver().config.slots, vec![Slot::Signature]);
+
+        // An empty slot list short-circuits without scanning readers.
+        assert!(card.list_keys_for_slots(&[]).await.unwrap().is_empty());
     }
 }
