@@ -1,10 +1,23 @@
 use keyroost_piv::Slot;
 
-pub(super) fn default_slots() -> Vec<Slot> {
+pub(super) fn default_ssh_slots() -> Vec<Slot> {
     let mut slots = vec![
         Slot::Authentication,
         Slot::CardAuthentication,
         Slot::Signature,
+    ];
+    slots.extend(Slot::retired_all());
+    slots
+}
+
+/// Default PIV slot list for GPG key discovery, including `Slot::KeyManagement` (0x9D).
+#[must_use]
+pub fn default_gpg_slots() -> Vec<Slot> {
+    let mut slots = vec![
+        Slot::Authentication,
+        Slot::Signature,
+        Slot::KeyManagement,
+        Slot::CardAuthentication,
     ];
     slots.extend(Slot::retired_all());
     slots
@@ -89,8 +102,42 @@ pub fn parse_slot(s: &str) -> Result<Slot, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_slot;
+    use super::{default_gpg_slots, default_ssh_slots, parse_slot};
     use keyroost_piv::Slot;
+
+    #[test]
+    fn default_gpg_slots_includes_key_management_and_retired_slots_without_duplicates() {
+        let slots = default_gpg_slots();
+        assert!(slots.contains(&Slot::Authentication));
+        assert!(slots.contains(&Slot::Signature));
+        assert!(slots.contains(&Slot::KeyManagement));
+        assert!(slots.contains(&Slot::CardAuthentication));
+        for n in 1..=20 {
+            assert!(
+                slots.contains(&Slot::Retired(n)),
+                "missing retired slot {n}"
+            );
+        }
+        let mut seen = Vec::new();
+        for slot in &slots {
+            assert!(!seen.contains(slot), "duplicate slot {slot:?}");
+            seen.push(*slot);
+        }
+        assert_eq!(slots.len(), seen.len());
+        assert_eq!(slots.len(), 4 + Slot::retired_all().len());
+    }
+
+    #[test]
+    fn default_ssh_slots_omits_key_management() {
+        let slots = default_ssh_slots();
+        assert!(!slots.contains(&Slot::KeyManagement));
+        assert!(slots.contains(&Slot::Authentication));
+        assert!(slots.contains(&Slot::Signature));
+        assert!(slots.contains(&Slot::CardAuthentication));
+        for n in 1..=20 {
+            assert!(slots.contains(&Slot::Retired(n)));
+        }
+    }
 
     #[test]
     fn parse_slot_accepts_hex_and_named_identifiers() {

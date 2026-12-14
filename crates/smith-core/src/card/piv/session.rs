@@ -101,6 +101,15 @@ impl PivSigner for BoundPivSession<'_, '_> {
     ) -> Result<Vec<u8>, TransportError> {
         self.session.key_agree(slot, alg, peer_public_key)
     }
+
+    fn decrypt(
+        &mut self,
+        slot: Slot,
+        alg: KeyAlg,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, TransportError> {
+        self.session.decrypt(slot, alg, ciphertext)
+    }
 }
 
 impl PivSlotSession for BoundPivSession<'_, '_> {

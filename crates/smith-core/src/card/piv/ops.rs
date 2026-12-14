@@ -23,6 +23,12 @@ pub(super) trait PivSigner {
         alg: KeyAlg,
         peer_public_key: &[u8],
     ) -> Result<Vec<u8>, TransportError>;
+    fn decrypt(
+        &mut self,
+        slot: Slot,
+        alg: KeyAlg,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, TransportError>;
 }
 
 pub(super) trait PivSlotSession: PivSigner {
@@ -299,6 +305,26 @@ pub(super) fn key_agree_in_session(
     )
 }
 
+pub(super) fn decrypt_in_session(
+    session: &mut (impl PivSlotSession + ?Sized),
+    slot: Slot,
+    key_alg: KeyAlg,
+    current_serial: Serial,
+    expected_serial: Serial,
+    ciphertext: &[u8],
+    pin_provider: &dyn PinProvider,
+) -> Result<CardOperationOutcome<Zeroizing<Vec<u8>>>, crate::Error> {
+    run_slot_op_in_session(
+        session,
+        slot,
+        current_serial,
+        expected_serial,
+        pin_provider,
+        PromptOperation::Decrypt,
+        |s| s.decrypt(slot, key_alg, ciphertext).map(Zeroizing::new),
+    )
+}
+
 fn is_piv_wrong_pin(err: &TransportError) -> bool {
     matches!(
         err,
@@ -411,7 +437,7 @@ fn sign_with_policy(
 #[cfg(test)]
 mod tests {
     use super::{
-        PivSigner, PivSlotSession, key_agree_in_session, list_keys_in_session,
+        PivSigner, PivSlotSession, decrypt_in_session, key_agree_in_session, list_keys_in_session,
         read_certificate_in_session, read_certificates_in_session, sign_raw_in_session,
         sign_with_policy,
     };
@@ -480,10 +506,13 @@ mod tests {
         verified_pins: Vec<Vec<u8>>,
         signs: usize,
         key_agrees: usize,
+        decrypts: usize,
         sign_result: Vec<u8>,
         key_agree_result: Vec<u8>,
+        decrypt_result: Vec<u8>,
         sign_error: Option<fn() -> TransportError>,
         key_agree_error: Option<fn() -> TransportError>,
+        decrypt_error: Option<fn() -> TransportError>,
         verify_handler: VerifyHandler,
     }
 
@@ -495,10 +524,13 @@ mod tests {
                 verified_pins: Vec::new(),
                 signs: 0,
                 key_agrees: 0,
+                decrypts: 0,
                 sign_result,
                 key_agree_result: vec![0xCC; 32],
+                decrypt_result: vec![0xDD; 32],
                 sign_error: None,
                 key_agree_error: None,
+                decrypt_error: None,
                 verify_handler: |pin| {
                     if pin == b"123456" {
                         Ok(())
@@ -551,6 +583,22 @@ mod tests {
                 return Err(TransportError::PivSecurityNotSatisfied);
             }
             Ok(self.key_agree_result.clone())
+        }
+
+        fn decrypt(
+            &mut self,
+            _slot: Slot,
+            _alg: KeyAlg,
+            _ciphertext: &[u8],
+        ) -> Result<Vec<u8>, TransportError> {
+            self.decrypts += 1;
+            if let Some(err) = self.decrypt_error {
+                return Err(err());
+            }
+            if !self.verified {
+                return Err(TransportError::PivSecurityNotSatisfied);
+            }
+            Ok(self.decrypt_result.clone())
         }
     }
 
@@ -954,6 +1002,15 @@ mod tests {
         ) -> Result<Vec<u8>, TransportError> {
             self.signer.key_agree(slot, alg, peer_public_key)
         }
+
+        fn decrypt(
+            &mut self,
+            slot: Slot,
+            alg: KeyAlg,
+            ciphertext: &[u8],
+        ) -> Result<Vec<u8>, TransportError> {
+            self.signer.decrypt(slot, alg, ciphertext)
+        }
     }
 
     impl PivSlotSession for MockSlotSession {
@@ -1260,6 +1317,155 @@ mod tests {
         assert_eq!(res, CardOperationOutcome::NotFound);
         assert_eq!(mismatch_session.signer.key_agrees, 0);
         assert_eq!(mismatch_provider.pinentry().prompts(), 0);
+    }
+
+    #[test]
+    fn decrypt_returns_zeroized_plaintext_when_serial_matches() {
+        let mut session = MockSlotSession::new(true, vec![]);
+        let provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+
+        let outcome = decrypt_in_session(
+            &mut session,
+            Slot::KeyManagement,
+            KeyAlg::Rsa2048,
+            serial(42),
+            serial(42),
+            &[0x00; 256],
+            &provider,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CardOperationOutcome::Completed(Zeroizing::new(vec![0xDD; 32]))
+        );
+        assert_eq!(session.signer.decrypts, 1);
+        assert_eq!(session.refreshes, 0);
+        assert_eq!(session.cert_reads, 0);
+    }
+
+    #[test]
+    fn decrypt_prompts_with_decrypt_context_and_user_cancelled_on_cancel() {
+        let mut session = MockSlotSession::new(false, vec![]);
+        let provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+
+        // Once policy: prompts with a Decrypt context after 6982.
+        let outcome = decrypt_in_session(
+            &mut session,
+            Slot::KeyManagement,
+            KeyAlg::Rsa2048,
+            serial(42),
+            serial(42),
+            &[0x00; 256],
+            &provider,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CardOperationOutcome::Completed(Zeroizing::new(vec![0xDD; 32]))
+        );
+        assert_eq!(
+            provider.pinentry().contexts(),
+            vec![PromptContext {
+                operation: PromptOperation::Decrypt,
+                slot: PromptSlot::Piv(Slot::KeyManagement),
+            }]
+        );
+
+        // Cancellation returns UserCancelled without decrypting.
+        let mut cancel_session = MockSlotSession::new(false, vec![]);
+        let cancel_provider = DirectPinProvider::new(MockPinentry::new(None));
+        let res = decrypt_in_session(
+            &mut cancel_session,
+            Slot::KeyManagement,
+            KeyAlg::Rsa2048,
+            serial(42),
+            serial(42),
+            &[0x00; 256],
+            &cancel_provider,
+        )
+        .unwrap();
+        assert_eq!(res, CardOperationOutcome::UserCancelled);
+        // Exactly one failed attempt (6982) before the prompt, then no retry.
+        assert_eq!(cancel_session.signer.decrypts, 1);
+        assert_eq!(cancel_provider.pinentry().prompts(), 1);
+    }
+
+    #[test]
+    fn decrypt_handles_stale_apdu_and_serial_mismatch() {
+        // Stale APDU errors map to NotFound.
+        for (sw1, sw2) in [(0x6A, 0x80), (0x6A, 0x88), (0x69, 0x85)] {
+            let mut stale_session = MockSlotSession::new(true, vec![]);
+            stale_session.signer.decrypt_error = Some(match (sw1, sw2) {
+                (0x6A, 0x80) => || TransportError::Apdu {
+                    label: "GENERAL AUTHENTICATE",
+                    sw1: 0x6A,
+                    sw2: 0x80,
+                },
+                (0x6A, 0x88) => || TransportError::Apdu {
+                    label: "GENERAL AUTHENTICATE",
+                    sw1: 0x6A,
+                    sw2: 0x88,
+                },
+                _ => || TransportError::Apdu {
+                    label: "GENERAL AUTHENTICATE",
+                    sw1: 0x69,
+                    sw2: 0x85,
+                },
+            });
+            let provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+            let res = decrypt_in_session(
+                &mut stale_session,
+                Slot::KeyManagement,
+                KeyAlg::Rsa2048,
+                serial(42),
+                serial(42),
+                &[0x00; 256],
+                &provider,
+            )
+            .unwrap();
+            assert_eq!(res, CardOperationOutcome::NotFound);
+        }
+
+        // Serial mismatch returns NotFound without touching decrypt or pinentry.
+        let mut mismatch_session = MockSlotSession::new(true, vec![]);
+        let mismatch_provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+        let res = decrypt_in_session(
+            &mut mismatch_session,
+            Slot::KeyManagement,
+            KeyAlg::Rsa2048,
+            serial(99),
+            serial(42),
+            &[0x00; 256],
+            &mismatch_provider,
+        )
+        .unwrap();
+        assert_eq!(res, CardOperationOutcome::NotFound);
+        assert_eq!(mismatch_session.signer.decrypts, 0);
+        assert_eq!(mismatch_provider.pinentry().prompts(), 0);
+    }
+
+    #[test]
+    fn decrypt_propagates_non_stale_transport_errors() {
+        let mut session = MockSlotSession::new(true, vec![]);
+        session.signer.decrypt_error = Some(|| TransportError::Apdu {
+            label: "GENERAL AUTHENTICATE",
+            sw1: 0x6A,
+            sw2: 0x82,
+        });
+        let provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+
+        let err = decrypt_in_session(
+            &mut session,
+            Slot::KeyManagement,
+            KeyAlg::Rsa2048,
+            serial(42),
+            serial(42),
+            &[0x00; 256],
+            &provider,
+        )
+        .unwrap_err();
+        assert!(matches!(err, crate::Error::Transport(_)));
     }
 
     #[test]
