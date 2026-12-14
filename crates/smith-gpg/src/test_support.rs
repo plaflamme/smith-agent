@@ -4,11 +4,12 @@ use std::{
 };
 
 use keyroost_openpgp::{AlgorithmAttributes, KeyCrt};
+use keyroost_piv::{KeyAlg, PublicKey as PivPublicKey, Slot};
 use zeroize::Zeroizing;
 
 use smith_core::{
     BoxFuture, Error,
-    card::{CardOperationOutcome, OpenPgpCardStatus, OpenPgpKeyInfo, Serial},
+    card::{CardOperationOutcome, OpenPgpCardStatus, OpenPgpKeyInfo, PivKeyInfo, Serial},
 };
 
 use crate::{
@@ -17,6 +18,11 @@ use crate::{
     },
     keygrip::compute_keygrip,
     openpgp::{OpenPgpCachedKey, ecdh_card_point, prepare_sign_input, x25519_shared_secret_output},
+    piv::{
+        PivCachedKey, encode_piv_public_key_sexp, encode_piv_signature, parse_piv_keyref,
+        piv_ecdh_card_point, piv_key_pair, piv_rsa_n_bits, piv_shared_secret_output,
+        prepare_piv_sign_input,
+    },
     server::GPG_OPENPGP_SLOTS,
     sexp::EncVal,
 };
@@ -334,6 +340,289 @@ impl GpgApplet for MockCard {
                     .map_err(GpgOpError::InvalidData)?;
             Ok(Some(encoded))
         })
+    }
+}
+
+/// Recorded call against the mocked PIV card, mirroring [`MockCallRecord`].
+#[derive(Clone)]
+pub(super) struct MockPivCallRecord {
+    pub(super) slot: Option<Slot>,
+    pub(super) key_alg: Option<KeyAlg>,
+    pub(super) expected_serial: Serial,
+    pub(super) input: Vec<u8>,
+}
+
+struct MockPivState {
+    keys: Vec<PivKeyInfo>,
+    list_calls: usize,
+    disconnect_calls: usize,
+    sign_responses: VecDeque<Result<CardOperationOutcome<Vec<u8>>, Error>>,
+    decrypt_responses: VecDeque<Result<CardOperationOutcome<Vec<u8>>, Error>>,
+    key_agree_responses: VecDeque<Result<CardOperationOutcome<Vec<u8>>, Error>>,
+    sign_calls: Vec<MockPivCallRecord>,
+    decrypt_calls: Vec<MockPivCallRecord>,
+    key_agree_calls: Vec<MockPivCallRecord>,
+}
+
+/// Mocked PIV card applet implementing [`GpgApplet`] with the same pure
+/// helpers as the real `impl GpgApplet for PivCard`, so server-level tests
+/// never touch PC/SC hardware.
+#[derive(Clone)]
+pub(super) struct MockPivCard {
+    state: Arc<Mutex<MockPivState>>,
+}
+
+impl MockPivCard {
+    pub(super) fn new(keys: Vec<PivKeyInfo>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockPivState {
+                keys,
+                list_calls: 0,
+                disconnect_calls: 0,
+                sign_responses: VecDeque::new(),
+                decrypt_responses: VecDeque::new(),
+                key_agree_responses: VecDeque::new(),
+                sign_calls: Vec::new(),
+                decrypt_calls: Vec::new(),
+                key_agree_calls: Vec::new(),
+            })),
+        }
+    }
+
+    pub(super) fn push_sign(&self, resp: Result<CardOperationOutcome<Vec<u8>>, Error>) {
+        self.state.lock().unwrap().sign_responses.push_back(resp);
+    }
+
+    pub(super) fn push_decrypt(&self, resp: Result<CardOperationOutcome<Vec<u8>>, Error>) {
+        self.state.lock().unwrap().decrypt_responses.push_back(resp);
+    }
+
+    pub(super) fn push_key_agree(&self, resp: Result<CardOperationOutcome<Vec<u8>>, Error>) {
+        self.state
+            .lock()
+            .unwrap()
+            .key_agree_responses
+            .push_back(resp);
+    }
+
+    pub(super) fn set_keys(&self, keys: Vec<PivKeyInfo>) {
+        self.state.lock().unwrap().keys = keys;
+    }
+
+    pub(super) fn list_calls(&self) -> usize {
+        self.state.lock().unwrap().list_calls
+    }
+
+    pub(super) fn disconnect_calls(&self) -> usize {
+        self.state.lock().unwrap().disconnect_calls
+    }
+
+    pub(super) fn sign_calls(&self) -> Vec<MockPivCallRecord> {
+        self.state.lock().unwrap().sign_calls.clone()
+    }
+
+    pub(super) fn decrypt_calls(&self) -> Vec<MockPivCallRecord> {
+        self.state.lock().unwrap().decrypt_calls.clone()
+    }
+
+    pub(super) fn key_agree_calls(&self) -> Vec<MockPivCallRecord> {
+        self.state.lock().unwrap().key_agree_calls.clone()
+    }
+}
+
+impl GpgApplet for MockPivCard {
+    type Meta = PivCachedKey;
+
+    fn name(&self) -> &'static str {
+        "MockPiv"
+    }
+
+    fn disconnect(&self) -> BoxFuture<'_, ()> {
+        self.state.lock().unwrap().disconnect_calls += 1;
+        Box::pin(std::future::ready(()))
+    }
+
+    fn list_keys(&self) -> BoxFuture<'_, Result<Vec<(GpgKeyInfo, Self::Meta)>, Error>> {
+        let mut st = self.state.lock().unwrap();
+        st.list_calls += 1;
+        let keys: Vec<(GpgKeyInfo, PivCachedKey)> = st
+            .keys
+            .iter()
+            .map(|k| piv_key_pair(k).expect("test keys must have valid keygrips"))
+            .collect();
+        Box::pin(std::future::ready(Ok(keys)))
+    }
+
+    fn sign_with_meta<'a>(
+        &'a self,
+        meta: &'a Self::Meta,
+        hash_algo: Option<GpgHashAlgo>,
+        digest: &'a [u8],
+    ) -> BoxFuture<'a, Result<CardOperationOutcome<Vec<u8>>, GpgOpError>> {
+        Box::pin(async move {
+            let prepared = prepare_piv_sign_input(meta.key_alg, hash_algo, digest)?;
+            let mut st = self.state.lock().unwrap();
+            st.sign_calls.push(MockPivCallRecord {
+                slot: Some(meta.slot),
+                key_alg: Some(meta.key_alg),
+                expected_serial: meta.serial,
+                input: prepared,
+            });
+            let outcome = st
+                .sign_responses
+                .pop_front()
+                .unwrap_or(Ok(CardOperationOutcome::NotFound))
+                .map_err(GpgOpError::Card)?;
+            match outcome {
+                CardOperationOutcome::Completed(raw_sig) => {
+                    let sexp = encode_piv_signature(meta.key_alg, &raw_sig)
+                        .map_err(|msg| GpgOpError::InvalidData(msg.to_owned()))?;
+                    Ok(CardOperationOutcome::Completed(sexp))
+                }
+                CardOperationOutcome::UserCancelled => Ok(CardOperationOutcome::UserCancelled),
+                CardOperationOutcome::NotFound => Ok(CardOperationOutcome::NotFound),
+            }
+        })
+    }
+
+    fn decrypt_with_meta<'a>(
+        &'a self,
+        meta: &'a Self::Meta,
+        enc_val: &'a EncVal,
+    ) -> BoxFuture<'a, Result<CardOperationOutcome<GpgDecryptOutput>, GpgOpError>> {
+        Box::pin(async move {
+            match (enc_val, meta.key_alg) {
+                (EncVal::Rsa { a }, alg) => {
+                    let Some(n_bits) = piv_rsa_n_bits(alg) else {
+                        return Err(GpgOpError::InvalidData(
+                            "Ciphertext algorithm does not match selected key".to_owned(),
+                        ));
+                    };
+                    let cryptogram = normalize_rsa_cryptogram(a, n_bits)
+                        .map_err(|msg| GpgOpError::InvalidData(msg.to_owned()))?;
+                    let mut st = self.state.lock().unwrap();
+                    st.decrypt_calls.push(MockPivCallRecord {
+                        slot: Some(meta.slot),
+                        key_alg: Some(alg),
+                        expected_serial: meta.serial,
+                        input: cryptogram.into_owned(),
+                    });
+                    let outcome = st
+                        .decrypt_responses
+                        .pop_front()
+                        .unwrap_or(Ok(CardOperationOutcome::NotFound))
+                        .map_err(GpgOpError::Card)?;
+                    let modulus_len = usize::from(n_bits) / 8;
+                    match outcome {
+                        CardOperationOutcome::Completed(block) => {
+                            Ok(CardOperationOutcome::Completed(GpgDecryptOutput {
+                                plaintext: smith_core::rsa::eme_pkcs1_v15_unpad(
+                                    &block,
+                                    modulus_len,
+                                )
+                                .map_err(|err| GpgOpError::InvalidData(err.to_string()))?,
+                                emit_padding_zero: true,
+                            }))
+                        }
+                        CardOperationOutcome::UserCancelled => {
+                            Ok(CardOperationOutcome::UserCancelled)
+                        }
+                        CardOperationOutcome::NotFound => Ok(CardOperationOutcome::NotFound),
+                    }
+                }
+                (
+                    EncVal::Ecdh { e },
+                    KeyAlg::EccP256 | KeyAlg::EccP384 | KeyAlg::EccP521 | KeyAlg::X25519,
+                ) => {
+                    let point = piv_ecdh_card_point(meta.key_alg, e);
+                    let mut st = self.state.lock().unwrap();
+                    st.key_agree_calls.push(MockPivCallRecord {
+                        slot: Some(meta.slot),
+                        key_alg: Some(meta.key_alg),
+                        expected_serial: meta.serial,
+                        input: point.to_vec(),
+                    });
+                    let outcome = st
+                        .key_agree_responses
+                        .pop_front()
+                        .unwrap_or(Ok(CardOperationOutcome::NotFound))
+                        .map_err(GpgOpError::Card)?;
+                    match outcome {
+                        CardOperationOutcome::Completed(secret) => {
+                            Ok(CardOperationOutcome::Completed(GpgDecryptOutput {
+                                plaintext: piv_shared_secret_output(
+                                    meta.key_alg,
+                                    Zeroizing::new(secret),
+                                ),
+                                emit_padding_zero: true,
+                            }))
+                        }
+                        CardOperationOutcome::UserCancelled => {
+                            Ok(CardOperationOutcome::UserCancelled)
+                        }
+                        CardOperationOutcome::NotFound => Ok(CardOperationOutcome::NotFound),
+                    }
+                }
+                _ => Err(GpgOpError::InvalidData(
+                    "Ciphertext algorithm does not match selected key".to_owned(),
+                )),
+            }
+        })
+    }
+
+    fn read_public_key_sexp<'a>(
+        &'a self,
+        keyref: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, GpgOpError>> {
+        Box::pin(async move {
+            let Some(slot) = parse_piv_keyref(keyref) else {
+                return Ok(None);
+            };
+
+            let st = self.state.lock().unwrap();
+            let Some(key) = st.keys.iter().find(|k| k.slot == slot) else {
+                return Err(GpgOpError::NoData("No key in requested slot".to_owned()));
+            };
+
+            let encoded = encode_piv_public_key_sexp(key.key_alg, &key.public_key)
+                .map_err(GpgOpError::InvalidData)?;
+            Ok(Some(encoded))
+        })
+    }
+}
+
+/// Build a PIV key info for tests with a deterministic valid public key.
+pub(super) fn piv_test_key(slot: Slot, key_alg: KeyAlg, serial: u128) -> PivKeyInfo {
+    let public_key = match key_alg {
+        KeyAlg::Rsa1024 | KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => {
+            let modulus_len = usize::from(piv_rsa_n_bits(key_alg).expect("RSA alg")) / 8;
+            let mut modulus = vec![0xA5; modulus_len];
+            modulus[modulus_len - 1] = 0x01;
+            PivPublicKey::Rsa {
+                modulus,
+                exponent: vec![0x01, 0x00, 0x01],
+            }
+        }
+        KeyAlg::EccP256 | KeyAlg::EccP384 | KeyAlg::EccP521 => {
+            let field_len = match key_alg {
+                KeyAlg::EccP256 => 32,
+                KeyAlg::EccP384 => 48,
+                KeyAlg::EccP521 => 66,
+                _ => unreachable!("NIST alg"),
+            };
+            let mut point = vec![0x04];
+            point.extend_from_slice(&vec![0x33; 2 * field_len]);
+            PivPublicKey::Ecc { point }
+        }
+        KeyAlg::Ed25519 | KeyAlg::X25519 => PivPublicKey::Ecc {
+            point: vec![0x44; 32],
+        },
+    };
+    PivKeyInfo {
+        slot,
+        key_alg,
+        public_key,
+        serial: Serial::new(serial).expect("test serial must be non-zero"),
     }
 }
 

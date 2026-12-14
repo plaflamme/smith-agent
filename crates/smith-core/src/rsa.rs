@@ -1,4 +1,4 @@
-//! Shared RSA PKCS#1 v1.5 `DigestInfo` encoding and padding helpers (RFC 8017 §9.2).
+//! Shared RSA PKCS#1 v1.5 `DigestInfo` encoding and padding/unpadding helpers (RFC 8017).
 
 use x509_cert::{
     der::{
@@ -8,6 +8,7 @@ use x509_cert::{
     },
     spki::AlgorithmIdentifier,
 };
+use zeroize::Zeroizing;
 
 use crate::Error;
 
@@ -105,9 +106,47 @@ pub fn emsa_pkcs1_v15_pad(digest_info: &[u8], modulus_len: usize) -> Result<Vec<
     Ok(em)
 }
 
+/// Strip EME-PKCS1-v1_5 (RFC 8017 §7.2.2) type-2 framing (`0x00 || 0x02 || PS || 0x00 || M`)
+/// from a raw RSA decryption block of `modulus_len` bytes into a [`Zeroizing`] buffer.
+///
+/// The validity scan is branch-free over the padding and message bytes so the padding
+/// structure is not leaked through timing; the plaintext is only returned for structurally
+/// valid blocks and stays zeroized end-to-end.
+///
+/// # Errors
+///
+/// Returns [`Error::Card`] when the block length does not match `modulus_len` or the
+/// PKCS#1 v1.5 framing is malformed.
+pub fn eme_pkcs1_v15_unpad(block: &[u8], modulus_len: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if block.len() != modulus_len || modulus_len < 11 {
+        return Err(Error::Card(
+            "RSA decryption block length does not match modulus".into(),
+        ));
+    }
+
+    // Constant-time RFC 8017 §7.2.2 (EME-PKCS1-v1_5) validation:
+    // block[0] == 0x00, block[1] == 0x02, PS is at least 8 non-zero octets
+    // (0x01..=0xFF), terminated by the first 0x00 separator (at index >= 10).
+    let invalid = u8::from(block[0] != 0x00) | u8::from(block[1] != 0x02);
+    let mut sep_found = 0u8;
+    let mut sep_idx = 0usize;
+    for (i, &byte) in block.iter().enumerate().skip(2) {
+        let is_zero = u8::from(byte == 0x00);
+        let is_first_zero = is_zero & (sep_found ^ 1);
+        sep_idx |= i * usize::from(is_first_zero);
+        sep_found |= is_zero;
+    }
+
+    if invalid != 0 || sep_found == 0 || sep_idx < 10 {
+        return Err(Error::Card("Malformed PKCS#1 v1.5 decryption block".into()));
+    }
+
+    Ok(Zeroizing::new(block[sep_idx + 1..].to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RsaDigestHash, emsa_pkcs1_v15_pad, encode_digest_info};
+    use super::{RsaDigestHash, eme_pkcs1_v15_unpad, emsa_pkcs1_v15_pad, encode_digest_info};
 
     #[test]
     fn encode_digest_info_matches_rfc8017_vectors() {
@@ -182,5 +221,48 @@ mod tests {
         assert_eq!(&padded[256 - di.len()..], di.as_slice());
 
         assert!(emsa_pkcs1_v15_pad(&di, di.len() + 10).is_err());
+    }
+
+    #[test]
+    fn eme_pkcs1_v15_unpad_strips_type2_framing() {
+        // Message containing an embedded 0x00 byte to ensure only the first
+        // separator after PS is consumed.
+        let message = b"session\x00key-material";
+        let ps_len = 256 - 3 - message.len();
+        let mut block = vec![0x00, 0x02];
+        // Type-2 padding consists of arbitrary non-zero octets (0x01..=0xFF).
+        for i in 0..ps_len {
+            block.push(u8::try_from((i % 255) + 1).unwrap());
+        }
+        block.push(0x00);
+        block.extend_from_slice(message);
+
+        let unpadded = eme_pkcs1_v15_unpad(&block, 256).unwrap();
+        assert_eq!(&*unpadded, message);
+
+        // Wrong block length.
+        assert!(eme_pkcs1_v15_unpad(&block[..255], 256).is_err());
+
+        // Bad leading byte.
+        let mut bad_leading = block.clone();
+        bad_leading[0] = 0x01;
+        assert!(eme_pkcs1_v15_unpad(&bad_leading, 256).is_err());
+
+        // Bad type byte.
+        let mut bad_type = block.clone();
+        bad_type[1] = 0x01;
+        assert!(eme_pkcs1_v15_unpad(&bad_type, 256).is_err());
+
+        // PS shorter than 8 bytes.
+        let mut short_ps = vec![0x00, 0x02];
+        short_ps.extend([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        short_ps.push(0x00);
+        short_ps.extend_from_slice(&vec![0u8; 256 - 10]);
+        assert!(eme_pkcs1_v15_unpad(&short_ps, 256).is_err());
+
+        // No separator at all.
+        let mut no_sep = vec![0x00, 0x02];
+        no_sep.extend(std::iter::repeat_n(0x42, 254));
+        assert!(eme_pkcs1_v15_unpad(&no_sep, 256).is_err());
     }
 }

@@ -2354,7 +2354,9 @@ dependencies = [
 name = "smith-gpg"
 version = "0.1.0"
 dependencies = [
+ "der 0.8.3",
  "keyroost-openpgp",
+ "keyroost-piv",
  "keyroost-transport",
  "pcsc",
  "sha1",

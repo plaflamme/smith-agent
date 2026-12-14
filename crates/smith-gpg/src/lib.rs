@@ -1,6 +1,7 @@
 pub mod backend;
 pub(crate) mod keygrip;
 pub(crate) mod openpgp;
+pub(crate) mod piv;
 pub(crate) mod scd;
 pub(crate) mod server;
 pub(crate) mod sexp;

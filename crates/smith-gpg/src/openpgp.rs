@@ -354,7 +354,7 @@ pub(crate) fn encode_openpgp_public_key_sexp(
     }
 }
 
-fn normalize_25519_readkey_point(curve: Curve, point: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn normalize_25519_readkey_point(curve: Curve, point: &[u8]) -> Result<Vec<u8>, String> {
     match point {
         [0x40, rest @ ..] if rest.len() == 32 => Ok(point.to_vec()),
         _ if point.len() == 32 => {
@@ -371,7 +371,7 @@ fn normalize_25519_readkey_point(curve: Curve, point: &[u8]) -> Result<Vec<u8>, 
     }
 }
 
-const fn libgcrypt_curve_name(curve: Curve) -> &'static str {
+pub(crate) const fn libgcrypt_curve_name(curve: Curve) -> &'static str {
     match curve {
         Curve::Ed25519 => "Ed25519",
         Curve::X25519 => "Curve25519",

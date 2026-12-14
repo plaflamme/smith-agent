@@ -5,7 +5,9 @@ edition.workspace = true
 description = "GPG agent (Assuan) and SCD protocol frontend for smith-agent"
 
 [dependencies]
+der = "0.8"
 keyroost-openpgp = { workspace = true }
+keyroost-piv = { workspace = true }
 keyroost-transport = { workspace = true }
 sha1 = "0.11"
 smith-core = { path = "../smith-core" }
