@@ -7,12 +7,12 @@ use smith_core::Error;
 
 /// A 20-byte libgcrypt keygrip (SHA-1 digest of canonical public-key parameters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Keygrip([u8; 20]);
+pub struct Keygrip([u8; 20]);
 
 impl Keygrip {
     /// Returns the raw 20-byte keygrip digest.
     #[must_use]
-    pub(crate) const fn as_bytes(&self) -> &[u8; 20] {
+    pub const fn as_bytes(&self) -> &[u8; 20] {
         &self.0
     }
 }
@@ -90,7 +90,7 @@ pub(crate) fn compute_keygrip(
     }
 }
 
-fn rsa_keygrip(modulus: &[u8]) -> Result<Keygrip, Error> {
+pub(crate) fn rsa_keygrip(modulus: &[u8]) -> Result<Keygrip, Error> {
     let stripped = strip_leading_zeros(modulus);
     if stripped.is_empty() {
         return Err(Error::Card(
@@ -107,7 +107,7 @@ fn rsa_keygrip(modulus: &[u8]) -> Result<Keygrip, Error> {
     Ok(Keygrip(hasher.finalize().into()))
 }
 
-fn ecc_keygrip(curve: Curve, point: &[u8]) -> Result<Keygrip, Error> {
+pub(crate) fn ecc_keygrip(curve: Curve, point: &[u8]) -> Result<Keygrip, Error> {
     let q = normalize_ecc_point(curve, point)?;
     let params = curve_params(curve);
 

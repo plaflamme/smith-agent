@@ -2356,6 +2356,7 @@ version = "0.1.0"
 dependencies = [
  "keyroost-openpgp",
  "keyroost-transport",
+ "pcsc",
  "sha1",
  "smith-core",
  "tokio",

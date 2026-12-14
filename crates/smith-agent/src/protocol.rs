@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use smith_age::AgeAgent;
 use smith_core::{AgentContext, ProtocolAgent};
-use smith_gpg::GpgAgent;
+use smith_gpg::{
+    GpgAgent,
+    backend::{CachedGpgBackend, GpgBackend},
+};
 use smith_ssh::{
     SshAgent,
     backend::{CachedSshBackend, SshBackend},
@@ -106,8 +109,10 @@ impl Protocol {
                         "gpg protocol requires OpenPGP options",
                     ));
                 };
+                let backends: Vec<Arc<dyn GpgBackend>> =
+                    vec![Arc::new(CachedGpgBackend::new(openpgp))];
                 Ok(Arc::new(GpgAgent::new(
-                    openpgp,
+                    backends,
                     Arc::clone(&ctx.pin_provider),
                     socket_name,
                     ctx.gpg_version.clone(),

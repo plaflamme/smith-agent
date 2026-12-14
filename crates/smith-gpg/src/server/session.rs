@@ -30,9 +30,9 @@ pub(super) async fn handle_option<W: AsyncWrite + Unpin>(
     write_line(writer, "OK").await
 }
 
-pub(super) async fn handle_getinfo<W: AsyncWrite + Unpin, C>(
+pub(super) async fn handle_getinfo<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
     let mut parts = args.split_whitespace();

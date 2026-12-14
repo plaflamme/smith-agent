@@ -1,40 +1,30 @@
 use std::fmt::Write as _;
 
 use keyroost_openpgp::{
-    AlgorithmAttributes, Curve, KeyCrt, PublicKey, aid_manufacturer_id, manufacturer_name,
-    parse_algorithm_attributes,
+    AlgorithmAttributes, Curve, aid_manufacturer_id, manufacturer_name, parse_algorithm_attributes,
 };
 use tokio::io::AsyncWrite;
-use tracing::{trace, warn};
+use tracing::trace;
 
 use smith_core::{
     assuan::{GPG_ERR_INV_DATA, GPG_ERR_NO_DATA, GPG_ERR_NOT_IMPLEMENTED, GPG_ERR_UNKNOWN_COMMAND},
-    card::{OpenPgpCardStatus, OpenPgpKeyInfo},
+    card::OpenPgpCardStatus,
 };
 
 use crate::{
-    backend::GpgCardBackend,
-    keygrip::compute_keygrip,
-    server::{
-        GPG_OPENPGP_SLOTS, ServerContext, map_card_error, send_data_bytes, send_err, split_command,
-        write_line,
-    },
-    sexp::{encode_ecc_public_key, encode_rsa_public_key},
+    backend::GpgOpError,
+    server::{ServerContext, map_card_error, send_data_bytes, send_err, split_command, write_line},
 };
 
 /// Conservative read-only `EXTCAP` capabilities line for `OpenPGP` card emulation.
 const READ_ONLY_EXTCAP: &str = "gc=0 ki=0 fc=0 pd=0 mcl3=0 aac=0 sm=0 si=0 dec=0 bt=0";
 
 /// Dispatch a read-only `SCD <subcmd> [args]` command.
-pub(super) async fn handle_scd<W, C>(
+pub(super) async fn handle_scd<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     let trimmed = args.trim();
     if trimmed.is_empty() {
         return send_err(writer, GPG_ERR_INV_DATA, "Missing SCD subcommand").await;
@@ -68,33 +58,39 @@ where
     }
 }
 
-async fn fetch_status<W, C>(
-    ctx: &ServerContext<C>,
+/// Fetch the `OpenPGP` card status from whichever backend provides one.
+async fn fetch_status<W: AsyncWrite + Unpin>(
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<Option<OpenPgpCardStatus>, std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
-    match ctx.card.card_status().await {
-        Ok(status) => Ok(Some(status)),
-        Err(err) => {
-            let (code, msg) = map_card_error(&err);
-            send_err(writer, code, &msg).await?;
-            Ok(None)
+) -> Result<Option<OpenPgpCardStatus>, std::io::Error> {
+    let mut first_err = None;
+    for backend in &ctx.backends {
+        match backend.openpgp_status().await {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
     }
+
+    if let Some(err) = first_err {
+        let (code, msg) = map_card_error(&err);
+        send_err(writer, code, &msg).await?;
+        return Ok(None);
+    }
+
+    send_err(writer, GPG_ERR_NOT_IMPLEMENTED, "No OpenPGP card backend").await?;
+    Ok(None)
 }
 
-async fn handle_serialno<W, C>(
+async fn handle_serialno<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     for token in args.split_whitespace() {
         if let Some(demand) = token.strip_prefix("--demand=") {
             if !demand.eq_ignore_ascii_case("openpgp") {
@@ -127,15 +123,11 @@ where
     write_line(writer, "OK").await
 }
 
-async fn handle_getinfo<W, C>(
+async fn handle_getinfo<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     let Some(what) = args.split_whitespace().next() else {
         return send_err(writer, GPG_ERR_INV_DATA, "Missing SCD GETINFO subcommand").await;
     };
@@ -167,15 +159,11 @@ where
     }
 }
 
-async fn handle_learn<W, C>(
+async fn handle_learn<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     let mut only_keypairinfo = false;
     for token in args.split_whitespace() {
         match token {
@@ -192,28 +180,27 @@ where
     emit_learn(ctx, writer, true, only_keypairinfo).await
 }
 
-/// Probe the card and optionally emit Assuan `S ...` status lines for `SCD LEARN` / `LEARN`.
-pub(super) async fn emit_learn<W, C>(
-    ctx: &ServerContext<C>,
+/// Probe the cards and optionally emit Assuan `S ...` status lines for `SCD LEARN` / `LEARN`.
+pub(super) async fn emit_learn<W: AsyncWrite + Unpin>(
+    ctx: &ServerContext,
     writer: &mut W,
     send_info: bool,
     only_keypairinfo: bool,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     let Some(status) = fetch_status(ctx, writer).await? else {
         return Ok(());
     };
 
-    let keys = match ctx.card.list_keys(&GPG_OPENPGP_SLOTS).await {
-        Ok(keys) => keys,
-        Err(err) => {
-            let (code, msg) = map_card_error(&err);
-            return send_err(writer, code, &msg).await;
+    let mut keys = Vec::new();
+    for backend in &ctx.backends {
+        match backend.list_keys().await {
+            Ok(mut backend_keys) => keys.append(&mut backend_keys),
+            Err(err) => {
+                let (code, msg) = map_card_error(&err);
+                return send_err(writer, code, &msg).await;
+            }
         }
-    };
+    }
 
     trace!(
         key_count = keys.len(),
@@ -244,15 +231,11 @@ where
     write_line(writer, "OK").await
 }
 
-async fn handle_readkey<W, C>(
+async fn handle_readkey<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     let mut keyref: Option<&str> = None;
     for token in args.split_whitespace() {
         if token == "--advanced" {
@@ -275,41 +258,36 @@ where
         return send_err(writer, GPG_ERR_INV_DATA, "Missing keyref for SCD READKEY").await;
     };
 
-    let Some(slot) = parse_openpgp_keyref(keyref) else {
-        return send_err(writer, GPG_ERR_INV_DATA, "Invalid OpenPGP keyref").await;
-    };
+    trace!(keyref = %keyref, "handling SCD READKEY");
 
-    trace!(keyref = %keyref, ?slot, "handling SCD READKEY");
-    let keys = match ctx.card.list_keys(&[slot]).await {
-        Ok(keys) => keys,
-        Err(err) => {
-            let (code, msg) = map_card_error(&err);
-            return send_err(writer, code, &msg).await;
+    let mut first_err = None;
+    for backend in &ctx.backends {
+        match backend.read_public_key_sexp(keyref).await {
+            Ok(Some(encoded)) => {
+                send_data_bytes(writer, &encoded).await?;
+                return write_line(writer, "OK").await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-    };
+    }
 
-    let Some(key) = keys.into_iter().find(|k| k.slot == slot) else {
-        return send_err(writer, GPG_ERR_NO_DATA, "No key in requested slot").await;
-    };
-
-    let encoded = match encode_public_key_sexp(key.attrs, &key.public_key) {
-        Ok(bytes) => bytes,
-        Err(msg) => return send_err(writer, GPG_ERR_INV_DATA, &msg).await,
-    };
-
-    send_data_bytes(writer, &encoded).await?;
-    write_line(writer, "OK").await
+    let err = first_err.unwrap_or_else(|| {
+        GpgOpError::InvalidData(format!("Invalid keyref for SCD READKEY: {keyref}"))
+    });
+    let (code, msg) = err.into_assuan();
+    send_err(writer, code, &msg).await
 }
 
-async fn handle_getattr<W, C>(
+async fn handle_getattr<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
-) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-    C: GpgCardBackend,
-{
+) -> Result<(), std::io::Error> {
     let Some(attr) = args.split_whitespace().next() else {
         return send_err(writer, GPG_ERR_INV_DATA, "Missing attribute name").await;
     };
@@ -443,18 +421,14 @@ async fn emit_key_attrs<W: AsyncWrite + Unpin>(
 
 async fn emit_keypairinfo<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    keys: &[OpenPgpKeyInfo],
+    keys: &[crate::backend::GpgKeyInfo],
 ) -> Result<(), std::io::Error> {
-    for key in keys {
-        match compute_keygrip(key.attrs, &key.public_key) {
-            Ok(kg) => {
-                let idstr = slot_idstr(key.slot);
-                write_line(writer, &format!("S KEYPAIRINFO {kg} {idstr}")).await?;
-            }
-            Err(err) => {
-                warn!(slot = ?key.slot, "skipping OpenPGP slot with invalid keygrip: {err}");
-            }
-        }
+    for info in keys {
+        write_line(
+            writer,
+            &format!("S KEYPAIRINFO {} {}", info.keygrip, info.idstr),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -497,107 +471,6 @@ const fn scd_key_attr_curve_name(curve: Curve) -> &'static str {
     }
 }
 
-const fn libgcrypt_curve_name(curve: Curve) -> &'static str {
-    match curve {
-        Curve::Ed25519 => "Ed25519",
-        Curve::X25519 => "Curve25519",
-        Curve::NistP256 => "NIST P-256",
-        Curve::NistP384 => "NIST P-384",
-        Curve::NistP521 => "NIST P-521",
-        Curve::Secp256k1 => "secp256k1",
-        Curve::BrainpoolP256r1 => "brainpoolP256r1",
-        Curve::BrainpoolP384r1 => "brainpoolP384r1",
-        Curve::BrainpoolP512r1 => "brainpoolP512r1",
-    }
-}
-
-const fn slot_idstr(slot: KeyCrt) -> &'static str {
-    match slot {
-        KeyCrt::Sign => "OPENPGP.1",
-        KeyCrt::Decrypt => "OPENPGP.2",
-        KeyCrt::Auth => "OPENPGP.3",
-    }
-}
-
-fn parse_openpgp_keyref(keyref: &str) -> Option<KeyCrt> {
-    match keyref.to_ascii_uppercase().as_str() {
-        "OPENPGP.1" => Some(KeyCrt::Sign),
-        "OPENPGP.2" => Some(KeyCrt::Decrypt),
-        "OPENPGP.3" => Some(KeyCrt::Auth),
-        _ => None,
-    }
-}
-
-fn encode_std_mpi(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let first_non_zero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-    let stripped = &bytes[first_non_zero..];
-    if stripped.is_empty() {
-        return Err("RSA public key integer is empty or zero".to_owned());
-    }
-    if stripped[0] & 0x80 != 0 {
-        let mut out = Vec::with_capacity(stripped.len() + 1);
-        out.push(0x00);
-        out.extend_from_slice(stripped);
-        Ok(out)
-    } else {
-        Ok(stripped.to_vec())
-    }
-}
-
-fn encode_public_key_sexp(
-    attrs: AlgorithmAttributes,
-    pubkey: &PublicKey,
-) -> Result<Vec<u8>, String> {
-    match (attrs, pubkey) {
-        (AlgorithmAttributes::Rsa(_), PublicKey::Rsa { modulus, exponent }) => {
-            let n = encode_std_mpi(modulus)?;
-            let e = encode_std_mpi(exponent)?;
-            Ok(encode_rsa_public_key(&n, &e))
-        }
-        (AlgorithmAttributes::Ecc { curve, .. }, PublicKey::Ecc { point }) => {
-            let curve_name = libgcrypt_curve_name(curve);
-            match curve {
-                Curve::Ed25519 => {
-                    let q = normalize_25519_readkey_point(curve, point)?;
-                    Ok(encode_ecc_public_key(curve_name, Some("eddsa"), &q))
-                }
-                Curve::X25519 => {
-                    let q = normalize_25519_readkey_point(curve, point)?;
-                    Ok(encode_ecc_public_key(curve_name, Some("djb-tweak"), &q))
-                }
-                _ => {
-                    let expected_len = 1 + 2 * curve.field_len();
-                    if point.len() != expected_len || point.first() != Some(&0x04) {
-                        return Err(format!(
-                            "invalid {} public point: expected {expected_len}-byte uncompressed point",
-                            curve.label()
-                        ));
-                    }
-                    Ok(encode_ecc_public_key(curve_name, None, point))
-                }
-            }
-        }
-        _ => Err("algorithm attributes do not match public key type".to_owned()),
-    }
-}
-
-fn normalize_25519_readkey_point(curve: Curve, point: &[u8]) -> Result<Vec<u8>, String> {
-    match point {
-        [0x40, rest @ ..] if rest.len() == 32 => Ok(point.to_vec()),
-        _ if point.len() == 32 => {
-            let mut out = Vec::with_capacity(33);
-            out.push(0x40);
-            out.extend_from_slice(point);
-            Ok(out)
-        }
-        _ => Err(format!(
-            "invalid {} public point length: expected 32 bytes (or 33 with 0x40 prefix), got {}",
-            curve.label(),
-            point.len()
-        )),
-    }
-}
-
 fn encode_hex_upper(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -625,7 +498,7 @@ mod tests {
     };
 
     use crate::{
-        backend::GpgKeyCache,
+        backend::CachedGpgBackend,
         keygrip::{Keygrip, compute_keygrip},
         server::{DEFAULT_AGENT_VERSION, serve_connection},
         sexp::Sexp,
@@ -786,9 +659,8 @@ mod tests {
         let handle = tokio::spawn(async move {
             let _ = serve_connection(
                 server_stream,
-                card,
+                vec![Arc::new(CachedGpgBackend::new(card))],
                 Arc::new(DirectPinProvider::new(SystemPinentry::default())),
-                GpgKeyCache::new(),
                 None,
                 version,
             )

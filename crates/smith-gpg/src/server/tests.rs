@@ -1,6 +1,7 @@
 use super::*;
-use crate::backend::GpgCachedKey;
+use crate::backend::{CachedGpgBackend, GpgBackend, GpgHashAlgo, GpgKeyInfo};
 use crate::keygrip::compute_keygrip;
+use crate::openpgp::OpenPgpCachedKey;
 use crate::sexp::{Sexp, encode_decrypt_value, encode_ecdsa_sig, encode_eddsa_sig, encode_rsa_sig};
 use crate::test_support::MockCard;
 use keyroost_openpgp::{
@@ -159,7 +160,21 @@ impl TestClient {
 async fn spawn_server(
     card: MockCard,
     pin_provider: Option<Arc<dyn PinProvider>>,
-    key_cache: GpgKeyCache,
+    socket_name: Option<String>,
+    version: String,
+) -> (TestClient, tokio::task::JoinHandle<()>) {
+    spawn_backends(
+        vec![Arc::new(CachedGpgBackend::new(card))],
+        pin_provider,
+        socket_name,
+        version,
+    )
+    .await
+}
+
+async fn spawn_backends(
+    backends: Vec<Arc<dyn GpgBackend>>,
+    pin_provider: Option<Arc<dyn PinProvider>>,
     socket_name: Option<String>,
     version: String,
 ) -> (TestClient, tokio::task::JoinHandle<()>) {
@@ -167,15 +182,7 @@ async fn spawn_server(
         pin_provider.unwrap_or_else(|| Arc::new(DirectPinProvider::new(SystemPinentry::default())));
     let (client_stream, server_stream) = tokio::io::duplex(16 * 1024);
     let handle = tokio::spawn(async move {
-        let _ = serve_connection(
-            server_stream,
-            card,
-            pin_provider,
-            key_cache,
-            socket_name,
-            version,
-        )
-        .await;
+        let _ = serve_connection(server_stream, backends, pin_provider, socket_name, version).await;
     });
     let (r, w) = tokio::io::split(client_stream);
     let mut client = TestClient {
@@ -189,14 +196,8 @@ async fn spawn_server(
 
 #[tokio::test]
 async fn getinfo_version_reports_configured_version() {
-    let (mut client, handle) = spawn_server(
-        MockCard::new(vec![]),
-        None,
-        GpgKeyCache::new(),
-        None,
-        "2.5.1".to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(MockCard::new(vec![]), None, None, "2.5.1".to_owned()).await;
 
     let (_, data, term) = client.command("GETINFO version").await;
     assert_eq!(term, "OK");
@@ -212,7 +213,6 @@ async fn session_commands_getinfo_option_and_comments() {
     let (mut client, handle) = spawn_server(
         MockCard::new(vec![]),
         None,
-        GpgKeyCache::new(),
         Some("/run/user/1000/S.gpg-agent".to_owned()),
         DEFAULT_AGENT_VERSION.to_owned(),
     )
@@ -272,14 +272,8 @@ async fn learn_command_respects_sendinfo_and_force() {
     let (sig_info, _) = ed25519_key_info(KeyCrt::Sign, 42);
     let card = MockCard::new(vec![sig_info]);
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     let (status, _, term) = client.command("LEARN").await;
     assert_eq!(term, "OK");
@@ -308,14 +302,8 @@ async fn havekey_match_miss_and_list() {
     let (dec_info, dec_kg) = x25519_key_info(KeyCrt::Decrypt, 42);
     let card = MockCard::new(vec![sig_info, dec_info]);
 
-    let (mut client, handle) = spawn_server(
-        card,
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card, None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     // --list returns concatenated raw 20-byte keygrips
     let (_, data, term) = client.command("HAVEKEY --list").await;
@@ -354,14 +342,8 @@ async fn keyinfo_single_list_and_data_modes() {
     let (auth_info, auth_kg) = ecdsa_p256_key_info(KeyCrt::Auth, 42);
     let card = MockCard::new(vec![sig_info, dec_info, auth_info]);
 
-    let (mut client, handle) = spawn_server(
-        card,
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card, None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     // --list emits S KEYINFO lines
     let (status, _, term) = client.command("KEYINFO --list").await;
@@ -418,14 +400,8 @@ async fn pksign_rsa_ecdsa_ed25519_and_inquire_data() {
     ed_raw.extend_from_slice(&[0x44; 32]);
     card.push_sign(Ok(CardOperationOutcome::Completed(ed_raw)));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     // Configure pinentry OPTIONs (accepted as no-op) and SETKEYDESC (+ as space and %2B as '+')
     assert_eq!(client.command("OPTION ttyname=/dev/pts/7").await.2, "OK");
@@ -483,8 +459,7 @@ async fn pksign_rsa_ecdsa_ed25519_and_inquire_data() {
     assert_eq!(calls[1].slot, Some(KeyCrt::Auth));
     assert_eq!(calls[2].slot, Some(KeyCrt::Decrypt));
 
-    let mut expected_rsa_in = SHA256_DIGEST_INFO_PREFIX.to_vec();
-    expected_rsa_in.extend_from_slice(&[0xAB; 32]);
+    let expected_rsa_in = GpgHashAlgo::Sha256.digest_info(&[0xAB; 32]).unwrap();
     assert_eq!(calls[0].input, expected_rsa_in);
 
     assert_eq!(calls[1].input, vec![0xCD; 32]);
@@ -505,14 +480,8 @@ async fn pkdecrypt_rsa_x25519_and_inquire_cancel() {
     )));
     card.push_ecdh_decrypt(Ok(CardOperationOutcome::Completed(vec![0x77; 32])));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     // 1. RSA decryption
     assert_eq!(client.command(&format!("SETKEY {rsa_kg}")).await.2, "OK");
@@ -563,14 +532,8 @@ async fn pkdecrypt_handles_binary_inquire_and_strips_x25519_prefix() {
     let card = MockCard::new(vec![x25519_info]);
     card.push_ecdh_decrypt(Ok(CardOperationOutcome::Completed(vec![0xAB; 32])));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     assert_eq!(client.command(&format!("SETKEY {x25519_kg}")).await.2, "OK");
     let (_, _, term) = client.command("PKDECRYPT").await;
@@ -634,14 +597,8 @@ async fn pkdecrypt_normalizes_rsa_mpi_to_modulus_len() {
         b"rsa4096-session-2".to_vec(),
     )));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     assert_eq!(client.command(&format!("SETKEY {rsa_kg}")).await.2, "OK");
 
@@ -722,7 +679,7 @@ async fn clear_passphrase_and_reloadagent_clear_caches_and_disconnect() {
     let (pin_provider, _sweeper) =
         MemoryCachedPinProvider::new(SystemPinentry::default(), Duration::from_secs(60), None);
     let pin_provider = Arc::new(pin_provider);
-    let key_cache = GpgKeyCache::new();
+    let backend = Arc::new(CachedGpgBackend::new(card.clone()));
 
     pin_provider.seed_pin(
         Applet::OpenPgp,
@@ -730,18 +687,17 @@ async fn clear_passphrase_and_reloadagent_clear_caches_and_disconnect() {
         SecretBox::from(Box::<str>::from("123456")),
     );
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
+    let (mut client, handle) = spawn_backends(
+        vec![Arc::clone(&backend) as Arc<dyn GpgBackend>],
         Some(Arc::clone(&pin_provider) as Arc<dyn PinProvider>),
-        key_cache.clone(),
         None,
         DEFAULT_AGENT_VERSION.to_owned(),
     )
     .await;
 
-    // Populate key_cache via HAVEKEY
+    // Populate the backend key cache via HAVEKEY
     assert_eq!(client.command(&format!("HAVEKEY {sig_kg}")).await.2, "OK");
-    assert!(key_cache.get(&sig_kg).is_some());
+    assert!(backend.cached_key(sig_kg).is_some());
 
     // CLEAR_PASSPHRASE clears caches & disconnects
     assert_eq!(
@@ -753,7 +709,7 @@ async fn clear_passphrase_and_reloadagent_clear_caches_and_disconnect() {
             .cached_pin(Applet::OpenPgp, Serial::new(1).unwrap())
             .is_none()
     );
-    assert!(key_cache.get(&sig_kg).is_none());
+    assert!(backend.cached_key(sig_kg).is_none());
     assert_eq!(card.disconnect_calls(), 1);
 
     // Re-populate and test RELOADAGENT
@@ -763,7 +719,7 @@ async fn clear_passphrase_and_reloadagent_clear_caches_and_disconnect() {
         SecretBox::from(Box::<str>::from("654321")),
     );
     assert_eq!(client.command(&format!("HAVEKEY {sig_kg}")).await.2, "OK");
-    assert!(key_cache.get(&sig_kg).is_some());
+    assert!(backend.cached_key(sig_kg).is_some());
 
     assert_eq!(client.command("RELOADAGENT").await.2, "OK");
     assert!(
@@ -771,7 +727,7 @@ async fn clear_passphrase_and_reloadagent_clear_caches_and_disconnect() {
             .cached_pin(Applet::OpenPgp, Serial::new(1).unwrap())
             .is_none()
     );
-    assert!(key_cache.get(&sig_kg).is_none());
+    assert!(backend.cached_key(sig_kg).is_none());
     assert_eq!(card.disconnect_calls(), 2);
 
     client.command("BYE").await;
@@ -787,14 +743,8 @@ async fn user_cancel_and_wrong_pin_map_to_gpg_error_codes() {
         tries_remaining: Some(2),
     })));
 
-    let (mut client, handle) = spawn_server(
-        card,
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card, None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     assert_eq!(client.command(&format!("SIGKEY {ed_kg}")).await.2, "OK");
     let digest = "11".repeat(32);
@@ -824,32 +774,35 @@ async fn cache_miss_and_stale_card_rescan_on_sign() {
     let (ed_info_old, ed_kg) = ed25519_key_info(KeyCrt::Sign, 10);
     let (ed_info_new, _) = ed25519_key_info(KeyCrt::Sign, 20);
     let card = MockCard::new(vec![ed_info_old]);
-    let key_cache = GpgKeyCache::new();
+    let backend = Arc::new(CachedGpgBackend::new(card.clone()));
 
     // Pre-seed cache with serial 10
-    key_cache.replace([(
+    backend.seed_cache(
         ed_kg,
-        GpgCachedKey {
+        GpgKeyInfo {
+            keygrip: ed_kg,
+            card_id: "D276000124010304".to_owned(),
+            idstr: "OPENPGP.1".to_owned(),
+        },
+        OpenPgpCachedKey {
             slot: KeyCrt::Sign,
             attrs: AlgorithmAttributes::Ecc {
                 kind: EccKind::EdDsa,
                 curve: Curve::Ed25519,
                 import_with_public_key: false,
             },
-            aid: test_aid(),
             serial: Serial::new(10).unwrap(),
         },
-    )]);
+    );
 
     // Card now holds serial 20; first sign returns NotFound, retry after rescan succeeds.
     card.set_keys(vec![ed_info_new]);
     card.push_sign(Ok(CardOperationOutcome::NotFound));
     card.push_sign(Ok(CardOperationOutcome::Completed(vec![0x99; 64])));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
+    let (mut client, handle) = spawn_backends(
+        vec![Arc::clone(&backend) as Arc<dyn GpgBackend>],
         None,
-        key_cache.clone(),
         None,
         DEFAULT_AGENT_VERSION.to_owned(),
     )
@@ -862,17 +815,26 @@ async fn cache_miss_and_stale_card_rescan_on_sign() {
     assert_eq!(term, "OK");
     assert_eq!(data, encode_eddsa_sig(&[0x99; 32], &[0x99; 32]));
 
-    // Exactly one rescan happened, and cache now holds serial 20.
+    // Exactly one rescan happened.
     assert_eq!(card.list_calls(), 1);
-    assert_eq!(
-        key_cache.get(&ed_kg).unwrap().serial,
-        Serial::new(20).unwrap()
-    );
 
     let calls = card.sign_calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].expected_serial, Serial::new(10).unwrap());
     assert_eq!(calls[1].expected_serial, Serial::new(20).unwrap());
+
+    // The cache was refreshed to serial 20: a second sign hits the cache without
+    // another scan and uses the fresh serial.
+    card.push_sign(Ok(CardOperationOutcome::Completed(vec![0x88; 64])));
+    assert_eq!(client.command(&format!("SIGKEY {ed_kg}")).await.2, "OK");
+    assert_eq!(client.command(&format!("SETHASH 8 {digest}")).await.2, "OK");
+    let (_, _, term) = client.command("PKSIGN").await;
+    assert_eq!(term, "OK");
+
+    assert_eq!(card.list_calls(), 1);
+    let calls = card.sign_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].expected_serial, Serial::new(20).unwrap());
 
     client.command("BYE").await;
     handle.await.unwrap();
@@ -884,14 +846,8 @@ async fn reset_clears_key_hash_desc_and_overlong_line_is_rejected() {
     let card = MockCard::new(vec![ed_info]);
     card.push_sign(Ok(CardOperationOutcome::Completed(vec![0x55; 64])));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     assert_eq!(client.command("OPTION ttyname=/dev/pts/9").await.2, "OK");
     assert_eq!(client.command(&format!("SIGKEY {ed_kg}")).await.2, "OK");
@@ -947,14 +903,8 @@ async fn option_and_setkeydesc_are_noops_and_prompts_are_agent_controlled() {
     card.push_sign(Ok(CardOperationOutcome::Completed(vec![0x55; 64])));
     card.push_rsa_decrypt(Ok(CardOperationOutcome::Completed(b"plain".to_vec())));
 
-    let (mut client, handle) = spawn_server(
-        card.clone(),
-        None,
-        GpgKeyCache::new(),
-        None,
-        DEFAULT_AGENT_VERSION.to_owned(),
-    )
-    .await;
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
 
     // All OPTION variants return OK as a wire-compatible no-op; empty OPTION returns INV_DATA.
     for opt in [
@@ -1072,4 +1022,86 @@ async fn inquire_data_enforces_max_payload_limit() {
             std::mem::discriminant(&other)
         ),
     }
+}
+
+#[tokio::test]
+async fn multi_backend_routes_key_operations_to_owning_backend() {
+    // Backend A owns an Ed25519 signature key; backend B owns an X25519 decrypt key.
+    let (a_info, a_kg) = ed25519_key_info(KeyCrt::Sign, 101);
+    let (b_info, b_kg) = x25519_key_info(KeyCrt::Decrypt, 202);
+    let card_a = MockCard::new(vec![a_info]);
+    let card_b = MockCard::new(vec![b_info]);
+    card_a.push_sign(Ok(CardOperationOutcome::Completed(vec![0x11; 64])));
+    card_b.push_ecdh_decrypt(Ok(CardOperationOutcome::Completed(vec![0x22; 32])));
+
+    let backend_a = Arc::new(CachedGpgBackend::new(card_a.clone()));
+    let backend_b = Arc::new(CachedGpgBackend::new(card_b.clone()));
+    let (mut client, handle) = spawn_backends(
+        vec![
+            Arc::clone(&backend_a) as Arc<dyn GpgBackend>,
+            Arc::clone(&backend_b) as Arc<dyn GpgBackend>,
+        ],
+        None,
+        None,
+        DEFAULT_AGENT_VERSION.to_owned(),
+    )
+    .await;
+
+    // HAVEKEY --list aggregates keygrips from all backends.
+    let (_, data, term) = client.command("HAVEKEY --list").await;
+    assert_eq!(term, "OK");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(a_kg.as_bytes());
+    expected.extend_from_slice(b_kg.as_bytes());
+    assert_eq!(data, expected);
+
+    // HAVEKEY lookups resolve across backends.
+    assert_eq!(client.command(&format!("HAVEKEY {a_kg}")).await.2, "OK");
+    assert_eq!(client.command(&format!("HAVEKEY {b_kg}")).await.2, "OK");
+
+    // KEYINFO --list emits one line per backend key with the owning backend's idstr.
+    let (status, _, term) = client.command("KEYINFO --list").await;
+    assert_eq!(term, "OK");
+    assert_eq!(
+        status,
+        vec![
+            format!("S KEYINFO {a_kg} T D276000124010304 OPENPGP.1 - - - - -"),
+            format!("S KEYINFO {b_kg} T D276000124010304 OPENPGP.2 - - - - -"),
+        ]
+    );
+
+    // PKSIGN routes to backend A.
+    assert_eq!(client.command(&format!("SIGKEY {a_kg}")).await.2, "OK");
+    let digest = "33".repeat(32);
+    assert_eq!(client.command(&format!("SETHASH 8 {digest}")).await.2, "OK");
+    let (_, data, term) = client.command("PKSIGN").await;
+    assert_eq!(term, "OK");
+    assert_eq!(data, encode_eddsa_sig(&[0x11; 32], &[0x11; 32]));
+    assert_eq!(card_a.sign_calls().len(), 1);
+    assert!(card_b.sign_calls().is_empty());
+
+    // PKDECRYPT routes to backend B.
+    assert_eq!(client.command(&format!("SETKEY {b_kg}")).await.2, "OK");
+    let (_, _, term) = client.command("PKDECRYPT").await;
+    assert_eq!(term, "INQUIRE CIPHERTEXT");
+    client.send_line("D (7:enc-val(4:ecdh(1:e4:WXYZ)))").await;
+    client.send_line("END").await;
+    let (status, data, term) = client.read_until_terminal().await;
+    assert_eq!(term, "OK");
+    assert_eq!(status, vec!["S PADDING 0"]);
+    let mut expected_shared = vec![0x40];
+    expected_shared.extend_from_slice(&[0x22; 32]);
+    assert_eq!(data, *encode_decrypt_value(&expected_shared));
+    assert_eq!(card_b.ecdh_decrypt_calls().len(), 1);
+    assert!(card_a.ecdh_decrypt_calls().is_empty());
+
+    // RELOADAGENT disconnects and clears caches on all backends.
+    assert_eq!(client.command("RELOADAGENT").await.2, "OK");
+    assert_eq!(card_a.disconnect_calls(), 1);
+    assert_eq!(card_b.disconnect_calls(), 1);
+    assert!(backend_a.cached_key(a_kg).is_none());
+    assert!(backend_b.cached_key(b_kg).is_none());
+
+    client.command("BYE").await;
+    handle.await.unwrap();
 }
