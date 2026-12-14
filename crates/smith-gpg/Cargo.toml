@@ -18,6 +18,7 @@ tracing = "0.1"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+pcsc = "2.9"
 smith-core = { path = "../smith-core", features = ["test-support"] }
 tokio = { version = "1", default-features = false, features = [
     "macros",

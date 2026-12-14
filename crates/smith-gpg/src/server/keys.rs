@@ -1,9 +1,8 @@
-use std::fmt::Write as _;
 use std::str::FromStr;
+use std::sync::Arc;
 
-use keyroost_openpgp::KeyCrt;
 use tokio::io::AsyncWrite;
-use tracing::{trace, warn};
+use tracing::trace;
 
 use smith_core::{
     Error,
@@ -11,18 +10,14 @@ use smith_core::{
 };
 
 use super::{
-    GPG_OPENPGP_SLOTS, ServerContext,
+    ServerContext,
     io::{map_card_error, send_data_bytes, send_err, write_line},
 };
-use crate::{
-    backend::{GpgCachedKey, GpgCardBackend},
-    keygrip::{Keygrip, compute_keygrip},
-    scd,
-};
+use crate::{backend::GpgBackend, keygrip::Keygrip, scd};
 
-pub(super) async fn handle_learn<W: AsyncWrite + Unpin, C: GpgCardBackend>(
+pub(super) async fn handle_learn<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
     let mut send_info = false;
@@ -42,8 +37,10 @@ pub(super) async fn handle_learn<W: AsyncWrite + Unpin, C: GpgCardBackend>(
     }
 
     if force {
-        trace!("LEARN --force clearing GPG key cache");
-        ctx.key_cache.clear();
+        trace!("LEARN --force clearing GPG key caches");
+        for backend in &ctx.backends {
+            backend.clear_cache();
+        }
     }
 
     trace!(
@@ -53,9 +50,9 @@ pub(super) async fn handle_learn<W: AsyncWrite + Unpin, C: GpgCardBackend>(
     scd::emit_learn(ctx, writer, send_info, only_keypairinfo).await
 }
 
-pub(super) async fn handle_havekey<W: AsyncWrite + Unpin, C: GpgCardBackend>(
+pub(super) async fn handle_havekey<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
     let mut list_mode = false;
@@ -97,8 +94,8 @@ pub(super) async fn handle_havekey<W: AsyncWrite + Unpin, C: GpgCardBackend>(
             "HAVEKEY --list resolved keys"
         );
         let mut raw = Vec::with_capacity(count * 20);
-        for (kg, _) in keys.iter().take(count) {
-            raw.extend_from_slice(kg.as_bytes());
+        for info in keys.iter().take(count) {
+            raw.extend_from_slice(info.keygrip.as_bytes());
         }
         if !raw.is_empty() {
             send_data_bytes(writer, &raw).await?;
@@ -111,7 +108,10 @@ pub(super) async fn handle_havekey<W: AsyncWrite + Unpin, C: GpgCardBackend>(
     }
 
     trace!(count = requested.len(), "handling HAVEKEY lookup");
-    if requested.iter().any(|kg| ctx.key_cache.get(kg).is_some()) {
+    if requested
+        .iter()
+        .any(|kg| ctx.backends.iter().any(|b| b.cached_key(*kg).is_some()))
+    {
         trace!("HAVEKEY satisfied from key cache");
         return write_line(writer, "OK").await;
     }
@@ -126,7 +126,7 @@ pub(super) async fn handle_havekey<W: AsyncWrite + Unpin, C: GpgCardBackend>(
 
     if requested
         .iter()
-        .any(|req| keys.iter().any(|(kg, _)| kg == req))
+        .any(|req| keys.iter().any(|info| info.keygrip == *req))
     {
         trace!("HAVEKEY found key after card scan");
         write_line(writer, "OK").await
@@ -136,9 +136,9 @@ pub(super) async fn handle_havekey<W: AsyncWrite + Unpin, C: GpgCardBackend>(
     }
 }
 
-pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin, C: GpgCardBackend>(
+pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin>(
     args: &str,
-    ctx: &ServerContext<C>,
+    ctx: &ServerContext,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
     let mut list_mode = false;
@@ -169,8 +169,8 @@ pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin, C: GpgCardBackend>(
                 return send_err(writer, code, &msg).await;
             }
         };
-        for (kg, cached) in &keys {
-            emit_keyinfo_line(writer, *kg, cached, use_data).await?;
+        for info in &keys {
+            emit_keyinfo_line(writer, info, use_data).await?;
         }
         return write_line(writer, "OK").await;
     }
@@ -180,9 +180,9 @@ pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin, C: GpgCardBackend>(
     };
 
     trace!(keygrip = %kg, use_data, "handling KEYINFO lookup");
-    if let Some(cached) = ctx.key_cache.get(&kg) {
-        trace!(keygrip = %kg, slot = ?cached.slot, "KEYINFO satisfied from cache");
-        emit_keyinfo_line(writer, kg, &cached, use_data).await?;
+    if let Some(cached) = ctx.backends.iter().find_map(|b| b.cached_key(kg)) {
+        trace!(keygrip = %kg, "KEYINFO satisfied from cache");
+        emit_keyinfo_line(writer, &cached, use_data).await?;
         return write_line(writer, "OK").await;
     }
 
@@ -194,9 +194,9 @@ pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin, C: GpgCardBackend>(
         }
     };
 
-    if let Some((_, cached)) = keys.into_iter().find(|(k, _)| *k == kg) {
-        trace!(keygrip = %kg, slot = ?cached.slot, "KEYINFO found key after scan");
-        emit_keyinfo_line(writer, kg, &cached, use_data).await?;
+    if let Some(info) = keys.into_iter().find(|info| info.keygrip == kg) {
+        trace!(keygrip = %kg, "KEYINFO found key after scan");
+        emit_keyinfo_line(writer, &info, use_data).await?;
         write_line(writer, "OK").await
     } else {
         trace!(keygrip = %kg, "KEYINFO keygrip not found");
@@ -206,75 +206,51 @@ pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin, C: GpgCardBackend>(
 
 async fn emit_keyinfo_line<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    keygrip: Keygrip,
-    cached: &GpgCachedKey,
+    info: &crate::backend::GpgKeyInfo,
     use_data: bool,
 ) -> Result<(), std::io::Error> {
-    let aid_hex = if cached.aid.is_empty() {
-        "-".to_owned()
-    } else {
-        let mut s = String::with_capacity(cached.aid.len() * 2);
-        for b in &cached.aid {
-            let _ = write!(s, "{b:02X}");
-        }
-        s
-    };
-
-    let idstr = match cached.slot {
-        KeyCrt::Sign => "OPENPGP.1",
-        KeyCrt::Decrypt => "OPENPGP.2",
-        KeyCrt::Auth => "OPENPGP.3",
-    };
-
     let prefix = if use_data { "D" } else { "S" };
-    let line = format!("{prefix} KEYINFO {keygrip} T {aid_hex} {idstr} - - - - -");
+    let line = format!(
+        "{prefix} KEYINFO {} T {} {} - - - - -",
+        info.keygrip, info.card_id, info.idstr
+    );
     write_line(writer, &line).await
 }
 
-pub(super) async fn lookup_or_scan_key<C: GpgCardBackend>(
-    ctx: &ServerContext<C>,
+/// Find the backend owning `keygrip`, preferring already-cached keys.
+pub(super) async fn resolve_key_backend(
+    ctx: &ServerContext,
     keygrip: Keygrip,
-) -> Result<Option<(GpgCachedKey, bool)>, Error> {
-    if let Some(cached) = ctx.key_cache.get(&keygrip) {
-        trace!(keygrip = %keygrip, slot = ?cached.slot, "GPG key cache hit");
-        return Ok(Some((cached, true)));
-    }
-
-    trace!(keygrip = %keygrip, "GPG key cache miss; scanning card");
-    let keys = scan_keys(ctx).await?;
-    Ok(keys
-        .into_iter()
-        .find(|(kg, _)| *kg == keygrip)
-        .map(|(_, cached)| (cached, false)))
-}
-
-pub(super) async fn scan_keys<C: GpgCardBackend>(
-    ctx: &ServerContext<C>,
-) -> Result<Vec<(Keygrip, GpgCachedKey)>, Error> {
-    trace!(slots = ?GPG_OPENPGP_SLOTS, "scanning OpenPGP card keys");
-    let raw_keys = ctx.card.list_keys(&GPG_OPENPGP_SLOTS).await?;
-    let mut entries = Vec::with_capacity(raw_keys.len());
-    for info in raw_keys {
-        match compute_keygrip(info.attrs, &info.public_key) {
-            Ok(kg) => {
-                trace!(keygrip = %kg, slot = ?info.slot, attrs = ?info.attrs, "discovered OpenPGP key");
-                entries.push((
-                    kg,
-                    GpgCachedKey {
-                        slot: info.slot,
-                        attrs: info.attrs,
-                        aid: info.aid,
-                        serial: info.full_serial,
-                    },
-                ));
-            }
-            Err(err) => {
-                warn!(slot = ?info.slot, "skipping OpenPGP slot with invalid keygrip: {err}");
-            }
+) -> Result<Option<Arc<dyn GpgBackend>>, Error> {
+    for backend in &ctx.backends {
+        if backend.cached_key(keygrip).is_some() {
+            trace!(keygrip = %keygrip, "GPG key cache hit");
+            return Ok(Some(Arc::clone(backend)));
         }
     }
 
-    trace!(count = entries.len(), "completed OpenPGP key scan");
-    ctx.key_cache.replace(entries.clone());
-    Ok(entries)
+    trace!(keygrip = %keygrip, "GPG key cache miss; scanning backends");
+    for backend in &ctx.backends {
+        let keys = backend.list_keys().await?;
+        if keys.iter().any(|info| info.keygrip == keygrip) {
+            return Ok(Some(Arc::clone(backend)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) async fn scan_keys(
+    ctx: &ServerContext,
+) -> Result<Vec<crate::backend::GpgKeyInfo>, Error> {
+    let mut keys = Vec::new();
+    for backend in &ctx.backends {
+        keys.extend(backend.list_keys().await?);
+    }
+
+    for info in &keys {
+        trace!(keygrip = %info.keygrip, "discovered GPG key");
+    }
+
+    trace!(count = keys.len(), "completed GPG key scan");
+    Ok(keys)
 }

@@ -80,7 +80,7 @@ impl std::error::Error for SexpError {}
 
 /// Decoded ciphertext payload from a GPG `enc-val` S-expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum EncVal {
+pub enum EncVal {
     /// RSA ciphertext integer (`a`).
     Rsa { a: Vec<u8> },
     /// ECDH ephemeral public point (`e`).
@@ -393,6 +393,24 @@ pub(crate) fn encode_decrypt_value(value: &[u8]) -> Zeroizing<Vec<u8>> {
     out.extend_from_slice(value);
     out.push(b')');
     out
+}
+
+/// Encode a non-negative integer as a libgcrypt `GCRYMPI_FMT_STD` big-endian
+/// byte string (leading zeros stripped, single `0x00` sign byte when MSB set).
+pub(crate) fn encode_std_mpi(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let first_non_zero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    let stripped = &bytes[first_non_zero..];
+    if stripped.is_empty() {
+        return Err("RSA public key integer is empty or zero".to_owned());
+    }
+    if stripped[0] & 0x80 != 0 {
+        let mut out = Vec::with_capacity(stripped.len() + 1);
+        out.push(0x00);
+        out.extend_from_slice(stripped);
+        Ok(out)
+    } else {
+        Ok(stripped.to_vec())
+    }
 }
 
 /// Encode an RSA public key as canonical `(public-key (rsa (n <n>)(e <e>)))`.
