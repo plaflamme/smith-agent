@@ -4,7 +4,7 @@
 
 Switching between PIV and OpenPGP applets or closing a PC/SC session clears the smart card's internal PIN state. `smithd` provides two connection modes (`--connection` / `services.smith-agent.connection`):
 
-- **`persistent`**: Keeps one PC/SC session open across requests so the smart card stays unlocked. This mode supports one active applet at a time, including SSH and GPG together on OpenPGP. While open, other PC/SC tools like `ykman` cannot access the card. `smithd` releases the session after `--idle-timeout` (default `30m`), or immediately after `ssh-add -D` or `gpg-connect-agent reloadagent /bye`.
+- **`persistent`**: Keeps one PC/SC session open across requests so the smart card stays unlocked. This mode supports one active applet at a time — for example, SSH, GPG, and `age` sharing a single persistent PIV session, or SSH and GPG together on OpenPGP — without cross-applet `SELECT`. While open, other PC/SC tools like `ykman` cannot access the card. `smithd` releases the session after `--idle-timeout` (default `30m`), or immediately after `ssh-add -D` or `gpg-connect-agent reloadagent /bye`.
 - **`ephemeral`**: Opens and closes a PC/SC session for each operation. Use this mode when both PIV and OpenPGP applets are active, or when you share the card with other tools. Each session resets card PIN state, so enable PIN caching (see below) to avoid repeated prompts.
 - **`auto` (default)**: Probes the card at startup. It selects `persistent` when one applet has usable keys, and `ephemeral` when both PIV and OpenPGP have usable keys.
 

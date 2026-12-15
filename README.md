@@ -15,13 +15,14 @@
 ## Features
 
 - **SSH (`ssh-agent`)**:
-  - **PIV**: Exposes slots `9A`, `9C`, `9E`, and retired slots `82` to `95` by default. Use `--piv-slot` to select specific slots, including `9D`.
+  - **PIV**: Exposes slots `9A`, `9C`, `9E`, and retired slots `82` to `95` by default. Use `--ssh-piv-slot` to select specific slots, including `9D`.
   - **OpenPGP**: Exposes the `AUT` and `SIG` slots.
 - **GPG (`gpg-agent`)**:
   - **OpenPGP**: Exposes `SIG` (`OPENPGP.1`), `DEC` (`OPENPGP.2`), and `AUT` (`OPENPGP.3`) for key discovery, signing (RSA, ECDSA, EdDSA), and decryption (RSA, ECDH).
+  - **PIV**: Exposes slots `9A`, `9C`, `9D`, `9E`, and retired slots `82` to `95` by default (use `--gpg-piv-slot` to select specific slots) for key discovery, signing (RSA, ECDSA, Ed25519), and decryption (RSA, ECDH including X25519).
 - **age**:
   - **PIV**: Implements C2SP `p256tagv2` (`age1tag1...` recipients and `AGE-PLUGIN-SMITH-AGENT-1...` identities) on PIV retired slots (`82` to `95`).
-  - **Shared card access**: Shares the PIV card with `ssh-agent` without PC/SC sharing violations.
+  - **Shared card access**: Shares the PIV card with `ssh-agent` and `gpg-agent` without PC/SC sharing violations.
   - **PIN prompts**: Uses the `pinentry` binary and PIN cache configured in `smithd`.
 - **PIN prompts**: Prompts for smart card PINs through `pinentry`.
 - **Service managers**: Supports Linux (`systemd`), macOS (`launchd`), and standalone socket binding.
