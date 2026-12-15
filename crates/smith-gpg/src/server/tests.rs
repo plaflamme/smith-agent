@@ -1592,11 +1592,16 @@ async fn readkey_serves_public_key_by_keygrip_and_keyref() {
         "expected GPG_ERR_NO_SECKEY, got: {term}"
     );
 
-    // Missing or extra arguments return GPG_ERR_INV_DATA.
+    // Missing, invalid, or extra arguments return GPG_ERR_INV_DATA.
     let (_, _, term) = client.command("READKEY").await;
     assert!(
         term.starts_with("ERR 67108943 "),
         "expected GPG_ERR_INV_DATA, got: {term}"
+    );
+    let (_, _, term) = client.command("READKEY -- PIV.9C").await;
+    assert!(
+        term.starts_with("ERR 67108943 "),
+        "expected GPG_ERR_INV_DATA for keyref without --card, got: {term}"
     );
     let (_, _, term) = client.command(&format!("READKEY {piv_kg} extra")).await;
     assert!(

@@ -13,7 +13,11 @@ use super::{
     ServerContext,
     io::{map_card_error, send_data_bytes, send_err, write_line},
 };
-use crate::{backend::GpgBackend, keygrip::Keygrip, scd};
+use crate::{
+    backend::{GpgBackend, GpgOpError},
+    keygrip::Keygrip,
+    scd,
+};
 
 pub(super) async fn handle_learn<W: AsyncWrite + Unpin>(
     args: &str,
@@ -206,23 +210,35 @@ pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin>(
 
 /// Handle the top-level `READKEY` Assuan command.
 ///
-/// `GnuPG` key generation bound to an existing agent key (batch parameter
-/// file with `Keygrip:`) fetches the public key with `READKEY -- <keygrip>`;
-/// the OpenPGP-card key generation flow uses `READKEY --card -- <keyref>`.
-/// Unlike the stock `gpg-agent` (which resolves the keygrip against its local
-/// key storage), this agent serves the public key of the card key carrying
-/// that keygrip; key references fall back to the `SCD READKEY` semantics.
+/// `GnuPG` fetches a public key by keygrip (`READKEY [--] <keygrip>`) when
+/// generating a certificate bound to an existing agent key (`Keygrip:`), or by
+/// card key reference (`READKEY --card [--] <keyref>`).
 pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
     args: &str,
     ctx: &ServerContext,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
+    let mut card_mode = false;
+    let mut end_of_options = false;
     let mut target: Option<&str> = None;
+
     for token in args.split_whitespace() {
-        if token == "--card" || token == "--" || token.starts_with("--") {
-            // Card mode and unknown options are accepted; the target below
-            // is disambiguated as keygrip or key reference.
-        } else if target.is_none() {
+        if !end_of_options {
+            match token {
+                "--" => {
+                    end_of_options = true;
+                    continue;
+                }
+                "--card" => {
+                    card_mode = true;
+                    continue;
+                }
+                t if t.starts_with("--") => continue,
+                _ => {}
+            }
+        }
+
+        if target.is_none() {
             target = Some(token);
         } else {
             return send_err(writer, GPG_ERR_INV_DATA, "Too many arguments to READKEY").await;
@@ -238,56 +254,38 @@ pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
         .await;
     };
 
-    trace!(target = %target, "handling READKEY");
+    trace!(card_mode, target = %target, "handling READKEY");
 
-    if let Ok(keygrip) = Keygrip::from_str(target) {
-        return readkey_by_keygrip(keygrip, ctx, writer).await;
-    }
+    let result = if card_mode {
+        scd::read_public_key_by_ref(ctx, target)
+            .await
+            .map_err(GpgOpError::into_assuan)
+    } else {
+        readkey_by_keygrip(ctx, target).await
+    };
 
-    match scd::read_public_key_by_ref(ctx, target).await {
-        Ok(Some(sexp)) => {
+    match result {
+        Ok(sexp) => {
             send_data_bytes(writer, &sexp).await?;
             write_line(writer, "OK").await
         }
-        Ok(None) => send_err(writer, GPG_ERR_NO_SECKEY, "No secret key").await,
-        Err(err) => {
-            let (code, msg) = err.into_assuan();
-            send_err(writer, code, &msg).await
-        }
+        Err((code, msg)) => send_err(writer, code, &msg).await,
     }
 }
 
-/// Serve the canonical public-key S-expression of the card key with the
-/// given keygrip.
-async fn readkey_by_keygrip<W: AsyncWrite + Unpin>(
-    keygrip: Keygrip,
-    ctx: &ServerContext,
-    writer: &mut W,
-) -> Result<(), std::io::Error> {
-    match resolve_key(ctx, keygrip).await {
-        Ok(Some((backend, info))) => {
-            trace!(keygrip = %keygrip, idstr = %info.idstr, "READKEY resolved key");
-            match backend.read_public_key_sexp(&info.idstr).await {
-                Ok(Some(sexp)) => {
-                    send_data_bytes(writer, &sexp).await?;
-                    write_line(writer, "OK").await
-                }
-                Ok(None) => send_err(writer, GPG_ERR_NO_SECKEY, "No secret key").await,
-                Err(err) => {
-                    let (code, msg) = err.into_assuan();
-                    send_err(writer, code, &msg).await
-                }
-            }
-        }
-        Ok(None) => {
-            trace!(keygrip = %keygrip, "READKEY keygrip not found on card");
-            send_err(writer, GPG_ERR_NO_SECKEY, "No secret key").await
-        }
-        Err(err) => {
-            let (code, msg) = map_card_error(&err);
-            send_err(writer, code, &msg).await
-        }
-    }
+async fn readkey_by_keygrip(ctx: &ServerContext, target: &str) -> Result<Vec<u8>, (u32, String)> {
+    let keygrip = Keygrip::from_str(target)
+        .map_err(|_| (GPG_ERR_INV_DATA, "Invalid keygrip for READKEY".to_owned()))?;
+    let (backend, info) = resolve_key(ctx, keygrip)
+        .await
+        .map_err(|err| map_card_error(&err))?
+        .ok_or_else(|| (GPG_ERR_NO_SECKEY, "No secret key".to_owned()))?;
+    trace!(keygrip = %keygrip, idstr = %info.idstr, "READKEY resolved key");
+    backend
+        .read_public_key_sexp(&info.idstr)
+        .await
+        .map_err(GpgOpError::into_assuan)?
+        .ok_or_else(|| (GPG_ERR_NO_SECKEY, "No secret key".to_owned()))
 }
 
 async fn emit_keyinfo_line<W: AsyncWrite + Unpin>(
