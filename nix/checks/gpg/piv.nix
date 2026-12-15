@@ -51,45 +51,45 @@
 
     # 2. Create OpenPGP certificates bound to the PIV keygrips via gpg --batch --full-generate-key.
     #    This exercises READKEY -- <keygrip> and PKSIGN for self-signatures on both ECDSA P-256 and RSA-2048.
-    ecc_params = "\n".join([
-        "%no-protection",
-        "Key-Type: ECDSA",
-        "Key-Curve: nistp256",
-        "Key-Usage: cert,sign",
-        f"Keygrip: {ecc_sign_kg}",
-        "Subkey-Type: ECDH",
-        "Subkey-Curve: nistp256",
-        "Subkey-Usage: encrypt",
-        f"Subkey-Grip: {ecc_enc_kg}",
-        "Name-Real: PIV ECC User",
-        "Name-Email: piv-ecc@example.com",
-        "Expire-Date: 0",
-        "%commit",
-        "",
-    ])
-    run_user(f"cat <<'EOF' > {tmp_dir}/ecc-key.batch\n{ecc_params}EOF")
-    pinentry.set_responses("123456", "123456", "123456", "123456")
-    run_user(f"gpg --batch --no-autostart --expert --full-generate-key {tmp_dir}/ecc-key.batch")
+    def gpg_generate_key(name, email, keygrip, subkey_grip, key_type, subkey_type, **extra):
+        lines = [
+            "%no-protection",
+            f"Key-Type: {key_type}",
+            "Key-Usage: cert,sign",
+            f"Keygrip: {keygrip}",
+            f"Subkey-Type: {subkey_type}",
+            "Subkey-Usage: encrypt",
+            f"Subkey-Grip: {subkey_grip}",
+            *(f"{k.replace('_', '-')}: {v}" for k, v in extra.items()),
+            f"Name-Real: {name}",
+            f"Name-Email: {email}",
+            "Expire-Date: 0",
+            "%commit",
+        ]
+        params = "\n".join(lines) + "\n"
+        pinentry.set_responses("123456", "123456", "123456", "123456")
+        run_user(f"gpg --batch --no-autostart --expert --full-generate-key <<'EOF'\n{params}EOF")
 
-    rsa_params = "\n".join([
-        "%no-protection",
-        "Key-Type: RSA",
-        "Key-Length: 2048",
-        "Key-Usage: cert,sign",
-        f"Keygrip: {rsa_sign_kg}",
-        "Subkey-Type: RSA",
-        "Subkey-Length: 2048",
-        "Subkey-Usage: encrypt",
-        f"Subkey-Grip: {rsa_enc_kg}",
-        "Name-Real: PIV RSA User",
-        "Name-Email: piv-rsa@example.com",
-        "Expire-Date: 0",
-        "%commit",
-        "",
-    ])
-    run_user(f"cat <<'EOF' > {tmp_dir}/rsa-key.batch\n{rsa_params}EOF")
-    pinentry.set_responses("123456", "123456", "123456", "123456")
-    run_user(f"gpg --batch --no-autostart --expert --full-generate-key {tmp_dir}/rsa-key.batch")
+    gpg_generate_key(
+        name="PIV ECC User",
+        email="piv-ecc@example.com",
+        keygrip=ecc_sign_kg,
+        subkey_grip=ecc_enc_kg,
+        key_type="ECDSA",
+        subkey_type="ECDH",
+        Key_Curve="nistp256",
+        Subkey_Curve="nistp256",
+    )
+    gpg_generate_key(
+        name="PIV RSA User",
+        email="piv-rsa@example.com",
+        keygrip=rsa_sign_kg,
+        subkey_grip=rsa_enc_kg,
+        key_type="RSA",
+        subkey_type="RSA",
+        Key_Length=2048,
+        Subkey_Length=2048,
+    )
 
     # 3. Verify gpg --list-secret-keys --with-keygrip discovers all PIV keys.
     secret_keys = run_user("gpg --batch --no-autostart --list-secret-keys --with-keygrip")
