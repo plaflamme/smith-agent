@@ -11,25 +11,32 @@
         applets = "piv";
       };
     };
+
+    services.sftcrd.config.piv.slots = {
+      # 9C (Signature): ECDSA P-256 for GPG signing
+      "9c" = {
+        key = "p256";
+        cert.subject = "CN=gpg-piv-9c";
+      };
+      # 9D (Key Management): ECDH P-256 for GPG decryption
+      "9d" = {
+        key = "p256";
+        cert.subject = "CN=gpg-piv-9d";
+      };
+      # 82 (Retired 1): RSA-2048 for GPG signing
+      "82" = {
+        key = "rsa2048";
+        cert.subject = "CN=gpg-piv-82";
+      };
+      # 83 (Retired 2): RSA-2048 for GPG decryption
+      "83" = {
+        key = "rsa2048";
+        cert.subject = "CN=gpg-piv-83";
+      };
+    };
   };
 
   testScript = ''
-    # Provision a virtual PIV card with:
-    # - 9C (Signature): ECDSA P-256 (default algorithm) for GPG signing
-    # - 9D (Key Management): ECDH P-256 for GPG decryption
-    # - 82 (Retired 1): RSA-2048 for GPG signing
-    # - 83 (Retired 2): RSA-2048 for GPG decryption
-    for slot, alg_args in (
-        ("9c", ""),
-        ("9d", ""),
-        ("82", "--algorithm rsa2048"),
-        ("83", "--algorithm rsa2048"),
-    ):
-        keyroostctl(f"piv key generate --slot {slot} {alg_args} --mgmt-key env:MGMT --yes")
-        keyroostctl(
-            f"piv cert generate --slot {slot} --subject CN=gpg-piv-{slot} --pin env:PIN --mgmt-key env:MGMT --yes"
-        )
-
     wait_for_agent_sockets(ssh=False, gpg=True)
 
     # 1. Verify KEYINFO --list exposes all four PIV slots and capture their keygrips.
