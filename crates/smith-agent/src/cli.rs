@@ -81,14 +81,23 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = AppletSelection::Auto)]
     pub applet: AppletSelection,
 
-    /// PIV slot(s) to expose (repeatable or comma-separated; e.g. 9a,9c,9d,9e,82-95,auth,sig,key-management,card-auth,retired1-retired20)
+    /// PIV slot(s) to expose for SSH (repeatable or comma-separated; e.g. 9a,9c,9d,9e,82-95,auth,sig,key-management,card-auth,retired1-retired20)
     #[arg(
-        long = "piv-slot",
+        long = "ssh-piv-slot",
         value_name = "SLOT",
         value_delimiter = ',',
         value_parser = parse_piv_slot
     )]
-    pub piv_slots: Vec<PivSlot>,
+    pub ssh_piv_slots: Vec<PivSlot>,
+
+    /// PIV slot(s) to expose for GPG (repeatable or comma-separated; e.g. 9a,9c,9d,9e,82-95,auth,sig,key-management,card-auth,retired1-retired20)
+    #[arg(
+        long = "gpg-piv-slot",
+        value_name = "SLOT",
+        value_delimiter = ',',
+        value_parser = parse_piv_slot
+    )]
+    pub gpg_piv_slots: Vec<PivSlot>,
 
     /// Smart-card connection mode
     #[arg(long, value_enum, default_value_t = ConnectionSelection::Auto)]
@@ -154,6 +163,7 @@ pub fn resolve_pin_cache(
 }
 
 pub fn resolve_piv_slots(
+    flag_name: &str,
     applet: AppletSelection,
     slots: Vec<PivSlot>,
 ) -> Result<Option<Vec<PivSlot>>, String> {
@@ -161,7 +171,7 @@ pub fn resolve_piv_slots(
         return Ok(None);
     }
     if applet == AppletSelection::OpenPgp {
-        return Err("--piv-slot cannot be used with --applet=openpgp.".to_owned());
+        return Err(format!("{flag_name} cannot be used with --applet=openpgp."));
     }
     let mut deduped = Vec::with_capacity(slots.len());
     for slot in slots {
@@ -220,8 +230,10 @@ mod tests {
             "/tmp/gpg.sock",
             "--age-socket",
             "/tmp/age.sock",
-            "--piv-slot",
+            "--ssh-piv-slot",
             "9c,auth,9c",
+            "--gpg-piv-slot",
+            "key-management,9c,9d",
         ])
         .unwrap();
         assert_eq!(
@@ -233,11 +245,28 @@ mod tests {
             ])
         );
         assert_eq!(
-            resolve_piv_slots(AppletSelection::Auto, cli.piv_slots),
+            resolve_piv_slots("--ssh-piv-slot", AppletSelection::Auto, cli.ssh_piv_slots),
             Ok(Some(vec![PivSlot::Signature, PivSlot::Authentication]))
         );
+        assert_eq!(
+            resolve_piv_slots("--gpg-piv-slot", AppletSelection::Auto, cli.gpg_piv_slots),
+            Ok(Some(vec![PivSlot::KeyManagement, PivSlot::Signature]))
+        );
         assert!(
-            resolve_piv_slots(AppletSelection::OpenPgp, vec![PivSlot::Authentication]).is_err()
+            resolve_piv_slots(
+                "--ssh-piv-slot",
+                AppletSelection::OpenPgp,
+                vec![PivSlot::Authentication]
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_piv_slots(
+                "--gpg-piv-slot",
+                AppletSelection::OpenPgp,
+                vec![PivSlot::KeyManagement]
+            )
+            .is_err()
         );
     }
 

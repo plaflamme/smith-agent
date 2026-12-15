@@ -56,6 +56,70 @@ pub struct PivCachedKey {
     pub(crate) serial: Serial,
 }
 
+/// PIV GPG applet adapter wrapping a shared [`PivCard`] with a GPG-specific
+/// slot allowlist.
+///
+/// When constructed with `slots: None`, discovery uses
+/// [`default_piv_gpg_slots`] (including `Slot::KeyManagement` / `9D`). When an
+/// explicit slot list is provided (e.g. via `--gpg-piv-slot`), both key
+/// discovery and `SCD READKEY` are restricted to those slots.
+pub struct PivGpgApplet {
+    card: PivCard,
+    slots: Vec<Slot>,
+}
+
+impl PivGpgApplet {
+    /// Create a new PIV GPG applet backed by `card` and `slots` (defaulting to
+    /// [`default_piv_gpg_slots`] when `None`).
+    #[must_use]
+    pub fn new(card: PivCard, slots: Option<Vec<Slot>>) -> Self {
+        Self {
+            card,
+            slots: slots.unwrap_or_else(default_piv_gpg_slots),
+        }
+    }
+}
+
+impl GpgApplet for PivGpgApplet {
+    type Meta = PivCachedKey;
+
+    fn name(&self) -> &'static str {
+        "PIV"
+    }
+
+    fn disconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(PivCard::disconnect(&self.card))
+    }
+
+    fn list_keys(&self) -> BoxFuture<'_, Result<Vec<(GpgKeyInfo, Self::Meta)>, Error>> {
+        Box::pin(async move { list_piv_gpg_keys(&self.card, &self.slots).await })
+    }
+
+    fn sign_with_meta<'a>(
+        &'a self,
+        meta: &'a Self::Meta,
+        hash_algo: Option<GpgHashAlgo>,
+        digest: &'a [u8],
+    ) -> BoxFuture<'a, Result<CardOperationOutcome<Vec<u8>>, GpgOpError>> {
+        self.card.sign_with_meta(meta, hash_algo, digest)
+    }
+
+    fn decrypt_with_meta<'a>(
+        &'a self,
+        meta: &'a Self::Meta,
+        enc_val: &'a EncVal,
+    ) -> BoxFuture<'a, Result<CardOperationOutcome<GpgDecryptOutput>, GpgOpError>> {
+        self.card.decrypt_with_meta(meta, enc_val)
+    }
+
+    fn read_public_key_sexp<'a>(
+        &'a self,
+        keyref: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, GpgOpError>> {
+        Box::pin(async move { read_piv_key_sexp(&self.card, keyref, Some(&self.slots)).await })
+    }
+}
+
 impl GpgApplet for PivCard {
     type Meta = PivCachedKey;
 
@@ -68,23 +132,7 @@ impl GpgApplet for PivCard {
     }
 
     fn list_keys(&self) -> BoxFuture<'_, Result<Vec<(GpgKeyInfo, Self::Meta)>, Error>> {
-        Box::pin(async move {
-            // Scan the GPG default slots explicitly (including 9D key
-            // management) so discovery does not depend on the slots this
-            // `PivCard` was configured with for SSH.
-            let keys = PivCard::list_keys_for_slots(self, &default_piv_gpg_slots()).await?;
-            let mut out = Vec::with_capacity(keys.len());
-            for info in keys {
-                let slot = info.slot;
-                match piv_key_pair(&info) {
-                    Ok(pair) => out.push(pair),
-                    Err(err) => {
-                        tracing::warn!(slot = ?slot, "skipping PIV slot with invalid keygrip: {err}");
-                    }
-                }
-            }
-            Ok(out)
-        })
+        Box::pin(async move { list_piv_gpg_keys(self, &default_piv_gpg_slots()).await })
     }
 
     fn sign_with_meta<'a>(
@@ -122,8 +170,26 @@ impl GpgApplet for PivCard {
         &'a self,
         keyref: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, GpgOpError>> {
-        Box::pin(async move { read_piv_key_sexp(self, keyref).await })
+        Box::pin(async move { read_piv_key_sexp(self, keyref, None).await })
     }
+}
+
+async fn list_piv_gpg_keys(
+    card: &PivCard,
+    slots: &[Slot],
+) -> Result<Vec<(GpgKeyInfo, PivCachedKey)>, Error> {
+    let keys = PivCard::list_keys_for_slots(card, slots).await?;
+    let mut out = Vec::with_capacity(keys.len());
+    for info in keys {
+        let slot = info.slot;
+        match piv_key_pair(&info) {
+            Ok(pair) => out.push(pair),
+            Err(err) => {
+                tracing::warn!(slot = ?slot, "skipping PIV slot with invalid keygrip: {err}");
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Map a discovered PIV key onto its backend-neutral [`GpgKeyInfo`] and
@@ -446,10 +512,19 @@ pub(crate) fn parse_piv_keyref(keyref: &str) -> Option<Slot> {
     parse_piv_slot(rest).ok()
 }
 
-async fn read_piv_key_sexp(card: &PivCard, keyref: &str) -> Result<Option<Vec<u8>>, GpgOpError> {
+async fn read_piv_key_sexp(
+    card: &PivCard,
+    keyref: &str,
+    allowed_slots: Option<&[Slot]>,
+) -> Result<Option<Vec<u8>>, GpgOpError> {
     let Some(slot) = parse_piv_keyref(keyref) else {
         return Ok(None);
     };
+    if let Some(allowed) = allowed_slots
+        && !allowed.contains(&slot)
+    {
+        return Err(GpgOpError::NoData("No key in requested slot".to_owned()));
+    }
 
     let keys = card
         .list_keys_for_slots(&[slot])

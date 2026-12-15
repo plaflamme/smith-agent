@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use smith_core::{
     ConnectionMode,
-    card::{OpenPgpCard, PivCard, ReaderProbe, probe_readers},
+    card::{
+        OpenPgpCard, PivCard, PivSlot, ReaderProbe, default_piv_gpg_slots, default_piv_ssh_slots,
+        probe_readers,
+    },
 };
 use smith_ssh::{openpgp as ssh_openpgp, piv as ssh_piv};
 
@@ -59,15 +62,83 @@ pub fn probe_presence(
     AppletPresence { piv, openpgp }
 }
 
-pub fn probe_piv_identities(piv_options: &PivOptions) -> bool {
-    ssh_piv::probe_identities(&piv_options.card_filter(), piv_options.slots.as_deref())
-        .unwrap_or_else(|err| {
-            tracing::warn!("failed to probe PIV identities: {err}");
-            false
-        })
+pub fn probe_piv_identities(
+    piv_options: &PivOptions,
+    enabled: &BTreeSet<Protocol>,
+    slots: Option<&[PivSlot]>,
+) -> bool {
+    if enabled.contains(&Protocol::Gpg) {
+        return PivCard::list_keys_ephemeral(&piv_options.card_filter(), slots).map_or_else(
+            |err| {
+                tracing::warn!("failed to probe PIV GPG keys: {err}");
+                false
+            },
+            |keys| !keys.is_empty(),
+        );
+    }
+    ssh_piv::probe_identities(&piv_options.card_filter(), slots).unwrap_or_else(|err| {
+        tracing::warn!("failed to probe PIV identities: {err}");
+        false
+    })
 }
 
-pub fn probe_openpgp_identities(openpgp_options: &OpenPgpOptions) -> bool {
+/// Resolve the PIV slot set used to probe for existing PIV keys.
+///
+/// Combines the effective slot lists of all enabled protocols that use PIV
+/// slots (`SSH` and `GPG`):
+/// - `SSH`: explicit `--ssh-piv-slot` if given, otherwise `default_piv_ssh_slots()`
+///   (which excludes `9D`).
+/// - `GPG`: explicit `--gpg-piv-slot` if given, otherwise `default_piv_gpg_slots()`
+///   (which includes `9D`).
+///
+/// For SSH-only setups without `--ssh-piv-slot` (or when neither SSH nor GPG is
+/// enabled), returns `None` so probing uses `PivCard`'s built-in SSH defaults.
+///
+/// Probe slots never change which slots SSH exposes: SSH identities always come
+/// from `PivCard`'s configured SSH slots, and GPG keys come from `PivGpgApplet`'s
+/// configured GPG slots.
+pub fn resolve_piv_probe_slots(
+    enabled: &BTreeSet<Protocol>,
+    ssh_slots: Option<&[PivSlot]>,
+    gpg_slots: Option<&[PivSlot]>,
+) -> Option<Vec<PivSlot>> {
+    let ssh_enabled = enabled.contains(&Protocol::Ssh);
+    let gpg_enabled = enabled.contains(&Protocol::Gpg);
+
+    match (ssh_enabled, gpg_enabled) {
+        (true, false) => ssh_slots.map(<[PivSlot]>::to_vec),
+        (false, true) => Some(gpg_slots.map_or_else(default_piv_gpg_slots, <[PivSlot]>::to_vec)),
+        (true, true) => {
+            let mut merged = ssh_slots.map_or_else(default_piv_ssh_slots, <[PivSlot]>::to_vec);
+            let gpg = gpg_slots.map_or_else(default_piv_gpg_slots, <[PivSlot]>::to_vec);
+            for slot in gpg {
+                if !merged.contains(&slot) {
+                    merged.push(slot);
+                }
+            }
+            Some(merged)
+        }
+        (false, false) => None,
+    }
+}
+
+pub fn probe_openpgp_identities(
+    openpgp_options: &OpenPgpOptions,
+    enabled: &BTreeSet<Protocol>,
+) -> bool {
+    if enabled.contains(&Protocol::Gpg) {
+        return OpenPgpCard::list_keys_ephemeral(
+            &openpgp_options.card_filter(),
+            &smith_gpg::GPG_OPENPGP_SLOTS,
+        )
+        .map_or_else(
+            |err| {
+                tracing::warn!("failed to probe OpenPGP GPG keys: {err}");
+                false
+            },
+            |keys| !keys.is_empty(),
+        );
+    }
     ssh_openpgp::probe_identities(&openpgp_options.card_filter()).unwrap_or_else(|err| {
         tracing::warn!("failed to probe OpenPGP identities: {err}");
         false
@@ -223,14 +294,19 @@ pub fn resolve_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{AppletPresence, ResolvedConfig, resolve_config};
+    use super::{AppletPresence, ResolvedConfig, resolve_config, resolve_piv_probe_slots};
     use crate::cli::{AppletSelection, ConnectionSelection};
     use crate::protocol::Protocol;
     use smith_core::ConnectionMode;
+    use smith_core::card::{PivSlot, default_piv_gpg_slots};
     use std::collections::BTreeSet;
 
     fn protos(items: &[Protocol]) -> BTreeSet<Protocol> {
         items.iter().copied().collect()
+    }
+
+    fn presence(piv: bool, openpgp: bool) -> AppletPresence {
+        AppletPresence { piv, openpgp }
     }
 
     fn cfg(use_piv: bool, use_openpgp: bool, connection_mode: ConnectionMode) -> ResolvedConfig {
@@ -252,7 +328,7 @@ mod tests {
         use ConnectionSelection as Conn;
         use Protocol::{Age, Gpg, Ssh};
 
-        let p = |piv, openpgp| AppletPresence { piv, openpgp };
+        let p = presence;
         let cases: &[(_, _, &[Protocol], _, _)] = &[
             (
                 Piv,
@@ -286,14 +362,54 @@ mod tests {
             ),
             (Auto, Conn::Auto, &[Ssh], p(false, false), None),
             (Auto, Conn::Auto, &[], p(true, true), None),
-            (Piv, Conn::Auto, &[Gpg], p(true, true), None),
+            // GPG serves both applets, so explicit applet selection never probes.
             (
-                Auto,
+                Piv,
+                Conn::Auto,
+                &[Gpg],
+                p(true, true),
+                Some(cfg(true, false, Persistent)),
+            ),
+            (
+                Piv,
+                Conn::Auto,
+                &[Gpg],
+                p(true, false),
+                Some(cfg(true, false, Persistent)),
+            ),
+            (
+                OpenPgp,
                 Conn::Auto,
                 &[Gpg],
                 p(true, true),
                 Some(cfg(false, true, Persistent)),
             ),
+            (
+                Both,
+                Conn::Auto,
+                &[Gpg],
+                p(true, true),
+                Some(cfg(true, true, Ephemeral)),
+            ),
+            // GPG + age + PIV only stays persistent (age requires PIV, and no
+            // OpenPGP applet is present to probe), also with an explicit
+            // --connection=persistent.
+            (
+                Piv,
+                Conn::Auto,
+                &[Gpg, Age],
+                p(true, false),
+                Some(cfg(true, false, Persistent)),
+            ),
+            (
+                Piv,
+                Conn::Persistent,
+                &[Gpg, Age],
+                p(true, false),
+                Some(cfg(true, false, Persistent)),
+            ),
+            // age rejects --applet=openpgp even when GPG is also enabled.
+            (OpenPgp, Conn::Auto, &[Gpg, Age], p(true, true), None),
             (OpenPgp, Conn::Auto, &[Age], p(true, true), None),
             (
                 Auto,
@@ -302,14 +418,6 @@ mod tests {
                 p(true, true),
                 Some(cfg(true, false, Persistent)),
             ),
-            (
-                Auto,
-                Conn::Auto,
-                &[Age, Gpg],
-                p(true, true),
-                Some(cfg(true, true, Ephemeral)),
-            ),
-            (Auto, Conn::Persistent, &[Age, Gpg], p(true, true), None),
         ];
 
         for &(applet, conn, enabled, presence, expected) in cases {
@@ -319,61 +427,127 @@ mod tests {
     }
 
     #[test]
-    fn resolve_auto_disambiguates_only_optional_applets() {
-        let both = AppletPresence {
-            piv: true,
-            openpgp: true,
+    fn resolve_auto_probes_keys_when_applets_are_optional() {
+        use AppletSelection::Auto;
+        use ConnectionMode::{Ephemeral, Persistent};
+        use ConnectionSelection;
+        use Protocol::{Age, Gpg, Ssh};
+
+        let both = presence(true, true);
+        let ssh = protos(&[Ssh]);
+        let gpg = protos(&[Gpg]);
+        let ssh_gpg = protos(&[Ssh, Gpg]);
+        let ssh_age = protos(&[Ssh, Age]);
+        let age_gpg = protos(&[Age, Gpg]);
+
+        let auto = |enabled: &BTreeSet<Protocol>, piv_keys: bool, openpgp_keys: bool| {
+            resolve_config(
+                Auto,
+                ConnectionSelection::Auto,
+                enabled,
+                both,
+                || piv_keys,
+                || openpgp_keys,
+            )
         };
-        let ssh = protos(&[Protocol::Ssh]);
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                both,
-                || true,
-                || false
-            ),
-            Ok(cfg(true, false, ConnectionMode::Persistent))
-        );
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh,
-                both,
-                || false,
-                || false
-            ),
-            Ok(cfg(true, true, ConnectionMode::Ephemeral))
-        );
 
-        // SSH + GPG: OpenPGP required (never probed), only PIV probed.
-        let ssh_gpg = protos(&[Protocol::Ssh, Protocol::Gpg]);
-        assert_eq!(
-            resolve_config(
-                AppletSelection::Auto,
-                ConnectionSelection::Auto,
-                &ssh_gpg,
-                both,
-                || false,
-                no_probe
-            ),
-            Ok(cfg(false, true, ConnectionMode::Persistent))
-        );
+        // GPG only: each applet is selected based on which one holds keys.
+        assert_eq!(auto(&gpg, true, false), Ok(cfg(true, false, Persistent)));
+        assert_eq!(auto(&gpg, false, true), Ok(cfg(false, true, Persistent)));
+        // Both applets hold keys: both active in ephemeral mode.
+        assert_eq!(auto(&gpg, true, true), Ok(cfg(true, true, Ephemeral)));
+        // Neither holds keys: fall back to keeping both available applets.
+        assert_eq!(auto(&gpg, false, false), Ok(cfg(true, true, Ephemeral)));
 
-        // SSH + Age: PIV required (never probed), only OpenPGP probed.
-        let ssh_age = protos(&[Protocol::Ssh, Protocol::Age]);
+        // SSH only: unchanged disambiguation behaviour.
+        assert_eq!(auto(&ssh, true, false), Ok(cfg(true, false, Persistent)));
+        assert_eq!(auto(&ssh, false, false), Ok(cfg(true, true, Ephemeral)));
+
+        // SSH + GPG: both applets are optional and probed.
+        assert_eq!(
+            auto(&ssh_gpg, true, false),
+            Ok(cfg(true, false, Persistent))
+        );
+        assert_eq!(
+            auto(&ssh_gpg, false, true),
+            Ok(cfg(false, true, Persistent))
+        );
+        assert_eq!(auto(&ssh_gpg, true, true), Ok(cfg(true, true, Ephemeral)));
+
+        // SSH + Age: PIV is required (never probed), only OpenPGP probed.
         assert_eq!(
             resolve_config(
-                AppletSelection::Auto,
+                Auto,
                 ConnectionSelection::Auto,
                 &ssh_age,
                 both,
                 no_probe,
                 || false
             ),
-            Ok(cfg(true, false, ConnectionMode::Persistent))
+            Ok(cfg(true, false, Persistent))
         );
+
+        // Age + GPG: PIV required, OpenPGP probed.
+        assert_eq!(auto(&age_gpg, true, true), Ok(cfg(true, true, Ephemeral)));
+        // Persistent mode rejects both applets being active.
+        assert!(
+            resolve_config(
+                Auto,
+                ConnectionSelection::Persistent,
+                &age_gpg,
+                both,
+                || true,
+                || true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_piv_probe_slots_covers_gpg_discovery_slots() {
+        use Protocol::{Age, Gpg, Ssh};
+
+        let ssh_only = vec![PivSlot::Authentication];
+        let gpg_only = vec![PivSlot::Signature, PivSlot::KeyManagement];
+
+        // SSH-only: honors --ssh-piv-slot, ignores --gpg-piv-slot, defaults to None (SSH defaults).
+        assert_eq!(
+            resolve_piv_probe_slots(&protos(&[Ssh]), Some(&ssh_only), Some(&gpg_only)),
+            Some(ssh_only.clone())
+        );
+        assert_eq!(
+            resolve_piv_probe_slots(&protos(&[Ssh]), None, Some(&gpg_only)),
+            None
+        );
+
+        // GPG-only (with or without age): honors --gpg-piv-slot, defaults to GPG slots (incl. 9D).
+        assert_eq!(
+            resolve_piv_probe_slots(&protos(&[Gpg]), Some(&ssh_only), Some(&gpg_only)),
+            Some(gpg_only.clone())
+        );
+        for enabled in [&[Gpg][..], &[Gpg, Age][..]] {
+            let slots = resolve_piv_probe_slots(&protos(enabled), None, None)
+                .expect("GPG default probe slots");
+            assert_eq!(slots, default_piv_gpg_slots());
+            assert!(slots.contains(&PivSlot::KeyManagement));
+        }
+
+        // SSH + GPG: probes the deduplicated union of both protocols' effective slot sets.
+        assert_eq!(
+            resolve_piv_probe_slots(&protos(&[Ssh, Gpg]), Some(&ssh_only), Some(&gpg_only)),
+            Some(vec![
+                PivSlot::Authentication,
+                PivSlot::Signature,
+                PivSlot::KeyManagement,
+            ])
+        );
+        let merged_defaults =
+            resolve_piv_probe_slots(&protos(&[Ssh, Gpg]), None, None).expect("merged defaults");
+        assert!(merged_defaults.contains(&PivSlot::Authentication));
+        assert!(merged_defaults.contains(&PivSlot::KeyManagement));
+
+        // Neither SSH nor GPG enabled.
+        assert_eq!(resolve_piv_probe_slots(&protos(&[]), None, None), None);
+        assert_eq!(resolve_piv_probe_slots(&protos(&[Age]), None, None), None);
     }
 }

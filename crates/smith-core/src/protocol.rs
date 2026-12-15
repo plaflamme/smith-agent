@@ -3,7 +3,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::{
-    card::{OpenPgpCard, PivCard},
+    card::{OpenPgpCard, PivCard, PivSlot},
     idle::ActivityListener,
     pinentry::PinProvider,
 };
@@ -21,6 +21,8 @@ pub struct AgentContext {
     pub pin_provider: Arc<dyn PinProvider>,
     /// Configured GPG agent version string.
     pub gpg_version: String,
+    /// Optional explicit PIV slot list for the GPG protocol frontend.
+    pub gpg_piv_slots: Option<Vec<PivSlot>>,
 }
 
 /// Object-safe protocol frontend served by `smith-agent`.

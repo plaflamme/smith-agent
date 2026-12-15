@@ -34,8 +34,8 @@ use session::{
     BoundPivSession, PivSessionOpener, SystemPivOpener, probe_yubikey_otp_serial,
     resolve_piv_serial,
 };
-use slots::{dedup_slots, default_ssh_slots};
-pub use slots::{default_gpg_slots, parse_slot};
+use slots::dedup_slots;
+pub use slots::{default_gpg_slots, default_ssh_slots, parse_slot};
 
 #[derive(Clone, Debug)]
 pub struct PivKeyInfo {

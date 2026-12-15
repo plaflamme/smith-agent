@@ -41,11 +41,11 @@
     )
     stop_agent(default_sock)
 
-    # 2. Explicit selection via comma-separated and repeated --piv-slot flags:
+    # 2. Explicit selection via comma-separated and repeated --ssh-piv-slot flags:
     #    - 9D is selectable when explicitly requested
     #    - Duplicate 9C is deduplicated preserving order
     explicit_sock = f"{sock_dir}/agent-explicit.sock"
-    start_agent(explicit_sock, "--piv-slot 9c,9d --piv-slot 9c")
+    start_agent(explicit_sock, "--ssh-piv-slot 9c,9d --ssh-piv-slot 9c")
     explicit_lines = host.succeed(f"SSH_AUTH_SOCK={explicit_sock} ssh-add -L").strip().splitlines()
     expected_explicit = [
         f"{pubkeys['9c']} 87654321:piv:9C",
@@ -70,7 +70,7 @@
 
     # 3. Named slot selection (auth and retired1).
     named_sock = f"{sock_dir}/agent-named.sock"
-    start_agent(named_sock, "--piv-slot auth,retired1")
+    start_agent(named_sock, "--ssh-piv-slot auth,retired1")
     named_lines = host.succeed(f"SSH_AUTH_SOCK={named_sock} ssh-add -L").strip().splitlines()
     expected_named = [
         f"{pubkeys['9a']} 87654321:piv:9A",
@@ -81,8 +81,8 @@
     )
     stop_agent(named_sock)
 
-    # 4. Invalid slot and --piv-slot combined with --applet=openpgp must fail.
-    host.fail(f"smithd --socket {sock_dir}/bad.sock --piv-slot bogus")
-    host.fail(f"smithd --socket {sock_dir}/bad.sock --applet=openpgp --piv-slot 9a")
+    # 4. Invalid slot and --ssh-piv-slot combined with --applet=openpgp must fail.
+    host.fail(f"smithd --socket {sock_dir}/bad.sock --ssh-piv-slot bogus")
+    host.fail(f"smithd --socket {sock_dir}/bad.sock --applet=openpgp --ssh-piv-slot 9a")
   '';
 }
