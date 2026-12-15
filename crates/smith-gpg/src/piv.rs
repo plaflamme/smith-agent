@@ -296,7 +296,10 @@ fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
 ///
 /// - RSA: RFC 8017 §9.2 `DigestInfo` (requires a hash algorithm) padded with
 ///   EMSA-PKCS1-v1_5 to the modulus width.
-/// - ECDSA (P-256/P-384/P-521) and Ed25519: the raw digest/message.
+/// - ECDSA (P-256/P-384/P-521): the digest normalized to the curve's field
+///   byte length (left-truncated when longer, e.g. SHA-512 on P-256, or
+///   left-padded with zeros when shorter, per FIPS 186-4 / NIST SP 800-73-4).
+/// - Ed25519: the raw message/digest.
 /// - X25519: rejected — PIV X25519 keys are ECDH-only.
 ///
 /// # Errors
@@ -323,12 +326,29 @@ pub(crate) fn prepare_piv_sign_input(
             emsa_pkcs1_v15_pad(&digest_info, modulus_len)
                 .map_err(|err| GpgOpError::InvalidData(err.to_string()))
         }
-        KeyAlg::EccP256 | KeyAlg::EccP384 | KeyAlg::EccP521 | KeyAlg::Ed25519 => {
-            Ok(digest.to_vec())
+        KeyAlg::EccP256 | KeyAlg::EccP384 | KeyAlg::EccP521 => {
+            let field_len = piv_curve(key_alg)
+                .ok_or_else(|| GpgOpError::InvalidData("Unsupported ECDSA algorithm".to_owned()))?
+                .field_len();
+            Ok(normalize_ecdsa_digest(digest, field_len))
         }
+        KeyAlg::Ed25519 => Ok(digest.to_vec()),
         KeyAlg::X25519 => Err(GpgOpError::InvalidData(
             "Key algorithm does not support signing".to_owned(),
         )),
+    }
+}
+
+/// Normalize an ECDSA digest to the exact `field_len` bytes required by PIV
+/// `GENERAL AUTHENTICATE` (leftmost `field_len` bytes when longer, left-padded
+/// with `0x00` when shorter).
+fn normalize_ecdsa_digest(digest: &[u8], field_len: usize) -> Vec<u8> {
+    if digest.len() >= field_len {
+        digest[..field_len].to_vec()
+    } else {
+        let mut padded = vec![0u8; field_len];
+        padded[field_len - digest.len()..].copy_from_slice(digest);
+        padded
     }
 }
 
@@ -854,21 +874,46 @@ mod tests {
     }
 
     #[test]
-    fn prepare_piv_sign_input_ecc_passes_digest_and_x25519_rejects() {
-        let digest = vec![0xCD; 32];
-        for alg in [
-            KeyAlg::EccP256,
-            KeyAlg::EccP384,
-            KeyAlg::EccP521,
-            KeyAlg::Ed25519,
-        ] {
-            assert_eq!(
-                prepare_piv_sign_input(alg, Some(GpgHashAlgo::Sha256), &digest).unwrap(),
-                digest
-            );
-        }
+    fn prepare_piv_sign_input_ecc_normalizes_digest_and_x25519_rejects() {
+        let sha256 = vec![0xCD; 32];
+        let sha512: Vec<u8> = (0u8..64).collect();
+
+        // P-256: exact 32-byte digest passes through; 64-byte SHA-512 is left-truncated to 32 bytes.
+        assert_eq!(
+            prepare_piv_sign_input(KeyAlg::EccP256, Some(GpgHashAlgo::Sha256), &sha256).unwrap(),
+            sha256
+        );
+        assert_eq!(
+            prepare_piv_sign_input(KeyAlg::EccP256, Some(GpgHashAlgo::Sha512), &sha512).unwrap(),
+            &sha512[..32]
+        );
+
+        // P-384: 32-byte SHA-256 is left-padded to 48 bytes; 64-byte SHA-512 is truncated to 48 bytes.
+        let p384_from_256 =
+            prepare_piv_sign_input(KeyAlg::EccP384, Some(GpgHashAlgo::Sha256), &sha256).unwrap();
+        assert_eq!(p384_from_256.len(), 48);
+        assert!(p384_from_256[..16].iter().all(|&b| b == 0));
+        assert_eq!(&p384_from_256[16..], sha256.as_slice());
+        assert_eq!(
+            prepare_piv_sign_input(KeyAlg::EccP384, Some(GpgHashAlgo::Sha512), &sha512).unwrap(),
+            &sha512[..48]
+        );
+
+        // P-521: 64-byte SHA-512 is left-padded to 66 bytes.
+        let p521_from_512 =
+            prepare_piv_sign_input(KeyAlg::EccP521, Some(GpgHashAlgo::Sha512), &sha512).unwrap();
+        assert_eq!(p521_from_512.len(), 66);
+        assert_eq!(&p521_from_512[..2], &[0x00, 0x00]);
+        assert_eq!(&p521_from_512[2..], sha512.as_slice());
+
+        // Ed25519 passes the input through unchanged.
+        assert_eq!(
+            prepare_piv_sign_input(KeyAlg::Ed25519, Some(GpgHashAlgo::Sha512), &sha512).unwrap(),
+            sha512
+        );
+
         let err =
-            prepare_piv_sign_input(KeyAlg::X25519, Some(GpgHashAlgo::Sha256), &digest).unwrap_err();
+            prepare_piv_sign_input(KeyAlg::X25519, Some(GpgHashAlgo::Sha256), &sha256).unwrap_err();
         assert!(
             matches!(err, GpgOpError::InvalidData(msg) if msg.contains("does not support signing"))
         );

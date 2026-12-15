@@ -7,7 +7,10 @@ use tokio::io::AsyncWrite;
 use tracing::trace;
 
 use smith_core::{
-    assuan::{GPG_ERR_INV_DATA, GPG_ERR_NO_DATA, GPG_ERR_NOT_IMPLEMENTED, GPG_ERR_UNKNOWN_COMMAND},
+    assuan::{
+        GPG_ERR_INV_DATA, GPG_ERR_NO_DATA, GPG_ERR_NO_SECKEY, GPG_ERR_NOT_IMPLEMENTED,
+        GPG_ERR_UNKNOWN_COMMAND,
+    },
     card::OpenPgpCardStatus,
 };
 
@@ -260,13 +263,30 @@ async fn handle_readkey<W: AsyncWrite + Unpin>(
 
     trace!(keyref = %keyref, "handling SCD READKEY");
 
+    match read_public_key_by_ref(ctx, keyref).await {
+        Ok(Some(encoded)) => {
+            send_data_bytes(writer, &encoded).await?;
+            write_line(writer, "OK").await
+        }
+        Ok(None) => send_err(writer, GPG_ERR_NO_SECKEY, "No secret key").await,
+        Err(err) => {
+            let (code, msg) = err.into_assuan();
+            send_err(writer, code, &msg).await
+        }
+    }
+}
+
+/// Look up the canonical public-key S-expression for an applet key reference
+/// across all backends, returning `Ok(None)` only when no backend knows the
+/// reference and none errored.
+pub(super) async fn read_public_key_by_ref(
+    ctx: &ServerContext,
+    keyref: &str,
+) -> Result<Option<Vec<u8>>, GpgOpError> {
     let mut first_err = None;
     for backend in &ctx.backends {
         match backend.read_public_key_sexp(keyref).await {
-            Ok(Some(encoded)) => {
-                send_data_bytes(writer, &encoded).await?;
-                return write_line(writer, "OK").await;
-            }
+            Ok(Some(encoded)) => return Ok(Some(encoded)),
             Ok(None) => {}
             Err(err) => {
                 if first_err.is_none() {
@@ -276,11 +296,12 @@ async fn handle_readkey<W: AsyncWrite + Unpin>(
         }
     }
 
-    let err = first_err.unwrap_or_else(|| {
-        GpgOpError::InvalidData(format!("Invalid keyref for SCD READKEY: {keyref}"))
-    });
-    let (code, msg) = err.into_assuan();
-    send_err(writer, code, &msg).await
+    match first_err {
+        Some(err) => Err(err),
+        None => Err(GpgOpError::InvalidData(format!(
+            "Invalid keyref for READKEY: {keyref}"
+        ))),
+    }
 }
 
 async fn handle_getattr<W: AsyncWrite + Unpin>(
