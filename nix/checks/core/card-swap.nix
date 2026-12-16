@@ -159,7 +159,13 @@ in
         host.fail(f"su - testuser -c {shlex.quote(inner)}")
 
     def swap_card(toml_path, expected_serial):
+        import time
+
         host.succeed("systemctl stop sftcrd.socket sftcrd.service")
+        # Wait for pcscd's status poller (~400ms) to observe card removal so the
+        # PC/SC event counter increments, matching a physical card unplug.
+        host.wait_until_fails("keyroostctl piv info --json")
+        time.sleep(0.6)
         host.succeed("mkdir -p /run/systemd/system/sftcrd.service.d")
         dropin = (
             "[Service]\n"

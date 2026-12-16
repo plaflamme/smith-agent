@@ -242,6 +242,9 @@ where
         "KEYINFO" => {
             keys::handle_keyinfo(args, ctx, writer).await?;
         }
+        "READKEY" => {
+            keys::handle_readkey(args, ctx, writer).await?;
+        }
         "SIGKEY" | "SETKEY" => {
             session::handle_setkey(args, state, writer).await?;
         }

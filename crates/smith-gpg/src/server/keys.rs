@@ -13,7 +13,11 @@ use super::{
     ServerContext,
     io::{map_card_error, send_data_bytes, send_err, write_line},
 };
-use crate::{backend::GpgBackend, keygrip::Keygrip, scd};
+use crate::{
+    backend::{GpgBackend, GpgOpError},
+    keygrip::Keygrip,
+    scd,
+};
 
 pub(super) async fn handle_learn<W: AsyncWrite + Unpin>(
     args: &str,
@@ -204,6 +208,86 @@ pub(super) async fn handle_keyinfo<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Handle the top-level `READKEY` Assuan command.
+///
+/// `GnuPG` fetches a public key by keygrip (`READKEY [--] <keygrip>`) when
+/// generating a certificate bound to an existing agent key (`Keygrip:`), or by
+/// card key reference (`READKEY --card [--] <keyref>`).
+pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
+    args: &str,
+    ctx: &ServerContext,
+    writer: &mut W,
+) -> Result<(), std::io::Error> {
+    let mut card_mode = false;
+    let mut end_of_options = false;
+    let mut target: Option<&str> = None;
+
+    for token in args.split_whitespace() {
+        if !end_of_options {
+            match token {
+                "--" => {
+                    end_of_options = true;
+                    continue;
+                }
+                "--card" => {
+                    card_mode = true;
+                    continue;
+                }
+                t if t.starts_with("--") => continue,
+                _ => {}
+            }
+        }
+
+        if target.is_none() {
+            target = Some(token);
+        } else {
+            return send_err(writer, GPG_ERR_INV_DATA, "Too many arguments to READKEY").await;
+        }
+    }
+
+    let Some(target) = target else {
+        return send_err(
+            writer,
+            GPG_ERR_INV_DATA,
+            "Missing keygrip or keyref for READKEY",
+        )
+        .await;
+    };
+
+    trace!(card_mode, target = %target, "handling READKEY");
+
+    let result = if card_mode {
+        scd::read_public_key_by_ref(ctx, target)
+            .await
+            .map_err(GpgOpError::into_assuan)
+    } else {
+        readkey_by_keygrip(ctx, target).await
+    };
+
+    match result {
+        Ok(sexp) => {
+            send_data_bytes(writer, &sexp).await?;
+            write_line(writer, "OK").await
+        }
+        Err((code, msg)) => send_err(writer, code, &msg).await,
+    }
+}
+
+async fn readkey_by_keygrip(ctx: &ServerContext, target: &str) -> Result<Vec<u8>, (u32, String)> {
+    let keygrip = Keygrip::from_str(target)
+        .map_err(|_| (GPG_ERR_INV_DATA, "Invalid keygrip for READKEY".to_owned()))?;
+    let (backend, info) = resolve_key(ctx, keygrip)
+        .await
+        .map_err(|err| map_card_error(&err))?
+        .ok_or_else(|| (GPG_ERR_NO_SECKEY, "No secret key".to_owned()))?;
+    trace!(keygrip = %keygrip, idstr = %info.idstr, "READKEY resolved key");
+    backend
+        .read_public_key_sexp(&info.idstr)
+        .await
+        .map_err(GpgOpError::into_assuan)?
+        .ok_or_else(|| (GPG_ERR_NO_SECKEY, "No secret key".to_owned()))
+}
+
 async fn emit_keyinfo_line<W: AsyncWrite + Unpin>(
     writer: &mut W,
     info: &crate::backend::GpgKeyInfo,
@@ -217,26 +301,35 @@ async fn emit_keyinfo_line<W: AsyncWrite + Unpin>(
     write_line(writer, &line).await
 }
 
-/// Find the backend owning `keygrip`, preferring already-cached keys.
-pub(super) async fn resolve_key_backend(
+/// Find the backend owning `keygrip` together with its key metadata,
+/// preferring already-cached keys.
+pub(super) async fn resolve_key(
     ctx: &ServerContext,
     keygrip: Keygrip,
-) -> Result<Option<Arc<dyn GpgBackend>>, Error> {
+) -> Result<Option<(Arc<dyn GpgBackend>, crate::backend::GpgKeyInfo)>, Error> {
     for backend in &ctx.backends {
-        if backend.cached_key(keygrip).is_some() {
+        if let Some(info) = backend.cached_key(keygrip) {
             trace!(keygrip = %keygrip, "GPG key cache hit");
-            return Ok(Some(Arc::clone(backend)));
+            return Ok(Some((Arc::clone(backend), info)));
         }
     }
 
     trace!(keygrip = %keygrip, "GPG key cache miss; scanning backends");
     for backend in &ctx.backends {
         let keys = backend.list_keys().await?;
-        if keys.iter().any(|info| info.keygrip == keygrip) {
-            return Ok(Some(Arc::clone(backend)));
+        if let Some(info) = keys.into_iter().find(|info| info.keygrip == keygrip) {
+            return Ok(Some((Arc::clone(backend), info)));
         }
     }
     Ok(None)
+}
+
+/// Find the backend owning `keygrip`, preferring already-cached keys.
+pub(super) async fn resolve_key_backend(
+    ctx: &ServerContext,
+    keygrip: Keygrip,
+) -> Result<Option<Arc<dyn GpgBackend>>, Error> {
+    Ok(resolve_key(ctx, keygrip).await?.map(|(backend, _)| backend))
 }
 
 pub(super) async fn scan_keys(

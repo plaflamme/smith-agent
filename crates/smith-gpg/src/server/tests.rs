@@ -1567,3 +1567,48 @@ async fn dual_backend_openpgp_and_piv_route_independently() {
     client.command("BYE").await;
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn readkey_serves_public_key_by_keygrip_and_keyref() {
+    let (piv_info, piv_kg) = piv_key(Slot::Signature, KeyAlg::EccP256, 12_345);
+    let card = MockPivCard::new(vec![piv_info]);
+    let (mut client, handle) = spawn_server_mock_piv(card).await;
+
+    // Top-level READKEY -- <keygrip> returns canonical libgcrypt public-key S-expression.
+    let (_, data, term) = client.command(&format!("READKEY -- {piv_kg}")).await;
+    assert_eq!(term, "OK");
+    assert!(data.starts_with(b"(10:public-key(3:ecc(5:curve10:NIST P-256)"));
+
+    // READKEY --card -- PIV.9C returns the same S-expression via keyref fallback.
+    let (_, ref_data, term) = client.command("READKEY --card -- PIV.9C").await;
+    assert_eq!(term, "OK");
+    assert_eq!(ref_data, data);
+
+    // Unknown keygrip returns GPG_ERR_NO_SECKEY.
+    let missing_kg = "00".repeat(20);
+    let (_, _, term) = client.command(&format!("READKEY -- {missing_kg}")).await;
+    assert!(
+        term.starts_with("ERR 67108881 "),
+        "expected GPG_ERR_NO_SECKEY, got: {term}"
+    );
+
+    // Missing, invalid, or extra arguments return GPG_ERR_INV_DATA.
+    let (_, _, term) = client.command("READKEY").await;
+    assert!(
+        term.starts_with("ERR 67108943 "),
+        "expected GPG_ERR_INV_DATA, got: {term}"
+    );
+    let (_, _, term) = client.command("READKEY -- PIV.9C").await;
+    assert!(
+        term.starts_with("ERR 67108943 "),
+        "expected GPG_ERR_INV_DATA for keyref without --card, got: {term}"
+    );
+    let (_, _, term) = client.command(&format!("READKEY {piv_kg} extra")).await;
+    assert!(
+        term.starts_with("ERR 67108943 "),
+        "expected GPG_ERR_INV_DATA, got: {term}"
+    );
+
+    client.command("BYE").await;
+    handle.await.unwrap();
+}
