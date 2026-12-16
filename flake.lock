@@ -484,15 +484,16 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1797354858,
-        "narHash": "sha256-8iugX080KCluGt21sYwKWadB7jVtuk0Kw/EEtwRlsOE=",
+        "lastModified": 1797439184,
+        "narHash": "sha256-cMILRvNLDIXNb+y7nHojjNEAth8obZ3Azp8/gKXkigM=",
         "owner": "plaflamme",
         "repo": "sftcrd",
-        "rev": "770b108f9da88bcc4efe58af41257a5461b34bf2",
+        "rev": "e44c15185e9cd5c22b2ad6c0281bba0e28572d7d",
         "type": "github"
       },
       "original": {
         "owner": "plaflamme",
+        "ref": "v0.2.2",
         "repo": "sftcrd",
         "type": "github"
       }

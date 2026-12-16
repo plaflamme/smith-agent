@@ -18,7 +18,7 @@
       inputs.rust-overlay.follows = "rust-overlay";
     };
     keyroost.url = "github:framefilter/keyroost/v0.17.0";
-    sftcrd.url = "github:plaflamme/sftcrd";
+    sftcrd.url = "github:plaflamme/sftcrd/v0.2.2";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
