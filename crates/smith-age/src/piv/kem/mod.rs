@@ -1,102 +1,60 @@
-//! Decapsulation-only PIV-backed HPKE KEM adapters (`DHKEM(P-256)` and `MLKEM768-P256`).
+//! Async PIV key agreement paired with synchronous, precomputed HPKE KEM
+//! decapsulation adapters (`DHKEM(P-256)` and `MLKEM768-P256`).
 
 mod hybrid;
 mod p256;
 
-use std::{cell::Cell, rc::Rc};
-
 use hpke::{Deserializable, HpkeError, Serializable, kem::Kem as KemTrait};
-use smith_core::card::{PivSlot as Slot, Serial};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
-use crate::{
-    error::AgeError,
-    stub::{Stub, stub_serial, stub_slot},
-};
+pub(crate) use hybrid::unwrap_hybrid_stanza;
+pub(crate) use p256::unwrap_p256_stanza;
 
-use super::SyncAgePivBackend;
-
-pub(crate) use hybrid::{HybridKeyRef, PivMlKem768P256};
-pub(crate) use p256::PivDhP256HkdfSha256;
-
-/// Stand-in HPKE private key backed by a PIV card slot via [`SyncAgePivBackend`].
-///
-/// Parameterized over the target HPKE KEM `K` and optional scheme-specific
-/// key material `Extra` (`()` for P-256, [`HybridKeyRef`] for hybrid).
-pub(crate) struct PivKemPrivateKey<'a, K: KemTrait, Extra = ()> {
-    pub(super) backend: &'a SyncAgePivBackend,
-    pub(super) serial: Serial,
-    pub(super) slot: Slot,
+/// Precomputed synchronous HPKE private key stand-in carrying a recipient public
+/// key reference and a zeroizing 32-byte secret derived asynchronously from PIV
+/// hardware (raw ECDH `dh` for `DHKEM(P-256)`, or combined `ss` for `MLKEM768-P256`).
+pub(super) struct PrecomputedKemKey<'a, K: KemTrait> {
     pub(super) pk_recip: &'a K::PublicKey,
-    pub(super) extra: Extra,
-    // Smuggles the actual error because we cannot pass it through HpkeError
-    error: Rc<Cell<Option<AgeError>>>,
+    pub(super) secret: Zeroizing<[u8; 32]>,
 }
 
-impl<'a, K: KemTrait, Extra> PivKemPrivateKey<'a, K, Extra> {
-    /// Construct a [`PivKemPrivateKey`] for `stub` with recipient public key `pk_recip`.
-    #[must_use]
-    pub(crate) fn new(
-        backend: &'a SyncAgePivBackend,
-        stub: &Stub,
-        pk_recip: &'a K::PublicKey,
-        extra: Extra,
-    ) -> Self {
-        Self {
-            backend,
-            serial: stub_serial(stub),
-            slot: stub_slot(stub),
-            pk_recip,
-            extra,
-            error: Rc::new(Cell::new(None)),
-        }
-    }
-
-    /// Record a structured [`AgeError`] and return [`HpkeError::DecapError`].
-    pub(super) fn record_err(&self, err: AgeError) -> HpkeError {
-        self.error.set(Some(err));
-        HpkeError::DecapError
-    }
-
-    /// Take any structured [`AgeError`] recorded during [`hpke::Kem::decap`].
-    #[must_use]
-    pub(crate) fn take_error(&self) -> Option<AgeError> {
-        self.error.take()
-    }
-}
-
-impl<K: KemTrait, Extra: Clone> Clone for PivKemPrivateKey<'_, K, Extra> {
+impl<K: KemTrait> Clone for PrecomputedKemKey<'_, K> {
     fn clone(&self) -> Self {
         Self {
-            backend: self.backend,
-            serial: self.serial,
-            slot: self.slot,
             pk_recip: self.pk_recip,
-            extra: self.extra.clone(),
-            error: Rc::clone(&self.error),
+            secret: self.secret.clone(),
         }
     }
 }
 
-impl<K: KemTrait, Extra> ConstantTimeEq for PivKemPrivateKey<'_, K, Extra> {
+impl<'a, K: KemTrait> PrecomputedKemKey<'a, K> {
+    #[must_use]
+    pub(super) const fn new(pk_recip: &'a K::PublicKey, secret: Zeroizing<[u8; 32]>) -> Self {
+        Self { pk_recip, secret }
+    }
+}
+
+impl<K: KemTrait> ConstantTimeEq for PrecomputedKemKey<'_, K> {
     fn ct_eq(&self, other: &Self) -> subtle::Choice {
         self.pk_recip
             .to_bytes()
             .as_slice()
             .ct_eq(other.pk_recip.to_bytes().as_slice())
+            & self.secret.as_slice().ct_eq(other.secret.as_slice())
     }
 }
 
-impl<K: KemTrait, Extra> Serializable for PivKemPrivateKey<'_, K, Extra> {
+impl<K: KemTrait> Serializable for PrecomputedKemKey<'_, K> {
     type OutputSize = <K::PrivateKey as Serializable>::OutputSize;
 
     fn write_exact(&self, _buf: &mut [u8]) {
-        unreachable!("PivKemPrivateKey cannot be serialized")
+        unreachable!("PrecomputedKemKey cannot be serialized")
     }
 }
 
-impl<K: KemTrait, Extra> Deserializable for PivKemPrivateKey<'_, K, Extra> {
+impl<K: KemTrait> Deserializable for PrecomputedKemKey<'_, K> {
     fn from_bytes(_encoded: &[u8]) -> Result<Self, HpkeError> {
-        unreachable!("PivKemPrivateKey cannot be deserialized")
+        unreachable!("PrecomputedKemKey cannot be deserialized")
     }
 }

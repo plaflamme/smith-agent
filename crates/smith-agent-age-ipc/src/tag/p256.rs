@@ -213,6 +213,12 @@ impl RecipientLine {
         })
     }
 
+    /// Returns the validated HPKE encapsulated key (`enc`) for this stanza.
+    #[must_use]
+    pub const fn enc(&self) -> &<DhP256HkdfSha256 as KemTrait>::EncappedKey {
+        &self.enc
+    }
+
     /// Constant-time check whether this stanza's 4-byte tag matches `pk_sha256`.
     #[must_use]
     pub fn matches_pk_sha256(&self, pk_sha256: &[u8; 32]) -> bool {

@@ -1,10 +1,8 @@
-//! Core C2SP `age` tagged recipient cryptography, identity stub encoding,
-//! PIV smart-card backend abstractions, and the [`AgeAgent`] Unix-socket
-//! server for `smith-agent`.
+//! Async CBOR IPC age protocol server, PIV smart-card backend abstractions,
+//! and C2SP tagged-recipient HPKE decapsulation adapters for `smith-agent`.
 
 pub mod error;
 pub(crate) mod piv;
-pub(crate) mod plugin;
 pub(crate) mod query;
 mod server;
 pub(crate) mod stub;

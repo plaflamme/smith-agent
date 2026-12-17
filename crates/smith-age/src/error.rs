@@ -1,23 +1,29 @@
 use std::fmt;
 
+use smith_agent_age_ipc::ipc::ErrorCode;
+
 /// Errors returned by `smith-age` stub parsing, certificate inspection,
-/// `p256tagv2` cryptography, and PIV backend operations.
+/// tagged-recipient cryptography, and PIV backend operations.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum AgeError {
     /// Underlying smart-card or PC/SC error from `smith-core`.
     Card(smith_core::Error),
+    /// Malformed or invalid IPC request parameters.
+    InvalidRequest(String),
     /// Invalid or unsupported age plugin identity stub.
     InvalidStub(String),
-    /// Invalid `age1tag1...` recipient encoding or public key.
+    /// Invalid `age1tag1...` / `age1tagpq1...` recipient encoding or public key.
     InvalidRecipient(String),
-    /// Malformed `p256tagv2` stanza (tag, args, base64, point, or body length).
+    /// Malformed tagged recipient stanza (tag, args, base64, point, or body length).
     InvalidStanza(String),
     /// Invalid or non-P-256 X.509 certificate in a PIV slot.
     InvalidCertificate(String),
     /// Malformed C2SP `piv-data` or Cardholder Iris Images (`0x5fc121`) object.
     InvalidPivData(String),
-    /// The stanza's 4-byte `p256tagv2` tag did not match the candidate identity.
+    /// Slot certificate public key does not match the identity stub binding.
+    IdentityMismatch(String),
+    /// The stanza's 4-byte tag did not match the candidate identity.
     TagMismatch,
     /// HPKE / ECDH / AEAD cryptographic failure.
     Crypto(String),
@@ -27,16 +33,40 @@ pub enum AgeError {
     NotFound,
 }
 
+impl AgeError {
+    /// Map this [`AgeError`] to its wire [`ErrorCode`].
+    #[must_use]
+    pub(crate) const fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Card(_) => ErrorCode::Card,
+            Self::InvalidRequest(_) => ErrorCode::InvalidRequest,
+            Self::InvalidStub(_) => ErrorCode::InvalidStub,
+            Self::InvalidRecipient(_) | Self::InvalidCertificate(_) => {
+                ErrorCode::InvalidCertificate
+            }
+            Self::InvalidStanza(_) => ErrorCode::InvalidStanza,
+            Self::InvalidPivData(_) => ErrorCode::InvalidPivData,
+            Self::IdentityMismatch(_) => ErrorCode::IdentityMismatch,
+            Self::TagMismatch => ErrorCode::TagMismatch,
+            Self::Crypto(_) => ErrorCode::Crypto,
+            Self::UserCancelled => ErrorCode::UserCancelled,
+            Self::NotFound => ErrorCode::NotFound,
+        }
+    }
+}
+
 impl fmt::Display for AgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Card(err) => write!(f, "smart-card error: {err}"),
+            Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
             Self::InvalidStub(msg) => write!(f, "invalid identity stub: {msg}"),
             Self::InvalidRecipient(msg) => write!(f, "invalid recipient: {msg}"),
-            Self::InvalidStanza(msg) => write!(f, "invalid p256tagv2 stanza: {msg}"),
+            Self::InvalidStanza(msg) => write!(f, "invalid tagged stanza: {msg}"),
             Self::InvalidCertificate(msg) => write!(f, "invalid PIV certificate: {msg}"),
             Self::InvalidPivData(msg) => write!(f, "invalid PIV data object: {msg}"),
-            Self::TagMismatch => write!(f, "p256tagv2 tag mismatch"),
+            Self::IdentityMismatch(msg) => write!(f, "identity mismatch: {msg}"),
+            Self::TagMismatch => write!(f, "tagged stanza tag mismatch"),
             Self::Crypto(msg) => write!(f, "cryptographic error: {msg}"),
             Self::UserCancelled => write!(f, "PIN entry cancelled by user"),
             Self::NotFound => write!(f, "smart card or PIV slot not found"),

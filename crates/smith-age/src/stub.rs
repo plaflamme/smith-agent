@@ -1,15 +1,15 @@
 //! Re-exports of [`smith_agent_age_ipc::stub`] with `smith-core` PIV conversion helpers.
 
+#[cfg(test)]
 use std::num::NonZeroU32;
 
 use smith_core::card::{PivSlot as Slot, Serial};
 
-pub(crate) use smith_agent_age_ipc::stub::{PLUGIN_NAME, Stub, StubBinding};
+pub(crate) use smith_agent_age_ipc::stub::{Stub, StubBinding};
 
-use crate::{
-    error::AgeError,
-    piv::{retired_slot_from_byte, retired_slot_to_byte},
-};
+use crate::piv::retired_slot_from_byte;
+#[cfg(test)]
+use crate::{error::AgeError, piv::retired_slot_to_byte};
 
 /// Construct a [`Stub`] from a `smith-core` [`Serial`] and PIV [`Slot`].
 ///
@@ -17,6 +17,7 @@ use crate::{
 ///
 /// Returns [`AgeError::InvalidStub`] if `serial` exceeds `u32::MAX` or `slot`
 /// is not a PIV retired slot (`0x82..=0x95`).
+#[cfg(test)]
 pub(crate) fn stub_from_piv(
     serial: Serial,
     slot: Slot,

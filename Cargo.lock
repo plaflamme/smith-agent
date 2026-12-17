@@ -93,19 +93,6 @@ dependencies = [
  "rand 0.10.4",
  "secrecy",
  "sha2 0.11.3",
- "tempfile",
-]
-
-[[package]]
-name = "age-plugin"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9a35e37037dd84453dbe42d16ed0fb9dabe890a69e779210dbfbb6de143f321"
-dependencies = [
- "age-core",
- "base64 0.23.1",
- "bech32",
- "chrono",
 ]
 
 [[package]]
@@ -2845,8 +2832,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "age-core",
- "age-plugin",
- "base64 0.23.1",
  "hpke",
  "ml-kem",
  "p256 0.14.0",
@@ -2858,6 +2843,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "x509-cert",
  "zeroize",
@@ -3256,6 +3242,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "libc",
  "pin-project-lite",

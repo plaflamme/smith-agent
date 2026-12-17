@@ -6,8 +6,6 @@ pub(crate) mod data;
 pub(crate) mod kem;
 mod tlv;
 
-use std::sync::Arc;
-
 use smith_core::{
     BoxFuture,
     card::{
@@ -22,6 +20,34 @@ pub(crate) use cert::ParsedPivCertificate;
 
 /// All 20 PIV retired key management slots (`0x82..=0x95`) scanned for age identities.
 pub const AGE_PIV_SLOTS: &[Slot] = &[
+    Slot::Retired(1),
+    Slot::Retired(2),
+    Slot::Retired(3),
+    Slot::Retired(4),
+    Slot::Retired(5),
+    Slot::Retired(6),
+    Slot::Retired(7),
+    Slot::Retired(8),
+    Slot::Retired(9),
+    Slot::Retired(10),
+    Slot::Retired(11),
+    Slot::Retired(12),
+    Slot::Retired(13),
+    Slot::Retired(14),
+    Slot::Retired(15),
+    Slot::Retired(16),
+    Slot::Retired(17),
+    Slot::Retired(18),
+    Slot::Retired(19),
+    Slot::Retired(20),
+];
+
+/// All standard and retired PIV slots (`0x9a`, `0x9c`, `0x9d`, `0x9e`, `0x82..=0x95`).
+pub(crate) const ALL_PIV_SLOTS: &[Slot] = &[
+    Slot::Authentication,
+    Slot::Signature,
+    Slot::KeyManagement,
+    Slot::CardAuthentication,
     Slot::Retired(1),
     Slot::Retired(2),
     Slot::Retired(3),
@@ -59,11 +85,39 @@ pub(crate) const fn retired_slot_from_byte(byte: u8) -> Option<Slot> {
 /// Convert a [`Slot`] into its PIV retired slot byte (`0x82..=0x95`).
 ///
 /// Non-retired slots return `None`.
+#[cfg(test)]
 #[must_use]
 pub(crate) const fn retired_slot_to_byte(slot: Slot) -> Option<u8> {
     match slot {
         Slot::Retired(n @ 1..=20) => Some(0x81 + n),
         _ => None,
+    }
+}
+
+/// Convert any standard or retired PIV slot byte (`0x82..=0x95`, `0x9a`, `0x9c`, `0x9d`, `0x9e`)
+/// into a [`Slot`].
+#[must_use]
+pub(crate) const fn slot_from_byte(byte: u8) -> Option<Slot> {
+    match byte {
+        0x9a => Some(Slot::Authentication),
+        0x9c => Some(Slot::Signature),
+        0x9d => Some(Slot::KeyManagement),
+        0x9e => Some(Slot::CardAuthentication),
+        0x82..=0x95 => Some(Slot::Retired(byte - 0x81)),
+        _ => None,
+    }
+}
+
+/// Convert a [`Slot`] into its PIV slot byte (`0x82..=0x95`, `0x9a`, `0x9c`, `0x9d`, `0x9e`).
+#[must_use]
+pub(crate) const fn slot_to_byte(slot: Slot) -> Option<u8> {
+    match slot {
+        Slot::Authentication => Some(0x9a),
+        Slot::Signature => Some(0x9c),
+        Slot::KeyManagement => Some(0x9d),
+        Slot::CardAuthentication => Some(0x9e),
+        Slot::Retired(n @ 1..=20) => Some(0x81 + n),
+        Slot::Retired(_) => None,
     }
 }
 
@@ -82,10 +136,11 @@ pub(crate) struct HybridKeyAgreeOutput {
 /// Async abstraction over PIV certificate discovery, data-object reads, and
 /// P-256 / hybrid ECDH key agreement.
 pub(crate) trait AgePivBackend: Send + Sync {
-    /// Scan all 20 PIV retired slots (`0x82..=0x95`) across connected cards.
-    fn list_certificates(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<PivCertificateInfo>, smith_core::Error>>;
+    /// Scan the requested PIV `slots` across connected cards.
+    fn list_certificates<'a>(
+        &'a self,
+        slots: &'a [Slot],
+    ) -> BoxFuture<'a, Result<Vec<PivCertificateInfo>, smith_core::Error>>;
 
     /// Read the certificate from `slot` on the card matching `serial`.
     fn read_certificate(
@@ -131,69 +186,12 @@ pub(crate) trait AgePivBackend: Send + Sync {
     }
 }
 
-/// Blocking adapter around [`AgePivBackend`] for synchronous `age-plugin` and HPKE
-/// `Kem::decap` call sites running inside `spawn_blocking`.
-#[derive(Clone)]
-pub(crate) struct SyncAgePivBackend {
-    backend: Arc<dyn AgePivBackend>,
-    rt: tokio::runtime::Handle,
-}
-
-impl SyncAgePivBackend {
-    /// Wrap `backend` with a Tokio runtime handle for blocking calls.
-    #[must_use]
-    pub(crate) fn new(backend: Arc<dyn AgePivBackend>, rt: tokio::runtime::Handle) -> Self {
-        Self { backend, rt }
-    }
-
-    pub(crate) fn read_certificate(
-        &self,
-        serial: Serial,
-        slot: Slot,
-    ) -> Result<CardOperationOutcome<PivCertificateInfo>, smith_core::Error> {
-        self.rt
-            .block_on(self.backend.read_certificate(serial, slot))
-    }
-
-    pub(crate) fn key_agree(
-        &self,
-        serial: Serial,
-        slot: Slot,
-        peer_public_key: &[u8],
-    ) -> Result<CardOperationOutcome<Zeroizing<[u8; 32]>>, smith_core::Error> {
-        self.rt
-            .block_on(self.backend.key_agree(serial, slot, peer_public_key))
-    }
-
-    pub(crate) fn read_data_object(
-        &self,
-        serial: Serial,
-        tag: [u8; 3],
-    ) -> Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error> {
-        self.rt.block_on(self.backend.read_data_object(serial, tag))
-    }
-
-    pub(crate) fn hybrid_key_agree(
-        &self,
-        serial: Serial,
-        slot: Slot,
-        peer_public_key: &[u8],
-        sealing_key_object_tag: Option<[u8; 3]>,
-    ) -> Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error> {
-        self.rt.block_on(self.backend.hybrid_key_agree(
-            serial,
-            slot,
-            peer_public_key,
-            sealing_key_object_tag,
-        ))
-    }
-}
-
 impl AgePivBackend for PivCard {
-    fn list_certificates(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<PivCertificateInfo>, smith_core::Error>> {
-        Box::pin(async move { self.read_certificates(AGE_PIV_SLOTS).await })
+    fn list_certificates<'a>(
+        &'a self,
+        slots: &'a [Slot],
+    ) -> BoxFuture<'a, Result<Vec<PivCertificateInfo>, smith_core::Error>> {
+        Box::pin(async move { self.read_certificates(slots).await })
     }
 
     fn read_certificate(
@@ -239,7 +237,6 @@ impl AgePivBackend for PivCard {
         _tag: [u8; 3],
     ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
     {
-        // Wired to PivCard::read_data_object in smith-agent-lee.1 once keyroost-transport exposes it.
         Box::pin(async {
             Err(smith_core::Error::Card(
                 "PIV data object reads are not yet implemented in smith-core".into(),
@@ -254,7 +251,6 @@ impl AgePivBackend for PivCard {
         _peer_public_key: &[u8],
         _sealing_key_object_tag: Option<[u8; 3]>,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>> {
-        // Wired to PivCard::hybrid_key_agree in smith-agent-lee.1 once keyroost-transport exposes it.
         Box::pin(async {
             Err(smith_core::Error::Card(
                 "PIV hybrid key agreement is not yet implemented in smith-core".into(),
@@ -280,18 +276,24 @@ mod tests {
             let expected_byte = 0x82_u8 + u8::try_from(idx).unwrap();
             assert_eq!(retired_slot_to_byte(slot), Some(expected_byte));
             assert_eq!(retired_slot_from_byte(expected_byte), Some(slot));
+            assert_eq!(slot_to_byte(slot), Some(expected_byte));
+            assert_eq!(slot_from_byte(expected_byte), Some(slot));
         }
 
-        for non_retired in [
-            Slot::Authentication,
-            Slot::Signature,
-            Slot::KeyManagement,
-            Slot::CardAuthentication,
+        for (slot, byte) in [
+            (Slot::Authentication, 0x9a),
+            (Slot::Signature, 0x9c),
+            (Slot::KeyManagement, 0x9d),
+            (Slot::CardAuthentication, 0x9e),
         ] {
-            assert_eq!(retired_slot_to_byte(non_retired), None);
+            assert_eq!(retired_slot_to_byte(slot), None);
+            assert_eq!(slot_to_byte(slot), Some(byte));
+            assert_eq!(slot_from_byte(byte), Some(slot));
         }
         assert_eq!(retired_slot_from_byte(0x81), None);
         assert_eq!(retired_slot_from_byte(0x96), None);
         assert_eq!(retired_slot_from_byte(0x9A), None);
+        assert_eq!(slot_from_byte(0x81), None);
+        assert_eq!(slot_from_byte(0x96), None);
     }
 }
