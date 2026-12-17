@@ -1,0 +1,141 @@
+; Canonical CBOR wire schema for the smith-agent age IPC protocol (v1).
+;
+; Framing (frozen across versions):
+;   Each message is sent as a 4-byte big-endian unsigned length prefix
+;   followed by that many bytes of a single CBOR data item:
+;     [u32 BE length][CBOR payload]
+;   Frames with length == 0 or length > 65536 (64 KiB) are rejected before
+;   allocating. Trailing bytes after the CBOR item are rejected.
+;
+; Handshake (frozen across versions, first frame on a new Unix socket):
+;   Client -> Server: `hello`
+;   Server -> Client: `hello-response`
+;   On `hello-err`, the server closes the connection.
+;
+; Session loop (v1, after `hello-ok`):
+;   Client -> Server: `request`
+;   Server -> Client: zero or more `stream-frame` items followed by one
+;                     terminal `ok-frame` or `error-frame`.
+
+; --- Frozen Handshake ---
+
+hello = {
+  0: uint,                    ; client max supported protocol version (>= 1)
+}
+
+hello-response =
+  hello-ok /
+  hello-err
+
+hello-ok = [0, {
+  0: uint,                    ; negotiated protocol version (>= 1)
+}]
+
+hello-err = [1, {
+  0: uint,                    ; server min supported protocol version
+  1: uint,                    ; server max supported protocol version
+  2: tstr,                    ; human-readable error message
+}]
+
+; --- v1 Requests ---
+
+request =
+  list-slots-request /
+  resolve-identity-request /
+  unwrap-request
+
+list-slots-request = [0, {
+  ? 0: uint,                  ; optional non-zero u32 card serial filter
+  ? 1: [+ 0..255],            ; optional non-empty list of PIV slot bytes (omit for all slots)
+}]
+
+resolve-identity-request = [1, {
+  0: bstr .size 38,           ; binary identity stub (4B serial || 1B slot || 1B ver || 32B tag)
+}]
+
+unwrap-request = [2, {
+  0: bstr .size 38,           ; binary identity stub
+  1: tstr,                    ; age stanza tag (e.g. "p256tagv2" or "mlkem768p256tagv2")
+  2: [* tstr],                ; age stanza arguments
+  3: bstr,                    ; age stanza raw body
+}]
+
+; --- v1 Server Frames ---
+
+server-frame =
+  ok-frame /                  ; terminal success
+  error-frame /               ; terminal error
+  stream-frame                ; non-terminal (0 or more before ok/error)
+
+ok-frame     = [0, reply]
+error-frame  = [1, {
+  0: error-code,              ; structured error code
+  1: tstr,                    ; human-readable error message
+}]
+stream-frame = [2, stream-item]
+
+stream-item =
+  status-item /               ; progress / touch notification
+  slot-item /                 ; streamed slot entry (`list-slots`)
+  [2..255, { * uint => any }] ; future non-terminal items (safely ignored by v1 clients)
+
+status-item = [0, {
+  0: tstr,                    ; human-readable status message
+}]
+
+slot-item = [1, slot-entry]
+
+slot-entry = {
+  0: uint,                    ; non-zero u32 card serial
+  1: 0..255,                  ; PIV slot byte (0x82..0x95, or 0x9a/0x9c/0x9d/0x9e)
+  2: resolved-recipient,      ; P256 or MlKem768P256 public key
+  ? 3: tstr,                  ; certificate subject
+  ? 4: tstr,                  ; certificate common name
+  ? 5: tstr,                  ; PIN policy (e.g. "Never", "Once", "Always")
+  ? 6: tstr,                  ; touch policy (e.g. "Never", "Always", "Cached")
+  ? 7: tstr,                  ; optional warning (e.g. missing/unusable hybrid piv-data)
+}
+
+reply =
+  done-reply /                ; end-of-stream for `list-slots`
+  resolved-identity-reply /   ; result of `resolve-identity`
+  unwrapped-reply             ; result of `unwrap`
+
+done-reply = [0, {}]
+
+resolved-identity-reply = [1, {
+  0: resolved-recipient,      ; verified recipient public key bound to the stub
+}]
+
+resolved-recipient =
+  p256-recipient /
+  mlkem768p256-recipient /
+  [2..255, { * uint => any }] ; future/unknown recipient schemes
+
+p256-recipient = [0, {
+  0: bstr .size 33,           ; compressed SEC-1 P-256 public key
+}]
+
+mlkem768p256-recipient = [1, {
+  0: bstr .size 1249,         ; ek_pq (1184B) || uncompressed_p256 (65B)
+}]
+
+unwrapped-reply = [2, {
+  0: bstr .size 16,           ; unwrapped 16-byte age FileKey
+}]
+
+error-code =
+  0 /                         ; UnsupportedVersion
+  1 /                         ; InvalidRequest
+  2 /                         ; InvalidStub
+  3 /                         ; InvalidStanza
+  4 /                         ; InvalidCertificate
+  5 /                         ; InvalidPivData
+  6 /                         ; IdentityMismatch
+  7 /                         ; TagMismatch
+  8 /                         ; NotFound
+  9 /                         ; UserCancelled
+  10 /                        ; Crypto
+  11 /                        ; Card
+  12 /                        ; Internal
+  13..255                     ; future/unknown error codes

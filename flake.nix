@@ -139,6 +139,10 @@
           formatter = pkgs.nixfmt-tree;
 
           rust-project = {
+            src = pkgs.lib.cleanSourceWith {
+              src = self;
+              filter = path: type: (pkgs.lib.hasSuffix ".cddl" path) || (craneLib.filterCargoSources path type);
+            };
             defaults = {
               perCrate = {
                 crane = {

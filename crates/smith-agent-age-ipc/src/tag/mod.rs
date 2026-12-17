@@ -1,8 +1,8 @@
 //! Pure C2SP `age` tagged-recipient cryptography (`p256tagv2`, `mlkem768p256tagv2`,
 //! and future legacy decrypt-only stanzas).
 
-pub(crate) mod mlkem768p256;
-pub(crate) mod p256;
+pub mod mlkem768p256;
+pub mod p256;
 
 use std::fmt;
 
@@ -12,17 +12,17 @@ use hkdf::Hkdf;
 use rand::CryptoRng;
 use sha2::Sha256;
 
-use crate::error::AgeError;
+use crate::error::TagError;
 
 /// Byte length of the 4-byte tagged-recipient stanza tag argument.
-pub(crate) const TAG_LEN: usize = 4;
+pub const TAG_LEN: usize = 4;
 
 /// Byte length of a tagged-recipient stanza body (`16B FileKey + 16B Poly1305 tag`).
-pub(crate) const BODY_LEN: usize = 32;
+pub const BODY_LEN: usize = 32;
 
 /// Parsed tagged `age` recipient across all supported C2SP tagged schemes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TaggedRecipient {
+pub enum TaggedRecipient {
     /// C2SP `p256tagv2` recipient (`age1tag1...`).
     P256(p256::Recipient),
     /// C2SP `mlkem768p256tagv2` hybrid recipient (`age1tagpq1...`).
@@ -35,9 +35,9 @@ impl TaggedRecipient {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidRecipient`] if `plugin_name` is unsupported or
+    /// Returns [`TagError::InvalidRecipient`] if `plugin_name` is unsupported or
     /// `bytes` is not a valid recipient public key for that scheme.
-    pub(crate) fn from_plugin_bytes(plugin_name: &str, bytes: &[u8]) -> Result<Self, AgeError> {
+    pub fn from_plugin_bytes(plugin_name: &str, bytes: &[u8]) -> Result<Self, TagError> {
         match plugin_name {
             p256::PLUGIN_RECIPIENT_NAME => {
                 p256::Recipient::from_compressed_bytes(bytes).map(Self::P256)
@@ -45,7 +45,7 @@ impl TaggedRecipient {
             mlkem768p256::PLUGIN_RECIPIENT_NAME => {
                 mlkem768p256::Recipient::from_bytes(bytes).map(Self::MlKem768P256)
             }
-            other => Err(AgeError::InvalidRecipient(format!(
+            other => Err(TagError::InvalidRecipient(format!(
                 "unsupported recipient plugin '{other}'"
             ))),
         }
@@ -53,13 +53,13 @@ impl TaggedRecipient {
 
     /// Construct a `p256tagv2` [`TaggedRecipient`] from a validated P-256 public key.
     #[must_use]
-    pub(crate) fn from_p256_public_key(public_key: ::p256::PublicKey) -> Self {
+    pub fn from_p256_public_key(public_key: ::p256::PublicKey) -> Self {
         Self::P256(p256::Recipient::from_public_key(public_key))
     }
 
     /// Construct an `mlkem768p256tagv2` [`TaggedRecipient`] from validated ML-KEM-768 and P-256 public keys.
     #[must_use]
-    pub(crate) fn from_hybrid_keys(
+    pub fn from_hybrid_keys(
         ek_pq: &ml_kem::EncapsulationKey768,
         public_key: &::p256::PublicKey,
     ) -> Self {
@@ -68,7 +68,7 @@ impl TaggedRecipient {
 
     /// Returns `true` if this recipient requires the `postquantum` plugin label.
     #[must_use]
-    pub(crate) const fn is_postquantum(&self) -> bool {
+    pub const fn is_postquantum(&self) -> bool {
         match self {
             Self::P256(_) => false,
             Self::MlKem768P256(_) => true,
@@ -77,7 +77,7 @@ impl TaggedRecipient {
 
     /// Wrap an age [`FileKey`] into a recipient [`Stanza`].
     #[must_use]
-    pub(crate) fn wrap_file_key(&self, file_key: &FileKey, rng: &mut impl CryptoRng) -> Stanza {
+    pub fn wrap_file_key(&self, file_key: &FileKey, rng: &mut impl CryptoRng) -> Stanza {
         match self {
             Self::P256(recipient) => recipient.wrap_file_key(file_key, rng).into(),
             Self::MlKem768P256(recipient) => recipient.wrap_file_key(file_key, rng).into(),
@@ -96,7 +96,7 @@ impl fmt::Display for TaggedRecipient {
 
 /// Parsed tagged `age` stanza across all supported C2SP tagged schemes.
 #[derive(Clone)]
-pub(crate) enum TaggedStanza {
+pub enum TaggedStanza {
     /// C2SP `p256tagv2` stanza.
     P256V2(p256::RecipientLine),
     /// C2SP `mlkem768p256tagv2` stanza.
@@ -108,7 +108,7 @@ impl TaggedStanza {
     ///
     /// Returns `None` for unrecognized stanza tags (e.g. `X25519`), `Some(Err(..))`
     /// if a recognized stanza is structurally invalid, and `Some(Ok(..))` if valid.
-    pub(crate) fn parse(stanza: &Stanza) -> Option<Result<Self, AgeError>> {
+    pub fn parse(stanza: &Stanza) -> Option<Result<Self, TagError>> {
         match stanza.tag.as_str() {
             p256::STANZA_TAG => Some(p256::RecipientLine::from_stanza(stanza).map(Self::P256V2)),
             mlkem768p256::STANZA_TAG => Some(
@@ -132,21 +132,21 @@ pub(crate) struct ParsedTwoArgStanza<const ENC_LEN: usize> {
 pub(crate) fn parse_two_arg_stanza<const ENC_LEN: usize>(
     stanza: &Stanza,
     expected_tag: &str,
-) -> Result<ParsedTwoArgStanza<ENC_LEN>, AgeError> {
+) -> Result<ParsedTwoArgStanza<ENC_LEN>, TagError> {
     if stanza.tag != expected_tag {
-        return Err(AgeError::InvalidStanza(format!(
+        return Err(TagError::InvalidStanza(format!(
             "expected stanza tag '{expected_tag}', got '{}'",
             stanza.tag
         )));
     }
     if stanza.args.len() != 2 {
-        return Err(AgeError::InvalidStanza(format!(
+        return Err(TagError::InvalidStanza(format!(
             "expected 2 stanza arguments, got {}",
             stanza.args.len()
         )));
     }
     if stanza.body.len() != BODY_LEN {
-        return Err(AgeError::InvalidStanza(format!(
+        return Err(TagError::InvalidStanza(format!(
             "expected {BODY_LEN}-byte stanza body, got {} bytes",
             stanza.body.len()
         )));
@@ -154,9 +154,9 @@ pub(crate) fn parse_two_arg_stanza<const ENC_LEN: usize>(
 
     let tag_vec = STANDARD_NO_PAD
         .decode(&stanza.args[0])
-        .map_err(|err| AgeError::InvalidStanza(format!("invalid base64 tag arg: {err}")))?;
+        .map_err(|err| TagError::InvalidStanza(format!("invalid base64 tag arg: {err}")))?;
     let tag: [u8; TAG_LEN] = tag_vec.try_into().map_err(|v: Vec<u8>| {
-        AgeError::InvalidStanza(format!(
+        TagError::InvalidStanza(format!(
             "expected {TAG_LEN}-byte tag, got {} bytes",
             v.len()
         ))
@@ -164,9 +164,9 @@ pub(crate) fn parse_two_arg_stanza<const ENC_LEN: usize>(
 
     let enc_vec = STANDARD_NO_PAD
         .decode(&stanza.args[1])
-        .map_err(|err| AgeError::InvalidStanza(format!("invalid base64 enc arg: {err}")))?;
+        .map_err(|err| TagError::InvalidStanza(format!("invalid base64 enc arg: {err}")))?;
     let enc_bytes: [u8; ENC_LEN] = enc_vec.try_into().map_err(|v: Vec<u8>| {
-        AgeError::InvalidStanza(format!(
+        TagError::InvalidStanza(format!(
             "expected {ENC_LEN}-byte enc key, got {} bytes",
             v.len()
         ))

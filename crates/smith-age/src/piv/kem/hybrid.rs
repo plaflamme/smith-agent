@@ -192,7 +192,7 @@ mod tests {
                 build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
             },
         },
-        stub::{Stub, StubBinding},
+        stub::{StubBinding, stub_from_piv, stub_slot},
     };
 
     #[derive(Clone, Copy)]
@@ -334,14 +334,14 @@ mod tests {
         let (enc, ct) =
             hpke_seal::<MlKem768P256, _>(&pk_recip, info, file_key.expose_secret(), &mut rng);
 
-        let stub = Stub::new(
+        let stub = stub_from_piv(
             Serial::new(0x1122_3344).unwrap(),
             Slot::Retired(1),
             StubBinding::TagPq([0xBB; 32]),
         )
         .unwrap();
         let binding = p256_spki_binding(&public_key);
-        let obj_id = slot_data_object_tag(stub.slot);
+        let obj_id = slot_data_object_tag(stub_slot(&stub));
 
         // 1. Sealed (PIN=once) with sealing key object
         let sealing_key = [0x7Au8; 32];
@@ -424,7 +424,7 @@ mod tests {
         let (enc, ct) =
             hpke_seal::<MlKem768P256, _>(&pk_recip, info, file_key.expose_secret(), &mut rng);
 
-        let stub = Stub::new(
+        let stub = stub_from_piv(
             Serial::new(0x1122_3344).unwrap(),
             Slot::Retired(1),
             StubBinding::TagPq([0xBB; 32]),
@@ -434,7 +434,7 @@ mod tests {
         let plain_piv_data = build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x00, &seed_der)]);
         let sealing_key = [0x7Au8; 32];
         let sealed_val = seal_for_test(
-            slot_data_object_tag(stub.slot),
+            slot_data_object_tag(stub_slot(&stub)),
             &binding,
             "c2sp.org/piv-hybrid",
             [0x13u8; 12],

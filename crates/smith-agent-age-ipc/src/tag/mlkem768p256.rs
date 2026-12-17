@@ -16,40 +16,40 @@ use rand::CryptoRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::error::AgeError;
+use crate::error::TagError;
 
 use super::{BODY_LEN, TAG_LEN, compute_hkdf_tag, encode_two_arg_stanza, parse_two_arg_stanza};
 
 /// Plugin recipient name (HRP suffix after `age1`) for `age1tagpq1...`.
-pub(crate) const PLUGIN_RECIPIENT_NAME: &str = "tagpq";
+pub const PLUGIN_RECIPIENT_NAME: &str = "tagpq";
 
 /// Bech32 human-readable part (HRP) for C2SP `mlkem768p256tagv2` recipients (`age1tagpq1...`).
 const RECIPIENT_HRP: &str = "age1tagpq";
 
 /// Stanza tag for C2SP `mlkem768p256tagv2`.
-pub(crate) const STANZA_TAG: &str = "mlkem768p256tagv2";
+pub const STANZA_TAG: &str = "mlkem768p256tagv2";
 
 /// HPKE `info` domain-separation string and HKDF-Extract salt for `mlkem768p256tagv2`.
 const HPKE_INFO: &[u8] = b"age-encryption.org/mlkem768p256tagv2";
 
 /// Byte length of a FIPS 203 ML-KEM-768 encapsulation key (`ek_pq`).
-pub(crate) const EK_PQ_LEN: usize = 1184;
+pub const EK_PQ_LEN: usize = 1184;
 
 /// Byte length of an uncompressed SEC-1 P-256 public key (`ek_t` / `ct_t`).
 const P256_UNCOMPRESSED_LEN: usize = 65;
 
 /// Total byte length of an `age1tagpq1...` recipient payload (`ek_pq || ek_t`).
-const RECIPIENT_LEN: usize = EK_PQ_LEN + P256_UNCOMPRESSED_LEN;
+pub const RECIPIENT_LEN: usize = EK_PQ_LEN + P256_UNCOMPRESSED_LEN;
 
 /// Byte length of a FIPS 203 ML-KEM-768 ciphertext (`ct_pq`).
-pub(crate) const CT_PQ_LEN: usize = 1088;
+pub const CT_PQ_LEN: usize = 1088;
 
 /// Byte length of a hybrid `mlkem768p256tagv2` encapsulated key (`ct_pq || ct_t`).
 const ENC_LEN: usize = CT_PQ_LEN + P256_UNCOMPRESSED_LEN;
 
 /// C2SP `mlkem768p256tagv2` recipient (`age1tagpq1...`) backed by `ek_pq (1184B) || ek_t (65B)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Recipient {
+pub struct Recipient {
     pk_recip: <MlKem768P256 as KemTrait>::PublicKey,
 }
 
@@ -61,7 +61,7 @@ impl Recipient {
     /// Panics only if validated [`EncapsulationKey768`] and [`p256::PublicKey`]
     /// fail to re-parse as an `MlKem768P256` public key, which is infallible.
     #[must_use]
-    pub(crate) fn from_keys(ek_pq: &EncapsulationKey768, public_key: &p256::PublicKey) -> Self {
+    pub fn from_keys(ek_pq: &EncapsulationKey768, public_key: &p256::PublicKey) -> Self {
         let mut combined = [0u8; RECIPIENT_LEN];
         combined[..EK_PQ_LEN].copy_from_slice(&ek_pq.to_bytes());
         combined[EK_PQ_LEN..].copy_from_slice(public_key.to_sec1_point(false).as_bytes());
@@ -76,17 +76,17 @@ impl Recipient {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidRecipient`] if `bytes` is not a valid `MlKem768P256` public key.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, AgeError> {
+    /// Returns [`TagError::InvalidRecipient`] if `bytes` is not a valid `MlKem768P256` public key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TagError> {
         if bytes.len() != RECIPIENT_LEN {
-            return Err(AgeError::InvalidRecipient(format!(
+            return Err(TagError::InvalidRecipient(format!(
                 "expected {RECIPIENT_LEN}-byte mlkem768p256 recipient, got {} bytes",
                 bytes.len()
             )));
         }
 
         let pk_recip = <MlKem768P256 as KemTrait>::PublicKey::from_bytes(bytes).map_err(|_| {
-            AgeError::InvalidRecipient(
+            TagError::InvalidRecipient(
                 "invalid ML-KEM-768 encapsulation key or P-256 public key".into(),
             )
         })?;
@@ -94,15 +94,21 @@ impl Recipient {
         Ok(Self { pk_recip })
     }
 
+    /// Returns the 1249-byte `ek_pq (1184B) || uncompressed_p256 (65B)` encoding.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.pk_recip.to_bytes().to_vec()
+    }
+
     /// Returns the cached HPKE public key for this recipient.
     #[must_use]
-    pub(crate) const fn hpke_public_key(&self) -> &<MlKem768P256 as KemTrait>::PublicKey {
+    pub const fn hpke_public_key(&self) -> &<MlKem768P256 as KemTrait>::PublicKey {
         &self.pk_recip
     }
 
     /// Returns `SHA-256(ek_pq || uncompressed_p256)`.
     #[must_use]
-    pub(crate) fn pk_sha256(&self) -> [u8; 32] {
+    pub fn pk_sha256(&self) -> [u8; 32] {
         Sha256::digest(self.pk_recip.to_bytes().as_slice()).into()
     }
 
@@ -113,12 +119,13 @@ impl Recipient {
     }
 
     /// Wrap an age [`FileKey`] for this recipient as an `mlkem768p256tagv2` [`RecipientLine`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if HPKE `ChaCha20Poly1305` encryption of a 16-byte [`FileKey`]
+    /// does not produce a 32-byte ciphertext, which is infallible.
     #[must_use]
-    pub(crate) fn wrap_file_key(
-        &self,
-        file_key: &FileKey,
-        rng: &mut impl CryptoRng,
-    ) -> RecipientLine {
+    pub fn wrap_file_key(&self, file_key: &FileKey, rng: &mut impl CryptoRng) -> RecipientLine {
         let (enc, ct) =
             hpke_seal::<MlKem768P256, _>(&self.pk_recip, HPKE_INFO, file_key.expose_secret(), rng);
         let body: [u8; BODY_LEN] = ct
@@ -141,18 +148,18 @@ impl fmt::Display for Recipient {
 }
 
 impl FromStr for Recipient {
-    type Err = AgeError;
+    type Err = TagError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let expected_hrp = Hrp::parse_unchecked(RECIPIENT_HRP);
         bech32_decode(
             s,
-            |err| AgeError::InvalidRecipient(format!("invalid Bech32: {err}")),
+            |err| TagError::InvalidRecipient(format!("invalid Bech32: {err}")),
             |hrp| {
                 if hrp == expected_hrp {
                     Ok(())
                 } else {
-                    Err(AgeError::InvalidRecipient(format!(
+                    Err(TagError::InvalidRecipient(format!(
                         "unexpected recipient HRP '{hrp}'"
                     )))
                 }
@@ -167,7 +174,7 @@ impl FromStr for Recipient {
 
 /// A validated `mlkem768p256tagv2` recipient stanza used for both wrapping and unwrapping.
 #[derive(Clone)]
-pub(crate) struct RecipientLine {
+pub struct RecipientLine {
     tag: [u8; TAG_LEN],
     enc: <MlKem768P256 as KemTrait>::EncappedKey,
     body: [u8; BODY_LEN],
@@ -194,25 +201,25 @@ impl RecipientLine {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidStanza`] if any structural or encoding check fails.
-    pub(crate) fn from_stanza(stanza: &Stanza) -> Result<Self, AgeError> {
+    /// Returns [`TagError::InvalidStanza`] if any structural or encoding check fails.
+    pub fn from_stanza(stanza: &Stanza) -> Result<Self, TagError> {
         let parsed = parse_two_arg_stanza::<ENC_LEN>(stanza, STANZA_TAG)?;
 
         let ct_t = p256::Sec1Point::from_bytes(&parsed.enc[CT_PQ_LEN..])
-            .map_err(|err| AgeError::InvalidStanza(format!("invalid P-256 enc point: {err}")))?;
+            .map_err(|err| TagError::InvalidStanza(format!("invalid P-256 enc point: {err}")))?;
         if ct_t.is_compressed() {
-            return Err(AgeError::InvalidStanza(
+            return Err(TagError::InvalidStanza(
                 "expected uncompressed P-256 enc point".into(),
             ));
         }
         if bool::from(p256::PublicKey::from_sec1_point(&ct_t).is_none()) {
-            return Err(AgeError::InvalidStanza(
+            return Err(TagError::InvalidStanza(
                 "P-256 enc point is not on curve".into(),
             ));
         }
 
         let enc = <MlKem768P256 as KemTrait>::EncappedKey::from_bytes(&parsed.enc)
-            .map_err(|err| AgeError::InvalidStanza(format!("invalid mlkem768p256 enc: {err}")))?;
+            .map_err(|err| TagError::InvalidStanza(format!("invalid mlkem768p256 enc: {err}")))?;
 
         Ok(Self {
             tag: parsed.tag,
@@ -223,7 +230,7 @@ impl RecipientLine {
 
     /// Constant-time check whether this stanza's 4-byte tag matches `pk_sha256`.
     #[must_use]
-    pub(crate) fn matches_pk_sha256(&self, pk_sha256: &[u8; 32]) -> bool {
+    pub fn matches_pk_sha256(&self, pk_sha256: &[u8; 32]) -> bool {
         let expected = compute_mlkem768p256tagv2_tag(pk_sha256, &self.enc.to_bytes().into());
         bool::from(expected.ct_eq(&self.tag))
     }
@@ -240,25 +247,25 @@ impl RecipientLine {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::TagMismatch`] if the 4-byte tag does not match `recipient`,
-    /// or [`AgeError::Crypto`] if HPKE decryption fails.
-    pub(crate) fn unwrap_file_key<K>(
+    /// Returns [`TagError::TagMismatch`] if the 4-byte tag does not match `recipient`,
+    /// or [`TagError::Crypto`] if HPKE decryption fails.
+    pub fn unwrap_file_key<K>(
         &self,
         recipient: &Recipient,
         sk_recip: &K::PrivateKey,
-    ) -> Result<FileKey, AgeError>
+    ) -> Result<FileKey, TagError>
     where
         K: KemTrait<EncappedKey = <MlKem768P256 as KemTrait>::EncappedKey>,
     {
         if !self.matches_recipient(recipient) {
-            return Err(AgeError::TagMismatch);
+            return Err(TagError::TagMismatch);
         }
 
         let plaintext = hpke_open::<K>(&self.enc, sk_recip, HPKE_INFO, &self.body)
-            .map_err(|err| AgeError::Crypto(format!("HPKE open failed: {err}")))?;
+            .map_err(|err| TagError::Crypto(format!("HPKE open failed: {err}")))?;
 
         if plaintext.expose_secret().len() != FILE_KEY_BYTES {
-            return Err(AgeError::Crypto(format!(
+            return Err(TagError::Crypto(format!(
                 "unexpected unwrapped file key length: {} bytes",
                 plaintext.expose_secret().len()
             )));
@@ -342,19 +349,19 @@ mod tests {
         non_canonical[1] = 0xFF;
         assert!(matches!(
             Recipient::from_bytes(&non_canonical),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
 
         // Wrong lengths
         assert!(matches!(
             Recipient::from_bytes(&valid_bytes[..1248]),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
         let mut too_long = valid_bytes.to_vec();
         too_long.push(0);
         assert!(matches!(
             Recipient::from_bytes(&too_long),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
 
         // Off-curve P-256 tail
@@ -362,7 +369,7 @@ mod tests {
         off_curve[EK_PQ_LEN..].fill(0x04);
         assert!(matches!(
             Recipient::from_bytes(&off_curve),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
 
         // Compressed P-256 tail (wrong tag byte 0x02)
@@ -370,7 +377,7 @@ mod tests {
         compressed[EK_PQ_LEN] = 0x02;
         assert!(matches!(
             Recipient::from_bytes(&compressed),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
     }
 
@@ -449,7 +456,7 @@ mod tests {
             .unwrap_file_key::<MlKem768P256>(&recipient, &sk)
             .err()
             .expect("must fail with tag mismatch");
-        assert!(matches!(err, AgeError::TagMismatch));
+        assert!(matches!(err, TagError::TagMismatch));
     }
 
     #[test]
@@ -464,7 +471,7 @@ mod tests {
         wrong_tag.tag = "p256tagv2".into();
         assert!(matches!(
             RecipientLine::from_stanza(&wrong_tag),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Wrong arg counts (0, 1, 3)
@@ -477,7 +484,7 @@ mod tests {
             s.args = args;
             assert!(matches!(
                 RecipientLine::from_stanza(&s),
-                Err(AgeError::InvalidStanza(_))
+                Err(TagError::InvalidStanza(_))
             ));
         }
 
@@ -486,14 +493,14 @@ mod tests {
         short_body.body.pop();
         assert!(matches!(
             RecipientLine::from_stanza(&short_body),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         let mut long_body = clone_stanza(&valid);
         long_body.body.push(0);
         assert!(matches!(
             RecipientLine::from_stanza(&long_body),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Padded base64 in args[0]
@@ -501,7 +508,7 @@ mod tests {
         padded_tag.args[0].push_str("==");
         assert!(matches!(
             RecipientLine::from_stanza(&padded_tag),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Non-canonical trailing bits in base64
@@ -509,7 +516,7 @@ mod tests {
         non_canonical.args[0] = "AAAAAB".into();
         assert!(matches!(
             RecipientLine::from_stanza(&non_canonical),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Wrong tag length (3 bytes / 5 bytes)
@@ -517,13 +524,13 @@ mod tests {
         short_tag_arg.args[0] = STANDARD_NO_PAD.encode([1u8; 3]);
         assert!(matches!(
             RecipientLine::from_stanza(&short_tag_arg),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
         let mut long_tag_arg = clone_stanza(&valid);
         long_tag_arg.args[0] = STANDARD_NO_PAD.encode([1u8; 5]);
         assert!(matches!(
             RecipientLine::from_stanza(&long_tag_arg),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Wrong enc length (1152B, 1154B)
@@ -531,14 +538,14 @@ mod tests {
         enc_1152.args[1] = STANDARD_NO_PAD.encode([0x04; ENC_LEN - 1]);
         assert!(matches!(
             RecipientLine::from_stanza(&enc_1152),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         let mut enc_1154 = clone_stanza(&valid);
         enc_1154.args[1] = STANDARD_NO_PAD.encode([0x04; ENC_LEN + 1]);
         assert!(matches!(
             RecipientLine::from_stanza(&enc_1154),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Invalid 65-byte P-256 point in ct_t (not on curve)
@@ -548,7 +555,7 @@ mod tests {
         off_curve.args[1] = STANDARD_NO_PAD.encode(enc_bad_pt);
         assert!(matches!(
             RecipientLine::from_stanza(&off_curve),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
     }
 }
