@@ -2,15 +2,27 @@
 name = "age-plugin-smith-agent"
 version.workspace = true
 edition.workspace = true
-description = "Thin age plugin CLI proxy for smithd"
+description = "age plugin CLI for smithd"
 
 [[bin]]
 name = "age-plugin-smith-agent"
 path = "src/main.rs"
 
 [dependencies]
+age-core = "0.13"
+age-plugin = "0.8"
 clap = { version = "4", features = ["derive"] }
-zeroize = { version = "1", default-features = false }
+rand = "0.10"
+smith-agent-age-ipc = { path = "../smith-agent-age-ipc" }
+
+[dev-dependencies]
+hpke = { version = "0.15", default-features = false, features = [
+    "alloc",
+    "chacha",
+    "mlkem",
+    "nistp",
+] }
+p256 = { version = "0.14", features = ["ecdh", "pkcs8", "std"] }
 
 [lints]
 workspace = true

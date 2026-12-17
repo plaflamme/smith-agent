@@ -93,14 +93,32 @@ dependencies = [
  "rand 0.10.4",
  "secrecy",
  "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "age-plugin"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9a35e37037dd84453dbe42d16ed0fb9dabe890a69e779210dbfbb6de143f321"
+dependencies = [
+ "age-core",
+ "base64 0.23.1",
+ "bech32",
+ "chrono",
 ]
 
 [[package]]
 name = "age-plugin-smith-agent"
 version = "0.1.0"
 dependencies = [
+ "age-core",
+ "age-plugin",
  "clap",
- "zeroize",
+ "hpke",
+ "p256 0.14.0",
+ "rand 0.10.4",
+ "smith-agent-age-ipc",
 ]
 
 [[package]]
