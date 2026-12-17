@@ -15,18 +15,18 @@ use rand::CryptoRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::error::AgeError;
+use crate::error::TagError;
 
 use super::{BODY_LEN, TAG_LEN, compute_hkdf_tag, encode_two_arg_stanza, parse_two_arg_stanza};
 
 /// Plugin recipient name (HRP suffix after `age1`) for `age1tag1...`.
-pub(crate) const PLUGIN_RECIPIENT_NAME: &str = "tag";
+pub const PLUGIN_RECIPIENT_NAME: &str = "tag";
 
 /// Bech32 human-readable part (HRP) for C2SP `p256tagv2` recipients (`age1tag1...`).
 const RECIPIENT_HRP: &str = "age1tag";
 
 /// Stanza tag for C2SP `p256tagv2`.
-pub(crate) const STANZA_TAG: &str = "p256tagv2";
+pub const STANZA_TAG: &str = "p256tagv2";
 
 /// HPKE `info` domain-separation string and HKDF-Extract salt for `p256tagv2`.
 const HPKE_INFO: &[u8] = b"age-encryption.org/p256tagv2";
@@ -36,15 +36,20 @@ const ENC_LEN: usize = 65;
 
 /// C2SP `p256tagv2` recipient (`age1tag1...`) backed by a compressed 33-byte P-256 public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Recipient {
+pub struct Recipient {
     compressed: p256::Sec1Point,
     pk_recip: <DhP256HkdfSha256 as KemTrait>::PublicKey,
 }
 
 impl Recipient {
     /// Construct a [`Recipient`] from a validated [`p256::PublicKey`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a validated [`p256::PublicKey`] fails to re-parse as an
+    /// HPKE P-256 public key, which is infallible.
     #[must_use]
-    pub(crate) fn from_public_key(public_key: p256::PublicKey) -> Self {
+    pub fn from_public_key(public_key: p256::PublicKey) -> Self {
         let compressed = public_key.to_sec1_point(true);
         let pk_recip = <DhP256HkdfSha256 as KemTrait>::PublicKey::from_bytes(
             public_key.to_sec1_point(false).as_bytes(),
@@ -60,20 +65,25 @@ impl Recipient {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidRecipient`] if `bytes` is not a valid
+    /// Returns [`TagError::InvalidRecipient`] if `bytes` is not a valid
     /// compressed P-256 curve point.
-    pub(crate) fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, AgeError> {
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a validated [`p256::PublicKey`] fails to re-parse as an
+    /// HPKE P-256 public key, which is infallible.
+    pub fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, TagError> {
         let compressed = p256::Sec1Point::from_bytes(bytes)
-            .map_err(|err| AgeError::InvalidRecipient(format!("invalid SEC-1 point: {err}")))?;
+            .map_err(|err| TagError::InvalidRecipient(format!("invalid SEC-1 point: {err}")))?;
 
         if !compressed.is_compressed() {
-            return Err(AgeError::InvalidRecipient(
+            return Err(TagError::InvalidRecipient(
                 "expected compressed P-256 point".into(),
             ));
         }
 
         let public_key = p256::PublicKey::from_sec1_point(&compressed)
-            .ok_or_else(|| AgeError::InvalidRecipient("point is not on P-256 curve".into()))?;
+            .ok_or_else(|| TagError::InvalidRecipient("point is not on P-256 curve".into()))?;
 
         let pk_recip = <DhP256HkdfSha256 as KemTrait>::PublicKey::from_bytes(
             public_key.to_sec1_point(false).as_bytes(),
@@ -86,22 +96,21 @@ impl Recipient {
         })
     }
 
-    /// Returns the compressed SEC-1 encoding of the public key.
-    #[cfg(test)]
+    /// Returns the compressed SEC-1 encoding of the public key (33 bytes).
     #[must_use]
-    fn compressed_bytes(&self) -> &[u8] {
+    pub fn compressed_bytes(&self) -> &[u8] {
         self.compressed.as_bytes()
     }
 
     /// Returns the cached HPKE public key for this recipient.
     #[must_use]
-    pub(crate) const fn hpke_public_key(&self) -> &<DhP256HkdfSha256 as KemTrait>::PublicKey {
+    pub const fn hpke_public_key(&self) -> &<DhP256HkdfSha256 as KemTrait>::PublicKey {
         &self.pk_recip
     }
 
     /// Returns `SHA-256(compressed_bytes)`.
     #[must_use]
-    pub(crate) fn pk_sha256(&self) -> [u8; 32] {
+    pub fn pk_sha256(&self) -> [u8; 32] {
         Sha256::digest(self.compressed.as_bytes()).into()
     }
 
@@ -112,12 +121,13 @@ impl Recipient {
     }
 
     /// Wrap an age [`FileKey`] for this recipient as a `p256tagv2` [`RecipientLine`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if HPKE `ChaCha20Poly1305` encryption of a 16-byte [`FileKey`]
+    /// does not produce a 32-byte ciphertext, which is infallible.
     #[must_use]
-    pub(crate) fn wrap_file_key(
-        &self,
-        file_key: &FileKey,
-        rng: &mut impl CryptoRng,
-    ) -> RecipientLine {
+    pub fn wrap_file_key(&self, file_key: &FileKey, rng: &mut impl CryptoRng) -> RecipientLine {
         let (enc, ct) = hpke_seal::<DhP256HkdfSha256, _>(
             &self.pk_recip,
             HPKE_INFO,
@@ -144,14 +154,14 @@ impl fmt::Display for Recipient {
 }
 
 impl FromStr for Recipient {
-    type Err = AgeError;
+    type Err = TagError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parsed = CheckedHrpstring::new::<Bech32>(s)
-            .map_err(|err| AgeError::InvalidRecipient(format!("invalid Bech32: {err}")))?;
+            .map_err(|err| TagError::InvalidRecipient(format!("invalid Bech32: {err}")))?;
         let expected_hrp = Hrp::parse_unchecked(RECIPIENT_HRP);
         if parsed.hrp() != expected_hrp {
-            return Err(AgeError::InvalidRecipient(format!(
+            return Err(TagError::InvalidRecipient(format!(
                 "unexpected recipient HRP '{}'",
                 parsed.hrp()
             )));
@@ -163,7 +173,7 @@ impl FromStr for Recipient {
 
 /// A validated `p256tagv2` recipient stanza used for both wrapping and unwrapping.
 #[derive(Clone)]
-pub(crate) struct RecipientLine {
+pub struct RecipientLine {
     tag: [u8; TAG_LEN],
     enc: <DhP256HkdfSha256 as KemTrait>::EncappedKey,
     body: [u8; BODY_LEN],
@@ -190,11 +200,11 @@ impl RecipientLine {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidStanza`] if any structural or encoding check fails.
-    pub(crate) fn from_stanza(stanza: &Stanza) -> Result<Self, AgeError> {
+    /// Returns [`TagError::InvalidStanza`] if any structural or encoding check fails.
+    pub fn from_stanza(stanza: &Stanza) -> Result<Self, TagError> {
         let parsed = parse_two_arg_stanza::<ENC_LEN>(stanza, STANZA_TAG)?;
         let enc = <DhP256HkdfSha256 as KemTrait>::EncappedKey::from_bytes(&parsed.enc)
-            .map_err(|err| AgeError::InvalidStanza(format!("invalid P-256 enc point: {err}")))?;
+            .map_err(|err| TagError::InvalidStanza(format!("invalid P-256 enc point: {err}")))?;
 
         Ok(Self {
             tag: parsed.tag,
@@ -205,7 +215,7 @@ impl RecipientLine {
 
     /// Constant-time check whether this stanza's 4-byte tag matches `pk_sha256`.
     #[must_use]
-    pub(crate) fn matches_pk_sha256(&self, pk_sha256: &[u8; 32]) -> bool {
+    pub fn matches_pk_sha256(&self, pk_sha256: &[u8; 32]) -> bool {
         let expected = compute_p256tagv2_tag(pk_sha256, &self.enc.to_bytes().into());
         bool::from(expected.ct_eq(&self.tag))
     }
@@ -222,25 +232,25 @@ impl RecipientLine {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::TagMismatch`] if the 4-byte tag does not match `recipient`,
-    /// or [`AgeError::Crypto`] if HPKE decryption fails.
-    pub(crate) fn unwrap_file_key<K>(
+    /// Returns [`TagError::TagMismatch`] if the 4-byte tag does not match `recipient`,
+    /// or [`TagError::Crypto`] if HPKE decryption fails.
+    pub fn unwrap_file_key<K>(
         &self,
         recipient: &Recipient,
         sk_recip: &K::PrivateKey,
-    ) -> Result<FileKey, AgeError>
+    ) -> Result<FileKey, TagError>
     where
         K: KemTrait<EncappedKey = <DhP256HkdfSha256 as KemTrait>::EncappedKey>,
     {
         if !self.matches_recipient(recipient) {
-            return Err(AgeError::TagMismatch);
+            return Err(TagError::TagMismatch);
         }
 
         let plaintext = hpke_open::<K>(&self.enc, sk_recip, HPKE_INFO, &self.body)
-            .map_err(|err| AgeError::Crypto(format!("HPKE open failed: {err}")))?;
+            .map_err(|err| TagError::Crypto(format!("HPKE open failed: {err}")))?;
 
         if plaintext.expose_secret().len() != FILE_KEY_BYTES {
-            return Err(AgeError::Crypto(format!(
+            return Err(TagError::Crypto(format!(
                 "unexpected unwrapped file key length: {} bytes",
                 plaintext.expose_secret().len()
             )));
@@ -317,7 +327,7 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             wrong.parse::<Recipient>(),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
 
         // Reject wrong payload length
@@ -325,7 +335,7 @@ mod tests {
             bech32::encode::<Bech32>(Hrp::parse_unchecked(RECIPIENT_HRP), &[0x02; 32]).unwrap();
         assert!(matches!(
             short.parse::<Recipient>(),
-            Err(AgeError::InvalidRecipient(_))
+            Err(TagError::InvalidRecipient(_))
         ));
     }
 
@@ -407,7 +417,7 @@ mod tests {
             .unwrap_file_key::<DhP256HkdfSha256>(&recipient, &hpke_sk)
             .err()
             .expect("must fail with tag mismatch");
-        assert!(matches!(err, AgeError::TagMismatch));
+        assert!(matches!(err, TagError::TagMismatch));
     }
 
     #[test]
@@ -422,7 +432,7 @@ mod tests {
         wrong_tag.tag = "X25519".into();
         assert!(matches!(
             RecipientLine::from_stanza(&wrong_tag),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Wrong arg counts (0, 1, 3)
@@ -435,7 +445,7 @@ mod tests {
             s.args = args;
             assert!(matches!(
                 RecipientLine::from_stanza(&s),
-                Err(AgeError::InvalidStanza(_))
+                Err(TagError::InvalidStanza(_))
             ));
         }
 
@@ -444,14 +454,14 @@ mod tests {
         short_body.body.pop();
         assert!(matches!(
             RecipientLine::from_stanza(&short_body),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         let mut long_body = clone_stanza(&valid);
         long_body.body.push(0);
         assert!(matches!(
             RecipientLine::from_stanza(&long_body),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Padded base64 in args[0]
@@ -459,7 +469,7 @@ mod tests {
         padded_tag.args[0].push_str("==");
         assert!(matches!(
             RecipientLine::from_stanza(&padded_tag),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Non-canonical trailing bits in base64 (4 bytes = 6 base64 chars; last char encodes 2 bits)
@@ -470,7 +480,7 @@ mod tests {
         non_canonical.args[0] = "AAAAAB".into();
         assert!(matches!(
             RecipientLine::from_stanza(&non_canonical),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Wrong tag length (3 bytes / 5 bytes)
@@ -478,13 +488,13 @@ mod tests {
         short_tag_arg.args[0] = STANDARD_NO_PAD.encode([1u8; 3]);
         assert!(matches!(
             RecipientLine::from_stanza(&short_tag_arg),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
         let mut long_tag_arg = clone_stanza(&valid);
         long_tag_arg.args[0] = STANDARD_NO_PAD.encode([1u8; 5]);
         assert!(matches!(
             RecipientLine::from_stanza(&long_tag_arg),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Wrong enc length (33B compressed, 64B, 66B)
@@ -492,21 +502,21 @@ mod tests {
         compressed_enc.args[1] = STANDARD_NO_PAD.encode(recipient.compressed_bytes());
         assert!(matches!(
             RecipientLine::from_stanza(&compressed_enc),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         let mut enc_64 = clone_stanza(&valid);
         enc_64.args[1] = STANDARD_NO_PAD.encode([0x04; 64]);
         assert!(matches!(
             RecipientLine::from_stanza(&enc_64),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         let mut enc_66 = clone_stanza(&valid);
         enc_66.args[1] = STANDARD_NO_PAD.encode([0x04; 66]);
         assert!(matches!(
             RecipientLine::from_stanza(&enc_66),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
 
         // Invalid 65-byte point (not on curve)
@@ -514,7 +524,7 @@ mod tests {
         off_curve.args[1] = STANDARD_NO_PAD.encode([0x04; 65]);
         assert!(matches!(
             RecipientLine::from_stanza(&off_curve),
-            Err(AgeError::InvalidStanza(_))
+            Err(TagError::InvalidStanza(_))
         ));
     }
 }

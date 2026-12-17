@@ -11,7 +11,7 @@ use smith_core::card::CardOperationOutcome;
 
 use crate::{
     piv::{ParsedPivCertificate, SyncAgePivBackend},
-    stub::{PLUGIN_NAME, Stub, StubBinding},
+    stub::{PLUGIN_NAME, Stub, StubBinding, stub_serial, stub_slot},
     tag::TaggedRecipient,
 };
 
@@ -69,7 +69,7 @@ impl RecipientPluginV1 for AgeRecipientPlugin {
 
         let outcome = self
             .backend
-            .read_certificate(stub.serial, stub.slot)
+            .read_certificate(stub_serial(&stub), stub_slot(&stub))
             .map_err(|err| recipient::Error::Identity {
                 index,
                 message: err.to_string(),

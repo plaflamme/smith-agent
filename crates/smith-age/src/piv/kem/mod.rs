@@ -9,7 +9,10 @@ use hpke::{Deserializable, HpkeError, Serializable, kem::Kem as KemTrait};
 use smith_core::card::{PivSlot as Slot, Serial};
 use subtle::ConstantTimeEq;
 
-use crate::{error::AgeError, stub::Stub};
+use crate::{
+    error::AgeError,
+    stub::{Stub, stub_serial, stub_slot},
+};
 
 use super::SyncAgePivBackend;
 
@@ -41,8 +44,8 @@ impl<'a, K: KemTrait, Extra> PivKemPrivateKey<'a, K, Extra> {
     ) -> Self {
         Self {
             backend,
-            serial: stub.serial,
-            slot: stub.slot,
+            serial: stub_serial(stub),
+            slot: stub_slot(stub),
             pk_recip,
             extra,
             error: Rc::new(Cell::new(None)),

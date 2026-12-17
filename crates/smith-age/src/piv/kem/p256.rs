@@ -114,7 +114,7 @@ mod tests {
     use super::*;
     use crate::{
         piv::{AgePivBackend, HybridKeyAgreeOutput, SyncAgePivBackend},
-        stub::{Stub, StubBinding},
+        stub::{Stub, StubBinding, stub_from_piv},
     };
 
     #[derive(Clone, Copy)]
@@ -204,7 +204,7 @@ mod tests {
     }
 
     fn test_stub() -> Stub {
-        Stub::new(
+        stub_from_piv(
             Serial::new(0x1122_3344).unwrap(),
             Slot::Retired(1),
             StubBinding::Tag([0xAA; 32]),

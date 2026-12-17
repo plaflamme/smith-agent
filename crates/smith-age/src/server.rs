@@ -201,7 +201,7 @@ mod tests {
                 },
             },
         },
-        stub::{Stub, StubBinding},
+        stub::{Stub, StubBinding, stub_from_piv},
         tag::{
             mlkem768p256::{Recipient as HybridRecipient, RecipientLine as HybridRecipientLine},
             p256::{Recipient, RecipientLine},
@@ -481,7 +481,7 @@ mod tests {
 
         let serial = Serial::new(serial_num).unwrap();
         let recipient = HybridRecipient::from_keys(&ek_pq, &secret_key.public_key());
-        let stub = Stub::new(serial, slot, StubBinding::TagPq(recipient.pk_sha256())).unwrap();
+        let stub = stub_from_piv(serial, slot, StubBinding::TagPq(recipient.pk_sha256())).unwrap();
         (
             MockSlot {
                 serial,
@@ -553,13 +553,13 @@ mod tests {
         let slot2 = make_mock_slot(22, 1002, Slot::Retired(2), "bob-age");
         let recip1 = Recipient::from_public_key(slot1.secret_key.public_key());
         let recip2 = Recipient::from_public_key(slot2.secret_key.public_key());
-        let stub1 = Stub::new(
+        let stub1 = stub_from_piv(
             slot1.serial,
             slot1.slot,
             StubBinding::Tag(recip1.pk_sha256()),
         )
         .unwrap();
-        let stub2 = Stub::new(
+        let stub2 = stub_from_piv(
             slot2.serial,
             slot2.slot,
             StubBinding::Tag(recip2.pk_sha256()),
@@ -654,7 +654,7 @@ mod tests {
         let other = make_mock_slot(99, 9999, Slot::Retired(3), "other-age");
         let recip1 = Recipient::from_public_key(slot1.secret_key.public_key());
         let recip_other = Recipient::from_public_key(other.secret_key.public_key());
-        let stub1 = Stub::new(
+        let stub1 = stub_from_piv(
             slot1.serial,
             slot1.slot,
             StubBinding::Tag(recip1.pk_sha256()),
@@ -715,14 +715,14 @@ mod tests {
         let slot2 = make_mock_slot(22, 1002, Slot::Retired(2), "bob-age");
         let recip1 = Recipient::from_public_key(slot1.secret_key.public_key()).to_string();
         let recip2 = Recipient::from_public_key(slot2.secret_key.public_key()).to_string();
-        let stub1 = Stub::new(
+        let stub1 = stub_from_piv(
             slot1.serial,
             slot1.slot,
             StubBinding::Tag(Recipient::from_public_key(slot1.secret_key.public_key()).pk_sha256()),
         )
         .unwrap()
         .to_string();
-        let stub2 = Stub::new(
+        let stub2 = stub_from_piv(
             slot2.serial,
             slot2.slot,
             StubBinding::Tag(Recipient::from_public_key(slot2.secret_key.public_key()).pk_sha256()),

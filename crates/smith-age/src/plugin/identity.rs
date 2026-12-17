@@ -14,9 +14,8 @@ use crate::{
     piv::{
         ParsedPivCertificate, SyncAgePivBackend,
         kem::{HybridKeyRef, PivDhP256HkdfSha256, PivKemPrivateKey, PivMlKem768P256},
-        retired_slot_to_byte,
     },
-    stub::{PLUGIN_NAME, Stub, StubBinding},
+    stub::{PLUGIN_NAME, Stub, StubBinding, stub_serial, stub_slot},
     tag::{TaggedRecipient, TaggedStanza},
 };
 
@@ -41,14 +40,14 @@ impl AgeIdentityPlugin {
         stub: &Stub,
         cache: &mut HashMap<(Serial, u8), Result<ParsedPivCertificate, String>>,
     ) -> Result<(TaggedRecipient, ParsedPivCertificate), String> {
-        let slot_byte = retired_slot_to_byte(stub.slot)
-            .ok_or_else(|| "slot is not a PIV retired slot".to_owned())?;
-        let key = (stub.serial, slot_byte);
+        let serial = stub_serial(stub);
+        let slot = stub_slot(stub);
+        let key = (serial, stub.slot);
 
         let parsed = if let Some(cached) = cache.get(&key) {
             cached.clone()?
         } else {
-            let result = match self.backend.read_certificate(stub.serial, stub.slot) {
+            let result = match self.backend.read_certificate(serial, slot) {
                 Ok(CardOperationOutcome::Completed(cert_info)) => {
                     ParsedPivCertificate::try_from(&cert_info.cert).map_err(|err| err.to_string())
                 }
@@ -100,7 +99,7 @@ impl AgeIdentityPlugin {
                     (),
                 );
                 line.unwrap_file_key::<PivDhP256HkdfSha256<'_>>(p256_recipient, &sk_recip)
-                    .map_err(|err| sk_recip.take_error().unwrap_or(err))
+                    .map_err(|err| sk_recip.take_error().unwrap_or_else(|| AgeError::from(err)))
             }
             (
                 TaggedStanza::MlKem768P256V2(line),
@@ -122,7 +121,7 @@ impl AgeIdentityPlugin {
                     },
                 );
                 line.unwrap_file_key::<PivMlKem768P256<'_>>(hybrid_recipient, &sk_recip)
-                    .map_err(|err| sk_recip.take_error().unwrap_or(err))
+                    .map_err(|err| sk_recip.take_error().unwrap_or_else(|| AgeError::from(err)))
             }
             _ => Err(AgeError::InvalidStanza(
                 "stanza scheme does not match recipient".into(),

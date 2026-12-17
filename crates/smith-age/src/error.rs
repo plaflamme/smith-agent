@@ -58,3 +58,16 @@ impl From<smith_core::Error> for AgeError {
         Self::Card(value)
     }
 }
+
+impl From<smith_agent_age_ipc::TagError> for AgeError {
+    fn from(value: smith_agent_age_ipc::TagError) -> Self {
+        match value {
+            smith_agent_age_ipc::TagError::InvalidStub(msg) => Self::InvalidStub(msg),
+            smith_agent_age_ipc::TagError::InvalidRecipient(msg) => Self::InvalidRecipient(msg),
+            smith_agent_age_ipc::TagError::InvalidStanza(msg) => Self::InvalidStanza(msg),
+            smith_agent_age_ipc::TagError::TagMismatch => Self::TagMismatch,
+            smith_agent_age_ipc::TagError::Crypto(msg) => Self::Crypto(msg),
+            other => Self::Crypto(other.to_string()),
+        }
+    }
+}

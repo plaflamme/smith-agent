@@ -13,7 +13,7 @@ use crate::{
         data::{SlotDataStatus, classify_slot_data, p256_spki_binding, slot_data_object_tag},
         retired_slot_from_byte, retired_slot_to_byte,
     },
-    stub::{Stub, StubBinding},
+    stub::{StubBinding, stub_from_piv},
     tag::TaggedRecipient,
 };
 
@@ -174,7 +174,7 @@ pub async fn export_identities(
             }
         };
         let recipient = recipient_for_cert(&parsed);
-        let stub = Stub::new(
+        let stub = stub_from_piv(
             cert.serial,
             cert.slot,
             StubBinding::for_recipient(&recipient),
