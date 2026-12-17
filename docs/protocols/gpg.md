@@ -25,7 +25,7 @@ When you enable GPG, `smithd` listens on `$XDG_RUNTIME_DIR/gnupg/S.gpg-agent` on
    echo "secret" | gpg --encrypt --armor -r <KEY_ID> | gpg --decrypt
    ```
 
-3. To release a persistent smart card session and clear any in-memory cached PIN immediately:
+3. To release an exclusive smart card session and clear any in-memory cached PIN immediately:
 
    ```bash
    gpg-connect-agent reloadagent /bye

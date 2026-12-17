@@ -210,14 +210,14 @@ in
     connection = lib.mkOption {
       type = lib.types.enum [
         "auto"
-        "persistent"
-        "ephemeral"
+        "exclusive"
+        "shared"
       ];
       default = "auto";
       description = ''
         Smart-card connection mode passed via {option}`--connection`.
-        `"auto"` uses `"persistent"` when a single applet is active and
-        `"ephemeral"` when both applets are active.
+        `"auto"` uses `"exclusive"` when a single applet is active and
+        `"shared"` when both applets are active.
       '';
     };
 

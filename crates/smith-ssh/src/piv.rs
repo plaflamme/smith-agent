@@ -31,7 +31,7 @@ pub struct PivCachedIdentity {
 ///
 /// Returns an error if communicating with PC/SC fails.
 pub fn probe_identities(filter: &CardFilter, slots: Option<&[Slot]>) -> Result<bool, SshError> {
-    let keys = PivCard::list_keys_ephemeral(filter, slots)?;
+    let keys = PivCard::list_keys_shared(filter, slots)?;
     Ok(keys.into_iter().any(|key| key_to_identity(key).is_ok()))
 }
 

@@ -9,8 +9,7 @@ use crate::{
         discovery::SerialReaderMap,
         pool::{ReaderPool, route_by_serial},
         worker::{
-            PersistentWorker, TransactionExit, WorkerMessage, WorkerReply, WorkerRequest,
-            run_worker,
+            ExclusiveWorker, TransactionExit, WorkerMessage, WorkerReply, WorkerRequest, run_worker,
         },
     },
 };
@@ -22,19 +21,19 @@ pub(super) trait CardDriver: Send + Sync + 'static {
     /// Human-readable applet label for logs (e.g. `"PIV"`, `"OpenPGP"`).
     const LABEL: &'static str;
 
-    /// Thread name for persistent per-reader worker threads.
+    /// Thread name for exclusive per-reader worker threads.
     const WORKER_THREAD_NAME: &'static str;
 
     fn list_readers(&self) -> Result<Vec<String>, crate::Error>;
 
     fn is_skippable_error(&self, err: &crate::Error) -> bool;
 
-    /// Execute a single ephemeral request against `reader`, resolving its reply channel.
-    fn run_ephemeral(&self, reader: &str, req: Self::Request);
+    /// Execute a single shared-mode request against `reader`, resolving its reply channel.
+    fn run_shared(&self, reader: &str, req: Self::Request);
 
-    /// Open a persistent session/transaction on `reader` and serve `pending` followed by
+    /// Open an exclusive session/transaction on `reader` and serve `pending` followed by
     /// subsequent messages from `rx`.
-    fn run_persistent_transaction(
+    fn run_exclusive_transaction(
         &self,
         reader: &str,
         pending: &mut Option<Self::Request>,
@@ -60,21 +59,21 @@ impl ReaderLock {
 }
 
 enum ExecutorBackend<Req> {
-    Ephemeral(ReaderPool<ReaderLock>),
-    Persistent(ReaderPool<PersistentWorker<Req>>),
+    Shared(ReaderPool<ReaderLock>),
+    Exclusive(ReaderPool<ExclusiveWorker<Req>>),
 }
 
 impl<Req> Clone for ExecutorBackend<Req> {
     fn clone(&self) -> Self {
         match self {
-            Self::Ephemeral(pool) => Self::Ephemeral(pool.clone()),
-            Self::Persistent(pool) => Self::Persistent(pool.clone()),
+            Self::Shared(pool) => Self::Shared(pool.clone()),
+            Self::Exclusive(pool) => Self::Exclusive(pool.clone()),
         }
     }
 }
 
-/// Shared ephemeral/persistent smart-card executor managing reader discovery,
-/// per-reader persistent workers, serial-to-reader routing, and disconnects.
+/// Shared/exclusive smart-card executor managing reader discovery,
+/// per-reader exclusive workers, serial-to-reader routing, and disconnects.
 pub(super) struct CardExecutor<D: CardDriver> {
     filter: CardFilter,
     driver: Arc<D>,
@@ -96,8 +95,8 @@ impl<D: CardDriver> Clone for CardExecutor<D> {
 impl<D: CardDriver> CardExecutor<D> {
     pub(super) fn new(filter: CardFilter, driver: D, connection_mode: ConnectionMode) -> Self {
         let backend = match connection_mode {
-            ConnectionMode::Ephemeral => ExecutorBackend::Ephemeral(ReaderPool::new()),
-            ConnectionMode::Persistent => ExecutorBackend::Persistent(ReaderPool::new()),
+            ConnectionMode::Shared => ExecutorBackend::Shared(ReaderPool::new()),
+            ConnectionMode::Exclusive => ExecutorBackend::Exclusive(ReaderPool::new()),
         };
         Self {
             filter,
@@ -109,8 +108,8 @@ impl<D: CardDriver> CardExecutor<D> {
 
     pub(super) const fn connection_mode(&self) -> ConnectionMode {
         match self.backend {
-            ExecutorBackend::Ephemeral(_) => ConnectionMode::Ephemeral,
-            ExecutorBackend::Persistent(_) => ConnectionMode::Persistent,
+            ExecutorBackend::Shared(_) => ConnectionMode::Shared,
+            ExecutorBackend::Exclusive(_) => ConnectionMode::Exclusive,
         }
     }
 
@@ -134,7 +133,7 @@ impl<D: CardDriver> CardExecutor<D> {
 
     pub(super) async fn disconnect(&self) {
         self.serial_map.clear();
-        if let ExecutorBackend::Persistent(pool) = &self.backend {
+        if let ExecutorBackend::Exclusive(pool) = &self.backend {
             for worker in pool.take_all() {
                 worker.disconnect().await;
             }
@@ -144,7 +143,7 @@ impl<D: CardDriver> CardExecutor<D> {
 
     pub(super) async fn disconnect_reader(&self, reader: &str) {
         self.serial_map.invalidate_reader(reader);
-        if let ExecutorBackend::Persistent(pool) = &self.backend
+        if let ExecutorBackend::Exclusive(pool) = &self.backend
             && let Some(worker) = pool.take(reader)
         {
             worker.disconnect().await;
@@ -176,25 +175,25 @@ impl<D: CardDriver> CardExecutor<D> {
         R: Send + 'static,
     {
         match &self.backend {
-            ExecutorBackend::Ephemeral(pool) => {
+            ExecutorBackend::Shared(pool) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let req = build_req(reply_tx);
                 let driver = Arc::clone(&self.driver);
                 let lock = pool.get_or_insert_with(reader, ReaderLock::default);
                 let reader = reader.to_owned();
                 lock.run_blocking(move || {
-                    driver.run_ephemeral(&reader, req);
+                    driver.run_shared(&reader, req);
                 })
                 .await
                 .map_err(|err| {
-                    crate::Error::Card(format!("{} ephemeral task failed: {err}", D::LABEL))
+                    crate::Error::Card(format!("{} shared task failed: {err}", D::LABEL))
                 })?;
                 reply_rx.await.map_err(|_| {
-                    crate::Error::Card(format!("{} ephemeral task dropped reply", D::LABEL))
+                    crate::Error::Card(format!("{} shared task dropped reply", D::LABEL))
                 })?
             }
-            ExecutorBackend::Persistent(pool) => {
-                let worker = pool.get_or_insert_with(reader, PersistentWorker::new);
+            ExecutorBackend::Exclusive(pool) => {
+                let worker = pool.get_or_insert_with(reader, ExclusiveWorker::new);
                 let reader = reader.to_owned();
                 let driver = Arc::clone(&self.driver);
                 worker
@@ -205,7 +204,7 @@ impl<D: CardDriver> CardExecutor<D> {
                                 .name(D::WORKER_THREAD_NAME.to_owned())
                                 .spawn(move || {
                                     run_worker(&rx, D::LABEL, |pending, rx| {
-                                        driver.run_persistent_transaction(&reader, pending, rx)
+                                        driver.run_exclusive_transaction(&reader, pending, rx)
                                     });
                                 })
                             {
@@ -338,7 +337,7 @@ mod tests {
             false
         }
 
-        fn run_ephemeral(&self, _reader: &str, req: Self::Request) {
+        fn run_shared(&self, _reader: &str, req: Self::Request) {
             let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(current, Ordering::SeqCst);
             if let Some(barrier) = &self.barrier {
@@ -352,18 +351,18 @@ mod tests {
             let _ = req.reply.send(Ok(seq));
         }
 
-        fn run_persistent_transaction(
+        fn run_exclusive_transaction(
             &self,
             _reader: &str,
             _pending: &mut Option<Self::Request>,
             _rx: &mpsc::Receiver<WorkerMessage<Self::Request>>,
         ) -> Result<TransactionExit, crate::Error> {
-            unreachable!("not used in ephemeral concurrency tests")
+            unreachable!("not used in shared concurrency tests")
         }
     }
 
     #[tokio::test]
-    async fn ephemeral_serializes_concurrent_requests_on_same_reader() {
+    async fn shared_serializes_concurrent_requests_on_same_reader() {
         let executor = CardExecutor::new(
             CardFilter::default(),
             ConcurrencyDriver {
@@ -373,7 +372,7 @@ mod tests {
                 delay: Duration::from_millis(15),
                 barrier: None,
             },
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
         );
 
         let mut handles = Vec::new();
@@ -395,12 +394,12 @@ mod tests {
         assert_eq!(
             executor.driver().max_active.load(Ordering::SeqCst),
             1,
-            "ephemeral requests on the same reader must not overlap"
+            "shared requests on the same reader must not overlap"
         );
     }
 
     #[tokio::test]
-    async fn ephemeral_allows_parallel_requests_on_different_readers() {
+    async fn shared_allows_parallel_requests_on_different_readers() {
         let executor = CardExecutor::new(
             CardFilter::default(),
             ConcurrencyDriver {
@@ -410,7 +409,7 @@ mod tests {
                 delay: Duration::ZERO,
                 barrier: Some(Arc::new(Barrier::new(2))),
             },
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
         );
 
         let exec_a = executor.clone();

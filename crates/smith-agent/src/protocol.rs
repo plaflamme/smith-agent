@@ -170,14 +170,14 @@ mod tests {
                     CardFilter::default(),
                     None,
                     Arc::clone(&pin_provider),
-                    ConnectionMode::Persistent,
+                    ConnectionMode::Exclusive,
                 )
             }),
             openpgp: openpgp.then(|| {
                 OpenPgpCard::new(
                     CardFilter::default(),
                     Arc::clone(&pin_provider),
-                    ConnectionMode::Persistent,
+                    ConnectionMode::Exclusive,
                 )
             }),
             pin_provider,

@@ -50,7 +50,7 @@ in
     ssh_output = ssh_auth("${authPubFile}")
     assert ssh_output == "ok", f"Expected 'ok', got {ssh_output!r}"
 
-    # Second Auth SSH authentication reuses the persistent session's verified PW1_OTHER without prompting
+    # Second Auth SSH authentication reuses the exclusive session's verified PW1_OTHER without prompting
     pinentry.clear_responses()
     ssh_output = ssh_auth("${authPubFile}")
     assert ssh_output == "ok", f"Expected 'ok', got {ssh_output!r}"
@@ -61,7 +61,7 @@ in
     assert ssh_output == "ok", f"Expected 'ok', got {ssh_output!r}"
 
     # Verify mockPinentry was invoked with the expected card description and GETPIN count:
-    # 1 for Auth (reused on second Auth via persistent session) + 1 for Sign = 2
+    # 1 for Auth (reused on second Auth via exclusive session) + 1 for Sign = 2
     pinentry_log = pinentry.read_log()
     assert "SETDESC Please unlock OpenPGP card 05397FB1" in pinentry_log, f"Missing SETDESC in pinentry log:\n{pinentry_log}"
     assert pinentry_log.count("GETPIN") == 2, f"Expected 2 GETPIN calls, got:\n{pinentry_log}"

@@ -68,7 +68,7 @@ pub fn probe_piv_identities(
     slots: Option<&[PivSlot]>,
 ) -> bool {
     if enabled.contains(&Protocol::Gpg) {
-        return PivCard::list_keys_ephemeral(&piv_options.card_filter(), slots).map_or_else(
+        return PivCard::list_keys_shared(&piv_options.card_filter(), slots).map_or_else(
             |err| {
                 tracing::warn!("failed to probe PIV GPG keys: {err}");
                 false
@@ -127,7 +127,7 @@ pub fn probe_openpgp_identities(
     enabled: &BTreeSet<Protocol>,
 ) -> bool {
     if enabled.contains(&Protocol::Gpg) {
-        return OpenPgpCard::list_keys_ephemeral(
+        return OpenPgpCard::list_keys_shared(
             &openpgp_options.card_filter(),
             &smith_gpg::GPG_OPENPGP_SLOTS,
         )
@@ -226,7 +226,7 @@ fn resolve_applets(
             }
 
             // Only probe keys when both applets are candidates and at least one is optional,
-            // so we can stay in persistent mode when only one applet actually holds keys.
+            // so we can stay in exclusive mode when only one applet actually holds keys.
             if cand_piv && cand_openpgp && (requires_piv.is_none() || requires_openpgp.is_none()) {
                 let use_piv = requires_piv.is_some() || probe_piv_keys();
                 let use_openpgp = requires_openpgp.is_some() || probe_openpgp_keys();
@@ -268,21 +268,21 @@ pub fn resolve_config(
     let connection_mode = match connection {
         ConnectionSelection::Auto => {
             if both_active {
-                ConnectionMode::Ephemeral
+                ConnectionMode::Shared
             } else {
-                ConnectionMode::Persistent
+                ConnectionMode::Exclusive
             }
         }
-        ConnectionSelection::Persistent => {
+        ConnectionSelection::Exclusive => {
             if both_active {
                 return Err(
-                    "Persistent connection (--connection=persistent) cannot be used when both PIV and OpenPGP applets are active because switching between applets resets on-card PIN verification. Use --applet=piv, --applet=openpgp, or --connection=ephemeral."
+                    "Exclusive connection (--connection=exclusive) cannot be used when both PIV and OpenPGP applets are active because switching between applets resets on-card PIN verification. Use --applet=piv, --applet=openpgp, or --connection=shared."
                         .to_owned(),
                 );
             }
-            ConnectionMode::Persistent
+            ConnectionMode::Exclusive
         }
-        ConnectionSelection::Ephemeral => ConnectionMode::Ephemeral,
+        ConnectionSelection::Shared => ConnectionMode::Shared,
     };
 
     Ok(ResolvedConfig {
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn resolve_explicit_and_single_applet_cases_skip_key_probing() {
         use AppletSelection::{Auto, Both, OpenPgp, Piv};
-        use ConnectionMode::{Ephemeral, Persistent};
+        use ConnectionMode::{Exclusive, Shared};
         use ConnectionSelection as Conn;
         use Protocol::{Age, Gpg, Ssh};
 
@@ -335,7 +335,7 @@ mod tests {
                 Conn::Auto,
                 &[Ssh],
                 p(true, true),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
             (Piv, Conn::Auto, &[Ssh], p(false, true), None),
             (
@@ -343,22 +343,22 @@ mod tests {
                 Conn::Auto,
                 &[Ssh],
                 p(true, true),
-                Some(cfg(false, true, Persistent)),
+                Some(cfg(false, true, Exclusive)),
             ),
             (
                 Both,
                 Conn::Auto,
                 &[Ssh],
                 p(true, true),
-                Some(cfg(true, true, Ephemeral)),
+                Some(cfg(true, true, Shared)),
             ),
-            (Both, Conn::Persistent, &[Ssh], p(true, true), None),
+            (Both, Conn::Exclusive, &[Ssh], p(true, true), None),
             (
                 Auto,
                 Conn::Auto,
                 &[Ssh],
                 p(true, false),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
             (Auto, Conn::Auto, &[Ssh], p(false, false), None),
             (Auto, Conn::Auto, &[], p(true, true), None),
@@ -368,45 +368,45 @@ mod tests {
                 Conn::Auto,
                 &[Gpg],
                 p(true, true),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
             (
                 Piv,
                 Conn::Auto,
                 &[Gpg],
                 p(true, false),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
             (
                 OpenPgp,
                 Conn::Auto,
                 &[Gpg],
                 p(true, true),
-                Some(cfg(false, true, Persistent)),
+                Some(cfg(false, true, Exclusive)),
             ),
             (
                 Both,
                 Conn::Auto,
                 &[Gpg],
                 p(true, true),
-                Some(cfg(true, true, Ephemeral)),
+                Some(cfg(true, true, Shared)),
             ),
-            // GPG + age + PIV only stays persistent (age requires PIV, and no
+            // GPG + age + PIV only stays exclusive (age requires PIV, and no
             // OpenPGP applet is present to probe), also with an explicit
-            // --connection=persistent.
+            // --connection=exclusive.
             (
                 Piv,
                 Conn::Auto,
                 &[Gpg, Age],
                 p(true, false),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
             (
                 Piv,
-                Conn::Persistent,
+                Conn::Exclusive,
                 &[Gpg, Age],
                 p(true, false),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
             // age rejects --applet=openpgp even when GPG is also enabled.
             (OpenPgp, Conn::Auto, &[Gpg, Age], p(true, true), None),
@@ -416,7 +416,7 @@ mod tests {
                 Conn::Auto,
                 &[Age],
                 p(true, true),
-                Some(cfg(true, false, Persistent)),
+                Some(cfg(true, false, Exclusive)),
             ),
         ];
 
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn resolve_auto_probes_keys_when_applets_are_optional() {
         use AppletSelection::Auto;
-        use ConnectionMode::{Ephemeral, Persistent};
+        use ConnectionMode::{Exclusive, Shared};
         use ConnectionSelection;
         use Protocol::{Age, Gpg, Ssh};
 
@@ -452,27 +452,21 @@ mod tests {
         };
 
         // GPG only: each applet is selected based on which one holds keys.
-        assert_eq!(auto(&gpg, true, false), Ok(cfg(true, false, Persistent)));
-        assert_eq!(auto(&gpg, false, true), Ok(cfg(false, true, Persistent)));
-        // Both applets hold keys: both active in ephemeral mode.
-        assert_eq!(auto(&gpg, true, true), Ok(cfg(true, true, Ephemeral)));
+        assert_eq!(auto(&gpg, true, false), Ok(cfg(true, false, Exclusive)));
+        assert_eq!(auto(&gpg, false, true), Ok(cfg(false, true, Exclusive)));
+        // Both applets hold keys: both active in shared mode.
+        assert_eq!(auto(&gpg, true, true), Ok(cfg(true, true, Shared)));
         // Neither holds keys: fall back to keeping both available applets.
-        assert_eq!(auto(&gpg, false, false), Ok(cfg(true, true, Ephemeral)));
+        assert_eq!(auto(&gpg, false, false), Ok(cfg(true, true, Shared)));
 
         // SSH only: unchanged disambiguation behaviour.
-        assert_eq!(auto(&ssh, true, false), Ok(cfg(true, false, Persistent)));
-        assert_eq!(auto(&ssh, false, false), Ok(cfg(true, true, Ephemeral)));
+        assert_eq!(auto(&ssh, true, false), Ok(cfg(true, false, Exclusive)));
+        assert_eq!(auto(&ssh, false, false), Ok(cfg(true, true, Shared)));
 
         // SSH + GPG: both applets are optional and probed.
-        assert_eq!(
-            auto(&ssh_gpg, true, false),
-            Ok(cfg(true, false, Persistent))
-        );
-        assert_eq!(
-            auto(&ssh_gpg, false, true),
-            Ok(cfg(false, true, Persistent))
-        );
-        assert_eq!(auto(&ssh_gpg, true, true), Ok(cfg(true, true, Ephemeral)));
+        assert_eq!(auto(&ssh_gpg, true, false), Ok(cfg(true, false, Exclusive)));
+        assert_eq!(auto(&ssh_gpg, false, true), Ok(cfg(false, true, Exclusive)));
+        assert_eq!(auto(&ssh_gpg, true, true), Ok(cfg(true, true, Shared)));
 
         // SSH + Age: PIV is required (never probed), only OpenPGP probed.
         assert_eq!(
@@ -484,16 +478,16 @@ mod tests {
                 no_probe,
                 || false
             ),
-            Ok(cfg(true, false, Persistent))
+            Ok(cfg(true, false, Exclusive))
         );
 
         // Age + GPG: PIV required, OpenPGP probed.
-        assert_eq!(auto(&age_gpg, true, true), Ok(cfg(true, true, Ephemeral)));
-        // Persistent mode rejects both applets being active.
+        assert_eq!(auto(&age_gpg, true, true), Ok(cfg(true, true, Shared)));
+        // Exclusive mode rejects both applets being active.
         assert!(
             resolve_config(
                 Auto,
-                ConnectionSelection::Persistent,
+                ConnectionSelection::Exclusive,
                 &age_gpg,
                 both,
                 || true,

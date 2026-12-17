@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if resolved.use_piv && resolved.use_openpgp && opts.pin_cache == PinCacheMode::None {
         tracing::info!(
-            "both PIV and OpenPGP applets are active in ephemeral mode; consider --pin-cache=memory or --pin-cache=pinentry to avoid repeated PIN prompts when switching applets"
+            "both PIV and OpenPGP applets are active in shared mode; consider --pin-cache=memory or --pin-cache=pinentry to avoid repeated PIN prompts when switching applets"
         );
     }
 

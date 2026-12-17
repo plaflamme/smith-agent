@@ -12,7 +12,7 @@
 | `--applet <auto\|piv\|openpgp\|both>` | `auto` | Smart card applets to expose. The GPG agent serves keys from both PIV and OpenPGP applets. `age` requires PIV and rejects `--applet=openpgp` |
 | `--ssh-piv-slot <SLOT>` | `9A`, `9C`, `9E`, `82` to `95` | PIV slots to expose for SSH. Accepts hex IDs or names (`auth`, `sig`, `key-management`, `card-auth`, `retired1` to `retired20`) |
 | `--gpg-piv-slot <SLOT>` | `9A`, `9C`, `9D`, `9E`, `82` to `95` | PIV slots to expose for GPG. Accepts hex IDs or names (`auth`, `sig`, `key-management`, `card-auth`, `retired1` to `retired20`) |
-| `--connection <auto\|persistent\|ephemeral>` | `auto` | Smart card connection mode |
+| `--connection <auto\|exclusive\|shared>` | `auto` | Smart card connection mode |
 | `--idle-timeout <DURATION>` | `30m` | Inactivity duration before `smithd` clears caches, releases card sessions, and (when socket-activated) exits (`0` disables) |
 | `--pin-cache <none\|memory\|pinentry>` | `none` | PIN caching mode |
 | `--pin-cache-ttl <DURATION>` | `10m` | Sliding TTL for cached PINs in `memory` mode |

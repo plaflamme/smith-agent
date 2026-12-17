@@ -26,7 +26,7 @@
   - **PIN prompts**: Uses the `pinentry` binary and PIN cache configured in `smithd`.
 - **PIN prompts**: Prompts for smart card PINs through `pinentry`.
 - **Service managers**: Supports Linux (`systemd`), macOS (`launchd`), and standalone socket binding.
-- **Smart card connection modes**: Supports persistent single-applet sessions using on-card PIN state, or ephemeral sessions for card sharing and dual-applet use.
+- **Smart card connection modes**: Supports exclusive single-applet sessions using on-card PIN state, or shared sessions for card sharing and dual-applet use.
 - **Opt-in PIN caching**: Disabled by default (`none`), with optional in-memory TTL caching (`memory`) or external `pinentry` keyring caching (`pinentry`).
 
 ## Quick Start
@@ -77,7 +77,7 @@ See [Installation & Setup](https://plaflamme.github.io/smith-agent/installation/
 
 - [Installation & Setup](https://plaflamme.github.io/smith-agent/installation/index.html) — Standalone CLI, [Home Manager](https://plaflamme.github.io/smith-agent/installation/home-manager.html), [systemd](https://plaflamme.github.io/smith-agent/installation/systemd.html), and [launchd](https://plaflamme.github.io/smith-agent/installation/launchd.html)
 - [Protocols](https://plaflamme.github.io/smith-agent/protocols/index.html) — [SSH](https://plaflamme.github.io/smith-agent/protocols/ssh.html), [GnuPG](https://plaflamme.github.io/smith-agent/protocols/gpg.html), and [age](https://plaflamme.github.io/smith-agent/protocols/age.html) setup guides
-- [Connections & PIN Caching](https://plaflamme.github.io/smith-agent/security.html) — `persistent` vs. `ephemeral` sessions and PIN caching modes
+- [Connections & PIN Caching](https://plaflamme.github.io/smith-agent/security.html) — `exclusive` vs. `shared` sessions and PIN caching modes
 - [CLI Reference](https://plaflamme.github.io/smith-agent/cli.html) — Command-line flags and defaults
 - [Home Manager Options](https://plaflamme.github.io/smith-agent/options.html) — Generated module option reference
 - [Development](https://plaflamme.github.io/smith-agent/development.html) — Building, testing, and NixOS VM checks

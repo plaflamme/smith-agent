@@ -43,7 +43,7 @@ in
         ssh.enable = true;
         gpg.enable = true;
         applets = "openpgp";
-        connection = "persistent";
+        connection = "exclusive";
       };
     };
 
@@ -87,7 +87,7 @@ in
     agent_pid = get_agent_pid()
     assert agent_pid.isdigit() and int(agent_pid) > 0, f"Invalid MainPID: {agent_pid!r}"
 
-    # 2. SSH: ssh-keygen -Y sign and verify (verifies PW1_OTHER on the persistent session)
+    # 2. SSH: ssh-keygen -Y sign and verify (verifies PW1_OTHER on the exclusive session)
     run_user(f"printf 'hello dual protocol\n' > {tmp_dir}/payload")
     pinentry.set_responses("123456")
     run_user(f"ssh-keygen -Y sign -f ${authPubFile} -n file {tmp_dir}/payload")
@@ -98,7 +98,7 @@ in
     run_user(f"gpg --batch --no-autostart --detach-sign -u ${fingerprint} -o {tmp_dir}/payload.asc {tmp_dir}/payload")
     run_user(f"gpg --batch --no-autostart --verify {tmp_dir}/payload.asc {tmp_dir}/payload")
 
-    # 4. GPG: encrypt and decrypt (reuses verified PW1_OTHER on the same persistent session)
+    # 4. GPG: encrypt and decrypt (reuses verified PW1_OTHER on the same exclusive session)
     run_user(f"gpg --batch --no-autostart --encrypt --trust-model always -r test@example.com -o {tmp_dir}/payload.gpg {tmp_dir}/payload")
     pinentry.clear_responses()
     run_user(f"gpg --batch --no-autostart --decrypt -o {tmp_dir}/decrypted {tmp_dir}/payload.gpg")

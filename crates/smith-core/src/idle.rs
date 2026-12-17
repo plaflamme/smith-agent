@@ -292,7 +292,7 @@ where
                 return result;
             }
             () = wait_for_idle(tracker, timeout) => {
-                debug!(?timeout, "idle timeout elapsed; disconnecting persistent session");
+                debug!(?timeout, "idle timeout elapsed; disconnecting exclusive session");
                 on_idle().await;
             }
         }

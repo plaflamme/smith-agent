@@ -25,7 +25,7 @@ Use `--applet <auto|piv|openpgp|both>` to control which applets `smithd` exposes
 
 3. Use `ssh` as usual. When a slot requires a PIN, `smithd` prompts through `pinentry`.
 
-4. To release a persistent smart card session and clear any in-memory cached PIN immediately:
+4. To release an exclusive smart card session and clear any in-memory cached PIN immediately:
 
    ```bash
    ssh-add -D

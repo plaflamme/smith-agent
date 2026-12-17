@@ -54,7 +54,7 @@ pub struct ReaderProbe {
 /// Probes connected PC/SC readers for PIV and `OpenPGP` applets, filtered by `reader_filter`.
 ///
 /// This sends `SELECT` APDUs to probe applet presence and is intended for startup
-/// configuration only, not while persistent authenticated sessions are active.
+/// configuration only, not while exclusive authenticated sessions are active.
 ///
 /// # Errors
 ///
@@ -88,7 +88,7 @@ pub(super) trait ReaderDiscovery: Send + Sync {
 /// Production [`ReaderDiscovery`] backed by PC/SC `SCardListReaders`.
 ///
 /// Unlike `keyroost_transport::probe_readers()`, this never connects to a card or sends
-/// cross-applet `SELECT` APDUs, so active authenticated persistent sessions on any reader
+/// cross-applet `SELECT` APDUs, so active authenticated exclusive sessions on any reader
 /// remain undisturbed.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SystemReaderDiscovery;
