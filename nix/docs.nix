@@ -297,6 +297,16 @@ let
         }
         {
           data = "numbered";
+          name = "age IPC Protocol";
+          path = "age-ipc.md";
+          src = ../docs/age-ipc.md;
+          build = ''
+            mkdir -p "$book_src/generated"
+            ln -s ${../crates/smith-agent-age-ipc/protocol/ipc-v1.cddl} "$book_src/generated/age-ipc-v1.cddl"
+          '';
+        }
+        {
+          data = "numbered";
           name = "Development";
           path = "development.md";
           src = ../docs/development.md;

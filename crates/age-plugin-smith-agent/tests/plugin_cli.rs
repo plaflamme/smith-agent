@@ -1,28 +1,43 @@
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::path::Path;
 
+use age_core::plugin::{Connection, RECIPIENT_V1};
 use hpke::{
     Serializable,
     kem::{Kem as KemTrait, MlKem768P256},
 };
+use p256::SecretKey;
 use smith_agent_age_ipc::tag::TaggedRecipient;
 
-/// Read one age-plugin stanza (header line + body lines until a short line < 64 chars).
-fn read_stanza_header(reader: &mut impl BufRead) -> String {
-    let mut header = String::new();
-    let n = reader.read_line(&mut header).unwrap();
-    assert!(n > 0, "unexpected EOF reading plugin stanza header");
+fn run_recipient_v1(
+    recipient: &TaggedRecipient,
+) -> (Option<Vec<String>>, Vec<age_core::format::Stanza>) {
+    let mut conn = Connection::open(
+        Path::new(env!("CARGO_BIN_EXE_age-plugin-smith-agent")),
+        RECIPIENT_V1,
+    )
+    .expect("open age-plugin-smith-agent");
 
-    let mut body_line = String::new();
-    loop {
-        body_line.clear();
-        let n = reader.read_line(&mut body_line).unwrap();
-        assert!(n > 0, "unexpected EOF reading plugin stanza body");
-        if body_line.trim_end_matches('\n').len() < 64 {
-            break;
+    let recipient_str = recipient.to_string();
+    conn.unidir_send(|mut phase| {
+        phase.send("add-recipient", &[recipient_str.as_str()], &[])?;
+        phase.send("extension-labels", &[], &[])?;
+        phase.send("wrap-file-key", &[], &[0x55; 16])
+    })
+    .expect("send recipient-v1 phase 1");
+
+    let mut labels = None;
+    let mut stanzas = Vec::new();
+    conn.bidir_receive(&["labels", "recipient-stanza"], |stanza, reply| {
+        match stanza.tag.as_str() {
+            "labels" => labels = Some(stanza.args),
+            "recipient-stanza" => stanzas.push(stanza),
+            _ => unreachable!(),
         }
-    }
-    header.trim_end().to_owned()
+        reply.ok(None)
+    })
+    .expect("receive recipient-v1 phase 2");
+
+    (labels, stanzas)
 }
 
 #[test]
@@ -30,59 +45,27 @@ fn recipient_v1_binary_encrypts_public_pq_recipient_without_daemon() {
     let (_sk, pk) = MlKem768P256::derive_keypair(&[0x42u8; 32]);
     let recipient = TaggedRecipient::from_plugin_bytes("tagpq", &pk.to_bytes()).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_age-plugin-smith-agent"))
-        .args(["--age-plugin", "recipient-v1"])
-        .env_remove("SMITH_AGE_SOCK")
-        .env_remove("XDG_RUNTIME_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn age-plugin-smith-agent");
+    let (labels, stanzas) = run_recipient_v1(&recipient);
+    assert_eq!(labels, Some(vec!["postquantum".to_owned()]));
+    assert_eq!(stanzas.len(), 1);
+    assert_eq!(stanzas[0].args.first().map(String::as_str), Some("0"));
+    assert_eq!(
+        stanzas[0].args.get(1).map(String::as_str),
+        Some("mlkem768p256tagv2")
+    );
+}
 
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
+#[test]
+fn recipient_v1_binary_encrypts_public_p256_recipient_without_daemon() {
+    let sk = SecretKey::from_bytes(&[0x33u8; 32].into()).unwrap();
+    let recipient = TaggedRecipient::from_p256_public_key(sk.public_key());
 
-    // Phase 1: send add-recipient, extension-labels, wrap-file-key (16 bytes of 0x55), done
-    writeln!(stdin, "-> add-recipient {recipient}").unwrap();
-    writeln!(stdin).unwrap();
-    writeln!(stdin, "-> extension-labels").unwrap();
-    writeln!(stdin).unwrap();
-    writeln!(stdin, "-> wrap-file-key").unwrap();
-    writeln!(stdin, "VVVVVVVVVVVVVVVVVVVVVQ").unwrap();
-    writeln!(stdin, "-> done").unwrap();
-    writeln!(stdin).unwrap();
-    stdin.flush().unwrap();
-
-    // Phase 2: drive bidirectional commands, replying `unsupported` to grease commands.
-    let mut saw_postquantum_label = false;
-    let mut saw_pq_stanza = false;
-    loop {
-        let header = read_stanza_header(&mut reader);
-        if header == "-> done" {
-            break;
-        } else if header == "-> labels postquantum" {
-            saw_postquantum_label = true;
-            writeln!(stdin, "-> ok\n").unwrap();
-        } else if header.starts_with("-> recipient-stanza 0 mlkem768p256tagv2 ") {
-            saw_pq_stanza = true;
-            writeln!(stdin, "-> ok\n").unwrap();
-        } else if header
-            .strip_prefix("-> ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .is_some_and(|cmd| cmd.ends_with("-grease"))
-        {
-            writeln!(stdin, "-> unsupported\n").unwrap();
-        } else {
-            panic!("unexpected plugin command: {header}");
-        }
-        stdin.flush().unwrap();
-    }
-
-    drop(stdin);
-    let status = child.wait().unwrap();
-    assert!(status.success(), "plugin binary should exit cleanly");
-    assert!(saw_postquantum_label, "expected postquantum label");
-    assert!(saw_pq_stanza, "expected mlkem768p256tagv2 recipient stanza");
+    let (labels, stanzas) = run_recipient_v1(&recipient);
+    assert_eq!(labels, Some(Vec::new()));
+    assert_eq!(stanzas.len(), 1);
+    assert_eq!(stanzas[0].args.first().map(String::as_str), Some("0"));
+    assert_eq!(
+        stanzas[0].args.get(1).map(String::as_str),
+        Some("p256tagv2")
+    );
 }
