@@ -148,8 +148,10 @@
 
     # 8. Verify --gpg-piv-slot restricts GPG key discovery to the selected slots.
     #    Stop the socket-activated service first so a standalone smithd can own the card.
-    run_user("systemctl --user stop smithd.service")
-    scoped_sock = f"{tmp_dir}/scoped-gpg.sock"
+    stop_agent_service()
+    run_dir = f"{tmp_dir}/run"
+    host.succeed(f"mkdir -p {run_dir} && chmod 700 {run_dir}")
+    scoped_sock = f"{run_dir}/scoped-gpg.sock"
     host.succeed(
         f"smithd --gpg-socket {scoped_sock} --applet=piv --gpg-piv-slot 9c,9d "
         f">{tmp_dir}/smithd-scoped.log 2>&1 & echo $! > {tmp_dir}/scoped.pid"

@@ -227,6 +227,17 @@ let
         def get_agent_pid() -> str:
             return host.succeed("pgrep -x smithd").strip()
 
+        def stop_agent_service(timeout: float = 10.0) -> None:
+            uid = os.getuid()
+            host.execute(f"launchctl kill SIGTERM gui/{uid}/org.nix-community.home.smithd")
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                rc, _ = host.execute("pgrep -x smithd")
+                if rc != 0:
+                    return
+                time.sleep(0.1)
+            raise AssertionError("Timed out waiting for smithd to stop")
+
         ${mockPinentry.pythonHelper}
 
         def _dump_diagnostics() -> None:
