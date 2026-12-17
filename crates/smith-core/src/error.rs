@@ -19,7 +19,7 @@ pub enum Error {
 impl Error {
     /// Returns `true` when this error originates from the underlying PC/SC
     /// transport (e.g. card removed, card reset, reader unavailable), meaning
-    /// any persistent card session should be torn down and reopened on the next
+    /// any exclusive card session should be torn down and reopened on the next
     /// request.
     #[must_use]
     pub fn is_transport_error(&self) -> bool {

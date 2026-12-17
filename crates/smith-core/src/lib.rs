@@ -22,9 +22,9 @@ pub use secrecy;
 /// Strategy for managing PC/SC connections to a smart-card applet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionMode {
-    /// Keep a persistent connection open to a single applet so on-card PIN verification persists.
-    Persistent,
-    /// Open a fresh connection per operation.
+    /// Hold an exclusive PC/SC transaction open to a single applet across requests so on-card PIN verification persists.
+    Exclusive,
+    /// Open and close a PC/SC transaction per operation so the card can be shared with other applets and tools.
     #[default]
-    Ephemeral,
+    Shared,
 }

@@ -23,8 +23,8 @@ pub enum AppletSelection {
 pub enum ConnectionSelection {
     #[default]
     Auto,
-    Persistent,
-    Ephemeral,
+    Exclusive,
+    Shared,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]

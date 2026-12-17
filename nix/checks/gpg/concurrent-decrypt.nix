@@ -37,7 +37,7 @@ in
         enable = true;
         ssh.enable = false;
         gpg.enable = true;
-        connection = "ephemeral";
+        connection = "shared";
       };
     };
 
@@ -63,7 +63,7 @@ in
             f"-r test@example.com -o {tmp_dir}/payload-{i}.gpg {tmp_dir}/payload-{i}"
         )
 
-    # Provide one PIN response per concurrent ephemeral decryption
+    # Provide one PIN response per concurrent shared-mode decryption
     pinentry.set_responses(*(["123456"] * count))
 
     # Launch all decryptions in parallel against the socket-activated smithd

@@ -5,7 +5,7 @@ Pure-Rust multi-protocol smart-card agent (SSH `ssh-agent` and GPG `gpg-agent` A
 ## Layout
 
 - `Cargo.toml`: Virtual Cargo workspace root (`crates/smith-core`, `crates/smith-ssh`, `crates/smith-gpg`, `crates/smith-agent`), shared `[workspace.package]` and `[workspace.lints.clippy]`.
-- `crates/smith-core/`: Shared smart-card session management (`card/piv/`, `card/openpgp/`, `card/pool.rs`, `card/worker.rs`) in `Persistent` and `Ephemeral` modes, PIN cache (`pin_cache/`), pinentry Assuan client (`pinentry.rs`), Assuan helpers (`assuan.rs`), idle/exit timers (`idle.rs`), cache (`cache.rs`), protocol traits (`protocol.rs`), and core `Error` (`error.rs`).
+- `crates/smith-core/`: Shared smart-card session management (`card/piv/`, `card/openpgp/`, `card/pool.rs`, `card/worker.rs`) in `Exclusive` and `Shared` modes, PIN cache (`pin_cache/`), pinentry Assuan client (`pinentry.rs`), Assuan helpers (`assuan.rs`), idle/exit timers (`idle.rs`), cache (`cache.rs`), protocol traits (`protocol.rs`), and core `Error` (`error.rs`).
 - `crates/smith-ssh/`: SSH agent (`ssh-agent`) protocol frontend (`backend.rs`, `piv.rs`, `openpgp.rs`, `session_bind.rs`).
 - `crates/smith-gpg/`: GPG agent Assuan protocol and SCD frontend (`server.rs`, `scd.rs`, `keygrip.rs`, `sexp.rs`).
 - `crates/smith-agent/`: Public orchestration library API (`src/lib.rs`: `AgentOptions`, `run_protocols`, `run_with_listeners`) and `smithd` CLI binary (`src/main.rs`: `clap`, reader/applet/connection resolution, systemd/launchd socket activation).

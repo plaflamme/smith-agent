@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::card::{CardOperationOutcome, Serial, discovery::SerialReaderMap};
 
-/// Per-reader pool of persistent session handles (workers or session slots).
+/// Per-reader pool of session handles (exclusive workers or shared reader locks).
 pub(super) struct ReaderPool<T> {
     entries: Arc<Mutex<HashMap<String, T>>>,
 }

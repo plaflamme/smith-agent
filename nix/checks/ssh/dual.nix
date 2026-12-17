@@ -70,7 +70,7 @@ in
     assert expected_piv in identities, f"Missing PIV identity in:\n{identities}"
     assert expected_pgp in identities, f"Missing OpenPGP identity in:\n{identities}"
 
-    # Authenticate with PIV, then OpenPGP, then PIV again (auto-selected ephemeral mode)
+    # Authenticate with PIV, then OpenPGP, then PIV again (auto-selected shared mode)
     for pub_file in ["${pivPubFile}", "${pgpAuthPubFile}", "${pivPubFile}"]:
         pinentry.set_responses("123456")
         ssh_output = ssh_auth(pub_file)
@@ -79,6 +79,6 @@ in
     pinentry_log = pinentry.read_log()
     assert "SETDESC Please unlock PIV card 87654321" in pinentry_log, f"Missing PIV SETDESC in pinentry log:\n{pinentry_log}"
     assert "SETDESC Please unlock OpenPGP card 05397FB1" in pinentry_log, f"Missing OpenPGP SETDESC in pinentry log:\n{pinentry_log}"
-    assert pinentry_log.count("GETPIN") == 3, f"Expected 3 GETPIN calls in dual-applet ephemeral mode, got:\n{pinentry_log}"
+    assert pinentry_log.count("GETPIN") == 3, f"Expected 3 GETPIN calls in dual-applet shared mode, got:\n{pinentry_log}"
   '';
 }

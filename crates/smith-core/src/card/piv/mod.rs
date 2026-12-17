@@ -239,12 +239,12 @@ impl CardDriver for PivDriver {
         is_piv_skippable_error(err)
     }
 
-    fn run_ephemeral(&self, reader: &str, req: Self::Request) {
+    fn run_shared(&self, reader: &str, req: Self::Request) {
         let mut req = Some(req);
         if let Err(err) =
             self.opener
                 .with_session_transaction(reader, &mut |session, mut serial| {
-                    let req = req.take().expect("ephemeral request executed once");
+                    let req = req.take().expect("shared request executed once");
                     let _ = execute_piv_request(session, &mut serial, &self.config, req);
                     Ok(TransactionExit::Closed)
                 })
@@ -254,7 +254,7 @@ impl CardDriver for PivDriver {
         }
     }
 
-    fn run_persistent_transaction(
+    fn run_exclusive_transaction(
         &self,
         reader: &str,
         pending: &mut Option<Self::Request>,
@@ -330,7 +330,7 @@ impl PivCard {
         self.executor.disconnect().await;
     }
 
-    fn list_keys_ephemeral_on_reader(
+    fn list_keys_shared_on_reader(
         reader: &str,
         filter: &CardFilter,
         slots: &[Slot],
@@ -349,12 +349,12 @@ impl PivCard {
         })
     }
 
-    /// List PIV keys across matching readers using ephemeral PC/SC transactions.
+    /// List PIV keys across matching readers using shared per-operation PC/SC transactions.
     ///
     /// # Errors
     ///
     /// Returns an error if listing PC/SC readers fails.
-    pub fn list_keys_ephemeral(
+    pub fn list_keys_shared(
         filter: &CardFilter,
         slots: Option<&[Slot]>,
     ) -> Result<Vec<PivKeyInfo>, crate::Error> {
@@ -365,7 +365,7 @@ impl PivCard {
         let readers = SystemReaderDiscovery.matching_readers(filter.reader_filter.as_deref())?;
         let mut all_keys = Vec::new();
         for reader in readers {
-            match Self::list_keys_ephemeral_on_reader(&reader, filter, &slots) {
+            match Self::list_keys_shared_on_reader(&reader, filter, &slots) {
                 Ok(keys) => all_keys.extend(keys),
                 Err(err) if is_piv_skippable_error(&err) => {
                     tracing::debug!(reader = %reader, "skipping reader during PIV probe: {err}");
@@ -611,7 +611,7 @@ mod tests {
             super::CardFilter::new(Some("reader".to_owned()), None),
             None,
             Arc::new(DirectPinProvider::new(SystemPinentry::default())),
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
         );
         assert_eq!(
             default_card.executor.driver().config.slots,
@@ -637,7 +637,7 @@ mod tests {
                 Slot::KeyManagement,
             ]),
             Arc::new(DirectPinProvider::new(SystemPinentry::default())),
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
         );
         assert_eq!(
             custom_card.executor.driver().config.slots,
@@ -923,7 +923,7 @@ mod tests {
             super::CardFilter::new(Some("yubikey".to_owned()), None),
             Some(vec![Slot::Authentication]),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
@@ -947,7 +947,7 @@ mod tests {
             super::CardFilter::default(),
             Some(vec![Slot::Authentication]),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
@@ -1009,7 +1009,7 @@ mod tests {
             super::CardFilter::default(),
             Some(vec![Slot::Authentication]),
             Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
@@ -1029,7 +1029,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_multi_card_reuses_per_reader_sessions_and_disconnect_clears_all() {
+    async fn exclusive_multi_card_reuses_per_reader_sessions_and_disconnect_clears_all() {
         let opener = Arc::new(MockPivOpener::new(vec![
             (
                 "Yubico YubiKey CCID 00 00".to_owned(),
@@ -1045,17 +1045,17 @@ mod tests {
             super::CardFilter::default(),
             Some(vec![Slot::Authentication]),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            ConnectionMode::Persistent,
+            ConnectionMode::Exclusive,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
-        // First list_keys opens one persistent transaction per reader.
+        // First list_keys opens one exclusive transaction per reader.
         let keys = card.list_keys().await.unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 00 00"), 1);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 01 00"), 1);
 
-        // Signing on both cards reuses their already-open persistent sessions without reopening.
+        // Signing on both cards reuses their already-open exclusive sessions without reopening.
         let sig_a = card
             .sign_raw(
                 Slot::Authentication,
@@ -1079,12 +1079,12 @@ mod tests {
         assert_eq!(opener.open_count("Yubico YubiKey CCID 00 00"), 1);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 01 00"), 1);
 
-        // Disconnect tears down both persistent sessions and clears the serial map.
+        // Disconnect tears down both exclusive sessions and clears the serial map.
         card.disconnect().await;
         assert_eq!(card.executor.serial_map().get(serial(1001)), None);
         assert_eq!(card.executor.serial_map().get(serial(2002)), None);
 
-        // Next list_keys opens fresh persistent transactions on both readers.
+        // Next list_keys opens fresh exclusive transactions on both readers.
         let _ = card.list_keys().await.unwrap();
         assert_eq!(opener.open_count("Yubico YubiKey CCID 00 00"), 2);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 01 00"), 2);
@@ -1104,7 +1104,7 @@ mod tests {
             super::CardFilter::new(None, Some(serial(2002))),
             Some(vec![Slot::Authentication]),
             Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
@@ -1180,7 +1180,7 @@ mod tests {
             super::CardFilter::default(),
             Some(vec![Slot::Authentication]),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
@@ -1265,7 +1265,7 @@ mod tests {
             super::CardFilter::default(),
             Some(vec![Slot::Authentication]),
             Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 
@@ -1319,7 +1319,7 @@ mod tests {
             super::CardFilter::default(),
             Some(vec![Slot::Signature]),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            ConnectionMode::Ephemeral,
+            ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::PivSessionOpener>,
         );
 

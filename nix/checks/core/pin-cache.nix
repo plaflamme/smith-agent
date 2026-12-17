@@ -35,8 +35,8 @@ in
     };
 
     # Provision both PIV and OpenPGP identities so --connection=auto resolves to
-    # ephemeral mode (resetting card state between operations), exercising the
-    # in-memory PIN cache across ephemeral sessions and applet switches.
+    # shared mode (resetting card state between operations), exercising the
+    # in-memory PIN cache across shared-mode sessions and applet switches.
     services.sftcrd.config = {
       piv.slots."9a" = {
         key = ''
@@ -84,7 +84,7 @@ in
         log = pinentry.read_log()
         return log.count("GETPIN"), log
 
-    # 1. PIV SSH auth prompts once and caches the PIN across ephemeral sessions
+    # 1. PIV SSH auth prompts once and caches the PIN across shared-mode sessions
     pinentry.set_responses("123456")
     assert ssh_auth("${pivPubFile}") == "ok"
     assert ssh_auth("${pivPubFile}") == "ok"

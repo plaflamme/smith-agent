@@ -31,7 +31,7 @@ const SSH_OPENPGP_SLOTS: [KeyCrt; 2] = [KeyCrt::Auth, KeyCrt::Sign];
 ///
 /// Returns an error if communicating with PC/SC fails.
 pub fn probe_identities(filter: &CardFilter) -> Result<bool, SshError> {
-    let keys = OpenPgpCard::list_keys_ephemeral(filter, &SSH_OPENPGP_SLOTS)?;
+    let keys = OpenPgpCard::list_keys_shared(filter, &SSH_OPENPGP_SLOTS)?;
     Ok(!keys_to_identities(keys).is_empty())
 }
 

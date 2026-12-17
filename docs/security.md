@@ -4,9 +4,9 @@
 
 Switching between PIV and OpenPGP applets or closing a PC/SC session clears the smart card's internal PIN state. `smithd` provides two connection modes (`--connection` / `services.smith-agent.connection`):
 
-- **`persistent`**: Keeps one PC/SC session open across requests so the smart card stays unlocked. This mode supports one active applet at a time — for example, SSH, GPG, and `age` sharing a single persistent PIV session, or SSH and GPG together on OpenPGP — without cross-applet `SELECT`. While open, other PC/SC tools like `ykman` cannot access the card. `smithd` releases the session after `--idle-timeout` (default `30m`), or immediately after `ssh-add -D` or `gpg-connect-agent reloadagent /bye`.
-- **`ephemeral`**: Opens and closes a PC/SC session for each operation. Use this mode when both PIV and OpenPGP applets are active, or when you share the card with other tools. Each session resets card PIN state, so enable PIN caching (see below) to avoid repeated prompts.
-- **`auto` (default)**: Probes the card at startup. It selects `persistent` when one applet has usable keys, and `ephemeral` when both PIV and OpenPGP have usable keys.
+- **`exclusive`**: Keeps one PC/SC session open across requests so the smart card stays unlocked. This mode supports one active applet at a time — for example, SSH, GPG, and `age` sharing a single exclusive PIV session, or SSH and GPG together on OpenPGP — without cross-applet `SELECT`. While open, other PC/SC tools like `ykman` cannot access the card. `smithd` releases the session after `--idle-timeout` (default `30m`), or immediately after `ssh-add -D` or `gpg-connect-agent reloadagent /bye`.
+- **`shared`**: Opens and closes a PC/SC session for each operation. Use this mode when both PIV and OpenPGP applets are active, or when you share the card with other tools. Each session resets card PIN state, so enable PIN caching (see below) to avoid repeated prompts.
+- **`auto` (default)**: Probes the card at startup. It selects `exclusive` when one applet has usable keys, and `shared` when both PIV and OpenPGP have usable keys.
 
 ## PIN Caching
 
@@ -14,8 +14,8 @@ PIN caching stores your smart card PIN between operations so you do not have to 
 
 | Mode | Storage | Trade-offs | Best use case |
 | --- | --- | --- | --- |
-| `none` (default) | Card state only | Prompts on every operation in `ephemeral` mode | Single-applet `persistent` mode, or maximum security |
-| `memory` | Encrypted in process RAM (AES-256-GCM) | Cleared on exit, idle, or `ssh-add -D` | `ephemeral` mode, multi-applet |
+| `none` (default) | Card state only | Prompts on every operation in `shared` mode | Single-applet `exclusive` mode, or maximum security |
+| `memory` | Encrypted in process RAM (AES-256-GCM) | Cleared on exit, idle, or `ssh-add -D` | `shared` mode, multi-applet |
 | `pinentry` | Instructs `pinentry` [to allow external caches](https://gorbe.io/posts/gnupg/pinentry/documentation/#passphrase-caching) | Persists on disk and is accessible to desktop session processes | Desktop environments with GNOME Keyring, KWallet, or Keychain |
 
 ### Notes

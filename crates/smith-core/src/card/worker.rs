@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 
 pub(super) type WorkerReply<T, E = crate::Error> = oneshot::Sender<Result<T, E>>;
 
-/// A typed request dispatched to a [`PersistentWorker`].
+/// A typed request dispatched to an [`ExclusiveWorker`].
 ///
 /// Each request variant embeds its own `oneshot::Sender<Result<R, E>>` so callers
 /// receive strongly typed responses without a wrapper response enum or unreachable
@@ -27,13 +27,13 @@ pub(super) enum TransactionExit {
 
 type WorkerSender<Req> = mpsc::Sender<WorkerMessage<Req>>;
 
-/// Handle to a lazily spawned per-reader worker thread that owns a persistent
+/// Handle to a lazily spawned per-reader worker thread that owns an exclusive
 /// smart-card session/transaction across requests.
-pub(super) struct PersistentWorker<Req> {
+pub(super) struct ExclusiveWorker<Req> {
     sender: Arc<Mutex<Option<WorkerSender<Req>>>>,
 }
 
-impl<Req> Clone for PersistentWorker<Req> {
+impl<Req> Clone for ExclusiveWorker<Req> {
     fn clone(&self) -> Self {
         Self {
             sender: Arc::clone(&self.sender),
@@ -41,13 +41,13 @@ impl<Req> Clone for PersistentWorker<Req> {
     }
 }
 
-impl<Req> Default for PersistentWorker<Req> {
+impl<Req> Default for ExclusiveWorker<Req> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<Req> PersistentWorker<Req> {
+impl<Req> ExclusiveWorker<Req> {
     pub(super) fn new() -> Self {
         Self {
             sender: Arc::new(Mutex::new(None)),
@@ -113,7 +113,7 @@ impl<Req> PersistentWorker<Req> {
 }
 
 /// Sends `result` on `reply` and returns `true` when `result` is a fatal error
-/// that requires tearing down the active persistent session.
+/// that requires tearing down the active exclusive session.
 pub(super) fn reply_and_check_fatal<R, E>(
     reply: oneshot::Sender<Result<R, E>>,
     result: Result<R, E>,
@@ -143,7 +143,7 @@ pub(super) fn serve_in_transaction<Req>(
             },
         };
         if handle(req) {
-            tracing::debug!("dropping persistent {label} session after transport error");
+            tracing::debug!("dropping exclusive {label} session after transport error");
             return TransactionExit::TransportError;
         }
     }
@@ -168,7 +168,7 @@ pub(super) fn run_worker<Req, E>(
                 let mut pending = Some(request);
                 match open_and_serve(&mut pending, rx) {
                     Ok(TransactionExit::Disconnect(disconnect_reply)) => {
-                        tracing::debug!("disconnected persistent {label} session");
+                        tracing::debug!("disconnected exclusive {label} session");
                         let _ = disconnect_reply.send(());
                     }
                     Ok(TransactionExit::Closed | TransactionExit::TransportError) => {}
@@ -193,7 +193,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        PersistentWorker, WorkerRequest, reply_and_check_fatal, run_worker, serve_in_transaction,
+        ExclusiveWorker, WorkerRequest, reply_and_check_fatal, run_worker, serve_in_transaction,
     };
 
     #[derive(Debug, PartialEq, Eq)]
@@ -264,7 +264,7 @@ mod tests {
     }
 
     async fn call_mock<R>(
-        worker: &PersistentWorker<MockReq>,
+        worker: &ExclusiveWorker<MockReq>,
         counters: &Arc<MockCounters>,
         build_req: impl FnOnce(oneshot::Sender<Result<R, MockErr>>) -> MockReq,
     ) -> Result<R, MockErr> {
@@ -319,9 +319,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_worker_lazily_opens_and_reuses_transaction_reading_status_once() {
+    async fn exclusive_worker_lazily_opens_and_reuses_transaction_reading_status_once() {
         let counters = MockCounters::new();
-        let worker = PersistentWorker::new();
+        let worker = ExclusiveWorker::new();
 
         assert_eq!(counters.opens.load(Ordering::SeqCst), 0);
         assert_eq!(counters.status_reads.load(Ordering::SeqCst), 0);
@@ -344,9 +344,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_worker_keeps_session_on_non_transport_error() {
+    async fn exclusive_worker_keeps_session_on_non_transport_error() {
         let counters = MockCounters::new();
-        let worker = PersistentWorker::new();
+        let worker = ExclusiveWorker::new();
 
         assert_eq!(
             call_mock(&worker, &counters, |reply| MockReq::Ping { reply }).await,
@@ -364,9 +364,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_worker_drops_and_reopens_session_on_transport_error() {
+    async fn exclusive_worker_drops_and_reopens_session_on_transport_error() {
         let counters = MockCounters::new();
-        let worker = PersistentWorker::new();
+        let worker = ExclusiveWorker::new();
 
         assert_eq!(
             call_mock(&worker, &counters, |reply| MockReq::Ping { reply }).await,
@@ -386,9 +386,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_worker_disconnect_drops_session_synchronously_and_reopens_next() {
+    async fn exclusive_worker_disconnect_drops_session_synchronously_and_reopens_next() {
         let counters = MockCounters::new();
-        let worker = PersistentWorker::new();
+        let worker = ExclusiveWorker::new();
 
         assert_eq!(
             call_mock(&worker, &counters, |reply| MockReq::Ping { reply }).await,
@@ -412,9 +412,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_worker_clone_shares_active_transaction() {
+    async fn exclusive_worker_clone_shares_active_transaction() {
         let counters = MockCounters::new();
-        let worker_a = PersistentWorker::new();
+        let worker_a = ExclusiveWorker::new();
         let worker_b = worker_a.clone();
 
         assert_eq!(
@@ -436,9 +436,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_worker_propagates_open_failure_and_retries_next_request() {
+    async fn exclusive_worker_propagates_open_failure_and_retries_next_request() {
         let counters = MockCounters::new();
-        let worker = PersistentWorker::new();
+        let worker = ExclusiveWorker::new();
         counters.fail_next_open.store(true, Ordering::SeqCst);
 
         assert_eq!(

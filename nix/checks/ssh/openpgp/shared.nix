@@ -18,7 +18,7 @@ in
 
     home-manager.users.testuser.services.smith-agent = {
       enable = true;
-      connection = "ephemeral";
+      connection = "shared";
     };
 
     services.sftcrd.config = {
@@ -44,13 +44,13 @@ in
     # Confirm the card is released between operations and accessible to other PC/SC clients
     keyroostctl("openpgp info")
 
-    # Second Auth SSH authentication must prompt again because connection=ephemeral releases the card
+    # Second Auth SSH authentication must prompt again because connection=shared releases the card
     pinentry.set_responses("123456")
     ssh_output = ssh_auth("${authPubFile}")
     assert ssh_output == "ok", f"Expected 'ok', got {ssh_output!r}"
 
     pinentry_log = pinentry.read_log()
     assert "SETDESC Please unlock OpenPGP card 05397FB1" in pinentry_log, f"Missing SETDESC in pinentry log:\n{pinentry_log}"
-    assert pinentry_log.count("GETPIN") == 2, f"Expected 2 GETPIN calls in ephemeral mode, got:\n{pinentry_log}"
+    assert pinentry_log.count("GETPIN") == 2, f"Expected 2 GETPIN calls in shared mode, got:\n{pinentry_log}"
   '';
 }

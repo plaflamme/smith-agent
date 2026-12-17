@@ -227,7 +227,7 @@ impl CardDriver for OpenPgpDriver {
         is_openpgp_skippable_error(err)
     }
 
-    fn run_ephemeral(&self, reader: &str, req: Self::Request) {
+    fn run_shared(&self, reader: &str, req: Self::Request) {
         match self.opener.open(reader) {
             Ok((mut session, status)) => {
                 let _ = execute_openpgp_request(
@@ -241,7 +241,7 @@ impl CardDriver for OpenPgpDriver {
         }
     }
 
-    fn run_persistent_transaction(
+    fn run_exclusive_transaction(
         &self,
         reader: &str,
         pending: &mut Option<Self::Request>,
@@ -301,7 +301,7 @@ impl OpenPgpCard {
         self.executor.disconnect().await;
     }
 
-    fn list_keys_ephemeral_on_reader(
+    fn list_keys_shared_on_reader(
         reader: &str,
         filter: &CardFilter,
         slots: &[KeyCrt],
@@ -315,19 +315,19 @@ impl OpenPgpCard {
         list_keys_in_session(&mut session, &status_view, slots)
     }
 
-    /// List `OpenPGP` keys across matching readers using ephemeral PC/SC sessions.
+    /// List `OpenPGP` keys across matching readers using shared per-operation PC/SC sessions.
     ///
     /// # Errors
     ///
     /// Returns an error if listing PC/SC readers fails.
-    pub fn list_keys_ephemeral(
+    pub fn list_keys_shared(
         filter: &CardFilter,
         slots: &[KeyCrt],
     ) -> Result<Vec<OpenPgpKeyInfo>, crate::Error> {
         let readers = SystemReaderDiscovery.matching_readers(filter.reader_filter.as_deref())?;
         let mut all_keys = Vec::new();
         for reader in readers {
-            match Self::list_keys_ephemeral_on_reader(&reader, filter, slots) {
+            match Self::list_keys_shared_on_reader(&reader, filter, slots) {
                 Ok(keys) => all_keys.extend(keys),
                 Err(err) if is_openpgp_skippable_error(&err) => {
                     tracing::debug!(
@@ -382,7 +382,7 @@ impl OpenPgpCard {
     ///
     /// Returns an error if listing PC/SC readers fails.
     pub fn probe_keys(filter: &CardFilter, slots: &[KeyCrt]) -> Result<bool, crate::Error> {
-        Self::list_keys_ephemeral(filter, slots).map(|keys| !keys.is_empty())
+        Self::list_keys_shared(filter, slots).map(|keys| !keys.is_empty())
     }
 
     /// Read status metadata from the first matching `OpenPGP` card.
@@ -804,7 +804,7 @@ mod tests {
         let card = super::OpenPgpCard::with_opener(
             super::CardFilter::new(Some("yubikey".to_owned()), None),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            crate::ConnectionMode::Ephemeral,
+            crate::ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::OpenPgpSessionOpener>,
         );
 
@@ -837,7 +837,7 @@ mod tests {
         let card = super::OpenPgpCard::with_opener(
             super::CardFilter::default(),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            crate::ConnectionMode::Ephemeral,
+            crate::ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::OpenPgpSessionOpener>,
         );
 
@@ -900,7 +900,7 @@ mod tests {
         let card = super::OpenPgpCard::with_opener(
             super::CardFilter::default(),
             Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
-            crate::ConnectionMode::Ephemeral,
+            crate::ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::OpenPgpSessionOpener>,
         );
 
@@ -920,7 +920,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_multi_card_reuses_per_reader_sessions_and_disconnect_clears_all() {
+    async fn exclusive_multi_card_reuses_per_reader_sessions_and_disconnect_clears_all() {
         let opener = Arc::new(MockOpenPgpOpener::new(vec![
             (
                 "Yubico YubiKey CCID 00 00".to_owned(),
@@ -935,7 +935,7 @@ mod tests {
         let card = super::OpenPgpCard::with_opener(
             super::CardFilter::default(),
             Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456")))),
-            crate::ConnectionMode::Persistent,
+            crate::ConnectionMode::Exclusive,
             Arc::clone(&opener) as Arc<dyn super::OpenPgpSessionOpener>,
         );
 
@@ -944,7 +944,7 @@ mod tests {
         assert_eq!(opener.open_count("Yubico YubiKey CCID 00 00"), 1);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 01 00"), 1);
 
-        // Signing on both cards reuses their already-open persistent sessions.
+        // Signing on both cards reuses their already-open exclusive sessions.
         let sig_a = card
             .sign_raw(KeyCrt::Auth, serial(0x1001), b"msg-a")
             .await
@@ -958,12 +958,12 @@ mod tests {
         assert_eq!(opener.open_count("Yubico YubiKey CCID 00 00"), 1);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 01 00"), 1);
 
-        // Disconnect tears down both persistent sessions and clears the serial map.
+        // Disconnect tears down both exclusive sessions and clears the serial map.
         card.disconnect().await;
         assert_eq!(card.executor.serial_map().get(serial(0x1001)), None);
         assert_eq!(card.executor.serial_map().get(serial(0x2002)), None);
 
-        // Next list_keys opens fresh persistent sessions on both readers.
+        // Next list_keys opens fresh exclusive sessions on both readers.
         let _ = card.list_keys(&[KeyCrt::Auth]).await.unwrap();
         assert_eq!(opener.open_count("Yubico YubiKey CCID 00 00"), 2);
         assert_eq!(opener.open_count("Yubico YubiKey CCID 01 00"), 2);
@@ -982,7 +982,7 @@ mod tests {
         let card = super::OpenPgpCard::with_opener(
             super::CardFilter::new(None, Some(serial(0x2002))),
             Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
-            crate::ConnectionMode::Ephemeral,
+            crate::ConnectionMode::Shared,
             Arc::clone(&opener) as Arc<dyn super::OpenPgpSessionOpener>,
         );
 
