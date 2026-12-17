@@ -1,5 +1,4 @@
-use std::fmt::Write as _;
-
+use smith_agent_age_ipc::ipc::{ResolvedRecipient, SlotEntry};
 use smith_core::{
     card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot, Serial},
     secrecy::ExposeSecret,
@@ -9,158 +8,116 @@ use tracing::{debug, warn};
 use crate::{
     error::AgeError,
     piv::{
-        AgePivBackend, ParsedPivCertificate,
+        ALL_PIV_SLOTS, AgePivBackend, ParsedPivCertificate,
         data::{SlotDataStatus, classify_slot_data, p256_spki_binding, slot_data_object_tag},
-        retired_slot_from_byte, retired_slot_to_byte,
+        slot_from_byte, slot_to_byte,
     },
-    stub::{StubBinding, stub_from_piv},
     tag::TaggedRecipient,
 };
 
-/// Parse optional `serial=<u32>` and `slot=<hex>` tokens from an `identity` query line.
+/// Validate `Request::ListSlots` filter parameters.
 ///
-/// Accepts both `82` and `0x82` (case-insensitive) for `slot`, validating that it
-/// maps to a PIV retired slot (`0x82..=0x95`).
+/// Rejects `serial == Some(0)`, an empty `slots` list, and any unknown PIV slot
+/// byte outside `{0x82..=0x95, 0x9a, 0x9c, 0x9d, 0x9e}`.
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::InvalidStub`] if an argument is malformed, duplicated,
-/// out of range, or refers to a non-retired slot.
-pub fn parse_identity_query(args: &str) -> Result<(Option<Serial>, Option<Slot>), AgeError> {
-    let mut serial: Option<Serial> = None;
-    let mut slot: Option<Slot> = None;
-
-    for token in args.split_whitespace() {
-        if let Some(raw_serial) = token.strip_prefix("serial=") {
-            if serial.is_some() {
-                return Err(AgeError::InvalidStub("duplicate serial parameter".into()));
-            }
-            let value: u32 = raw_serial.parse().map_err(|_| {
-                AgeError::InvalidStub(format!("invalid serial '{raw_serial}': expected u32"))
-            })?;
-            let parsed = Serial::new(u128::from(value))
-                .ok_or_else(|| AgeError::InvalidStub("serial must be non-zero".into()))?;
-            serial = Some(parsed);
-        } else if let Some(raw_slot) = token.strip_prefix("slot=") {
-            if slot.is_some() {
-                return Err(AgeError::InvalidStub("duplicate slot parameter".into()));
-            }
-            let hex = raw_slot
-                .strip_prefix("0x")
-                .or_else(|| raw_slot.strip_prefix("0X"))
-                .unwrap_or(raw_slot);
-            let byte = u8::from_str_radix(hex, 16).map_err(|_| {
-                AgeError::InvalidStub(format!("invalid slot '{raw_slot}': expected hex byte"))
-            })?;
-            let parsed = retired_slot_from_byte(byte).ok_or_else(|| {
-                AgeError::InvalidStub(format!(
-                    "slot 0x{byte:02x} is not a PIV retired slot (0x82..=0x95)"
-                ))
-            })?;
-            slot = Some(parsed);
-        } else {
-            return Err(AgeError::InvalidStub(format!(
-                "unknown identity query parameter '{token}'"
-            )));
+/// Returns [`AgeError::InvalidRequest`] if `serial` or `slots` is invalid.
+pub(crate) fn validate_list_slots_request(
+    serial: Option<u32>,
+    slots: Option<&[u8]>,
+) -> Result<(Option<Serial>, Option<Vec<Slot>>), AgeError> {
+    let target_serial = match serial {
+        None => None,
+        Some(0) => {
+            return Err(AgeError::InvalidRequest(
+                "card serial filter must be non-zero".into(),
+            ));
         }
-    }
+        Some(value) => Serial::new(u128::from(value)),
+    };
 
-    Ok((serial, slot))
+    let target_slots = match slots {
+        None => None,
+        Some([]) => {
+            return Err(AgeError::InvalidRequest(
+                "slots filter must not be empty".into(),
+            ));
+        }
+        Some(bytes) => {
+            let mut parsed = Vec::with_capacity(bytes.len());
+            for &byte in bytes {
+                let slot = slot_from_byte(byte).ok_or_else(|| {
+                    AgeError::InvalidRequest(format!("unknown PIV slot byte 0x{byte:02x}"))
+                })?;
+                if !parsed.contains(&slot) {
+                    parsed.push(slot);
+                }
+            }
+            Some(parsed)
+        }
+    };
+
+    Ok((target_serial, target_slots))
 }
 
-/// List `age1tag1...` and `age1tagpq1...` recipients for P-256 and hybrid
-/// ML-KEM-768+P-256 certificates found in PIV retired slots.
+/// Inspect matching PIV slots across connected smart cards and return structured
+/// [`SlotEntry`] items for [`smith_agent_age_ipc::ipc::Request::ListSlots`].
 ///
-/// Non-P-256 certificates and unparseable certificates are skipped. For hybrid
-/// slots, inspects `0x5fa100 | slot` and emits a `# Warning:` comment if the
+/// Non-P-256 and unparseable certificates are skipped. For hybrid slots, inspects
+/// `0x5fa100 | slot` and populates [`SlotEntry::warning`] if the
 /// `c2sp.org/piv-hybrid` seed is missing or unusable.
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::Card`] if scanning smart cards fails.
-pub async fn list_recipients(
+/// Returns [`AgeError::InvalidRequest`] if `serial` or `slots` is invalid,
+/// [`AgeError::UserCancelled`] if a card operation was cancelled, or
+/// [`AgeError::Card`] if scanning smart cards fails.
+pub(crate) async fn list_slots(
     backend: &dyn AgePivBackend,
-    include_all: bool,
-) -> Result<String, AgeError> {
-    let certs = backend.list_certificates().await?;
-    let mut out = String::new();
+    serial: Option<u32>,
+    slots: Option<&[u8]>,
+) -> Result<Vec<SlotEntry>, AgeError> {
+    let (target_serial, target_slots) = validate_list_slots_request(serial, slots)?;
 
-    for cert in certs {
-        if !include_all && retired_slot_to_byte(cert.slot).is_none() {
-            continue;
+    let certs = if let (Some(s), Some([single_slot])) = (target_serial, target_slots.as_deref()) {
+        match backend.read_certificate(s, *single_slot).await? {
+            CardOperationOutcome::Completed(cert) => vec![cert],
+            CardOperationOutcome::NotFound => Vec::new(),
+            CardOperationOutcome::UserCancelled => return Err(AgeError::UserCancelled),
         }
-        let parsed = match ParsedPivCertificate::try_from(&cert.cert) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                debug!(
-                    serial = %cert.serial,
-                    slot = ?cert.slot,
-                    error = %err,
-                    "skipping PIV slot: certificate is not parsable as P-256"
-                );
-                continue;
-            }
-        };
-        let recipient = recipient_for_cert(&parsed);
-        write_cert_metadata(&mut out, &cert, &parsed);
-        if parsed.mlkem768_ek.is_some()
-            && let Some(warning) = hybrid_piv_data_warning(backend, &cert, &parsed).await
-        {
-            let _ = writeln!(out, "# Warning: {warning}");
-        }
-        let _ = writeln!(out, "{recipient}");
-    }
-
-    Ok(out)
-}
-
-/// Export `AGE-PLUGIN-SMITH-AGENT-1...` identity file text for matching P-256
-/// and hybrid ML-KEM-768+P-256 certificates in PIV retired slots (`0x82..=0x95`).
-///
-/// # Errors
-///
-/// Returns [`AgeError::InvalidStub`] if `slot` is not a retired slot,
-/// [`AgeError::Card`] if card communication fails, or [`AgeError::NotFound`] if
-/// a targeted `(serial, slot)` query finds no matching certificate.
-pub async fn export_identities(
-    backend: &dyn AgePivBackend,
-    serial: Option<Serial>,
-    slot: Option<Slot>,
-) -> Result<String, AgeError> {
-    if let Some(target_slot) = slot
-        && retired_slot_to_byte(target_slot).is_none()
-    {
-        return Err(AgeError::InvalidStub(format!(
-            "slot {target_slot:?} is not a PIV retired slot (0x82..=0x95)"
-        )));
-    }
-
-    let certs = match (serial, slot) {
-        (Some(target_serial), Some(target_slot)) => {
-            match backend.read_certificate(target_serial, target_slot).await? {
-                CardOperationOutcome::Completed(cert) => vec![cert],
-                CardOperationOutcome::NotFound => return Err(AgeError::NotFound),
-                CardOperationOutcome::UserCancelled => return Err(AgeError::UserCancelled),
-            }
-        }
-        _ => backend.list_certificates().await?,
+    } else {
+        let scan_slots = target_slots.as_deref().unwrap_or(ALL_PIV_SLOTS);
+        backend.list_certificates(scan_slots).await?
     };
 
-    let mut out = String::new();
+    let mut entries = Vec::new();
     for cert in certs {
-        if let Some(target_serial) = serial
-            && cert.serial != target_serial
+        if let Some(expected_serial) = target_serial
+            && cert.serial != expected_serial
         {
             continue;
         }
-        if let Some(target_slot) = slot
-            && cert.slot != target_slot
+        if let Some(ref allowed_slots) = target_slots
+            && !allowed_slots.contains(&cert.slot)
         {
             continue;
         }
-        if retired_slot_to_byte(cert.slot).is_none() {
+        let Ok(serial_u32) = u32::try_from(cert.serial.get()) else {
+            debug!(
+                serial = %cert.serial,
+                slot = ?cert.slot,
+                "skipping PIV slot: serial exceeds 32-bit range"
+            );
+            continue;
+        };
+        if serial_u32 == 0 {
             continue;
         }
+        let Some(slot_byte) = slot_to_byte(cert.slot) else {
+            continue;
+        };
+
         let parsed = match ParsedPivCertificate::try_from(&cert.cert) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -173,23 +130,27 @@ pub async fn export_identities(
                 continue;
             }
         };
+
         let recipient = recipient_for_cert(&parsed);
-        let stub = stub_from_piv(
-            cert.serial,
-            cert.slot,
-            StubBinding::for_recipient(&recipient),
-        )?;
-        write_cert_metadata(&mut out, &cert, &parsed);
-        if parsed.mlkem768_ek.is_some()
-            && let Some(warning) = hybrid_piv_data_warning(backend, &cert, &parsed).await
-        {
-            let _ = writeln!(out, "# Warning: {warning}");
-        }
-        let _ = writeln!(out, "# Recipient: {recipient}");
-        let _ = writeln!(out, "{stub}");
+        let warning = if parsed.mlkem768_ek.is_some() {
+            hybrid_piv_data_warning(backend, &cert, &parsed).await
+        } else {
+            None
+        };
+
+        entries.push(SlotEntry {
+            serial: serial_u32,
+            slot: slot_byte,
+            recipient: ResolvedRecipient::from(&recipient),
+            subject: parsed.subject,
+            common_name: parsed.common_name,
+            pin_policy: cert.pin_policy.map(|p| format!("{p:?}")),
+            touch_policy: cert.touch_policy.map(|t| format!("{t:?}")),
+            warning,
+        });
     }
 
-    Ok(out)
+    Ok(entries)
 }
 
 fn recipient_for_cert(parsed: &ParsedPivCertificate) -> TaggedRecipient {
@@ -251,60 +212,47 @@ async fn hybrid_piv_data_warning(
     Some(warning)
 }
 
-fn write_cert_metadata(out: &mut String, cert: &PivCertificateInfo, parsed: &ParsedPivCertificate) {
-    if let Some(slot_byte) = retired_slot_to_byte(cert.slot) {
-        let _ = writeln!(out, "# Serial: {}, Slot: 0x{slot_byte:02x}", cert.serial);
-    } else {
-        let _ = writeln!(out, "# Serial: {}, Slot: {:?}", cert.serial, cert.slot);
-    }
-    if let Some(subject) = &parsed.subject {
-        let _ = writeln!(out, "# Subject: {subject}");
-    } else if let Some(cn) = &parsed.common_name {
-        let _ = writeln!(out, "# Common Name: {cn}");
-    }
-    match (cert.pin_policy, cert.touch_policy) {
-        (Some(pin), Some(touch)) => {
-            let _ = writeln!(out, "# PIN policy: {pin:?}, Touch policy: {touch:?}");
-        }
-        (Some(pin), None) => {
-            let _ = writeln!(out, "# PIN policy: {pin:?}");
-        }
-        (None, Some(touch)) => {
-            let _ = writeln!(out, "# Touch policy: {touch:?}");
-        }
-        (None, None) => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parse_identity_query_accepts_empty_and_filters() {
-        assert_eq!(parse_identity_query("").unwrap(), (None, None));
-        assert_eq!(parse_identity_query("   ").unwrap(), (None, None));
+    fn validate_list_slots_accepts_valid_filters() {
+        assert_eq!(
+            validate_list_slots_request(None, None).unwrap(),
+            (None, None)
+        );
 
-        let (serial, slot) = parse_identity_query("serial=12345678 slot=0x82").unwrap();
+        let (serial, slots) =
+            validate_list_slots_request(Some(12_345_678), Some(&[0x82, 0x95, 0x9a, 0x82])).unwrap();
         assert_eq!(serial, Serial::new(12_345_678));
-        assert_eq!(slot, Some(Slot::Retired(1)));
-
-        let (serial, slot) = parse_identity_query("slot=95 serial=42").unwrap();
-        assert_eq!(serial, Serial::new(42));
-        assert_eq!(slot, Some(Slot::Retired(20)));
-
-        let (_, slot) = parse_identity_query("slot=0X8A").unwrap();
-        assert_eq!(slot, Some(Slot::Retired(9)));
+        assert_eq!(
+            slots,
+            Some(vec![
+                Slot::Retired(1),
+                Slot::Retired(20),
+                Slot::Authentication
+            ])
+        );
     }
 
     #[test]
-    fn parse_identity_query_rejects_invalid_inputs() {
-        assert!(parse_identity_query("serial=0").is_err());
-        assert!(parse_identity_query("slot=9a").is_err());
-        assert!(parse_identity_query("slot=0x81").is_err());
-        assert!(parse_identity_query("slot=0x96").is_err());
-        assert!(parse_identity_query("unknown=1").is_err());
-        assert!(parse_identity_query("serial=1 serial=2").is_err());
-        assert!(parse_identity_query("slot=82 slot=83").is_err());
+    fn validate_list_slots_rejects_invalid_inputs() {
+        assert!(matches!(
+            validate_list_slots_request(Some(0), None),
+            Err(AgeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_list_slots_request(None, Some(&[])),
+            Err(AgeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_list_slots_request(None, Some(&[0x81])),
+            Err(AgeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_list_slots_request(None, Some(&[0x96])),
+            Err(AgeError::InvalidRequest(_))
+        ));
     }
 }

@@ -112,8 +112,13 @@ dependencies = [
 name = "age-plugin-smith-agent"
 version = "0.1.0"
 dependencies = [
+ "age-core",
+ "age-plugin",
  "clap",
- "zeroize",
+ "hpke",
+ "p256 0.14.0",
+ "rand 0.10.4",
+ "smith-agent-age-ipc",
 ]
 
 [[package]]
@@ -2845,8 +2850,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "age-core",
- "age-plugin",
- "base64 0.23.1",
  "hpke",
  "ml-kem",
  "p256 0.14.0",
@@ -2858,6 +2861,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "x509-cert",
  "zeroize",
@@ -3256,6 +3260,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "libc",
  "pin-project-lite",

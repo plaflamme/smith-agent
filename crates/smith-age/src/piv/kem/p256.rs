@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use age_core::format::FileKey;
 use hpke::{
     HpkeError, Serializable,
     kdf::{HkdfSha256, Kdf as KdfTrait},
@@ -8,19 +9,25 @@ use hpke::{
 use rand::CryptoRng;
 use smith_core::card::CardOperationOutcome;
 
-use crate::error::AgeError;
+use crate::{
+    error::AgeError,
+    piv::AgePivBackend,
+    stub::{Stub, stub_serial, stub_slot},
+    tag::p256::{Recipient, RecipientLine},
+};
 
-use super::PivKemPrivateKey;
+use super::PrecomputedKemKey;
 
 /// RFC 9180 §4.1 KEM suite ID for `DHKEM(P-256, HKDF-SHA256)` (`"KEM" || I2OSP(0x0010, 2)`).
 const P256_KEM_SUITE_ID: &[u8; 5] = b"KEM\x00\x10";
 
-/// Decapsulation-only `DHKEM(P-256, HKDF-SHA256)` implementation backed by [`PivKemPrivateKey`].
-pub(crate) struct PivDhP256HkdfSha256<'a>(PhantomData<&'a ()>);
+/// Decapsulation-only `DHKEM(P-256, HKDF-SHA256)` adapter fed by a precomputed
+/// PIV ECDH shared secret (`dh`).
+struct PrecomputedDhP256HkdfSha256<'a>(PhantomData<&'a ()>);
 
-impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
+impl<'a> KemTrait for PrecomputedDhP256HkdfSha256<'a> {
     type PublicKey = <DhP256HkdfSha256 as KemTrait>::PublicKey;
-    type PrivateKey = PivKemPrivateKey<'a, DhP256HkdfSha256>;
+    type PrivateKey = PrecomputedKemKey<'a, DhP256HkdfSha256>;
     type EncappedKey = <DhP256HkdfSha256 as KemTrait>::EncappedKey;
     type NSecret = <DhP256HkdfSha256 as KemTrait>::NSecret;
     const KEM_ID: u16 = <DhP256HkdfSha256 as KemTrait>::KEM_ID;
@@ -40,42 +47,24 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
     ) -> Result<SharedSecret<Self>, HpkeError> {
         assert!(
             pk_sender_id.is_none(),
-            "PivDhP256HkdfSha256 only supports OpModeR::Base without sender authentication"
+            "PrecomputedDhP256HkdfSha256 only supports OpModeR::Base without sender authentication"
         );
-
-        let enc_bytes = encapped_key.to_bytes();
-        let dh =
-            match sk_recip
-                .backend
-                .key_agree(sk_recip.serial, sk_recip.slot, enc_bytes.as_slice())
-            {
-                Ok(CardOperationOutcome::Completed(dh)) => dh,
-                Ok(CardOperationOutcome::UserCancelled) => {
-                    return Err(sk_recip.record_err(AgeError::UserCancelled));
-                }
-                Ok(CardOperationOutcome::NotFound) => {
-                    return Err(sk_recip.record_err(AgeError::NotFound));
-                }
-                Err(err) => return Err(sk_recip.record_err(AgeError::Card(err))),
-            };
 
         // RFC 9180 §4.1 DHKEM(P-256, HKDF-SHA256):
         // kem_context = concat(enc, pkRm)
         // shared_secret = ExtractAndExpand(dh, kem_context)
+        let enc_bytes = encapped_key.to_bytes();
         let pk_rm_bytes = sk_recip.pk_recip.to_bytes();
         let kem_context = [enc_bytes.as_slice(), pk_rm_bytes.as_slice()].concat();
 
         let mut shared_secret = SharedSecret::<Self>::default();
-        if let Err(err) = HkdfSha256::extract_and_expand(
-            &*dh,
+        HkdfSha256::extract_and_expand(
+            sk_recip.secret.as_slice(),
             P256_KEM_SUITE_ID,
             &kem_context,
             &mut shared_secret.0,
-        ) {
-            return Err(sk_recip.record_err(AgeError::Crypto(format!(
-                "DHKEM extract_and_expand failed: {err}"
-            ))));
-        }
+        )
+        .map_err(|_| HpkeError::DecapError)?;
 
         Ok(shared_secret)
     }
@@ -89,6 +78,36 @@ impl<'a> KemTrait for PivDhP256HkdfSha256<'a> {
     }
 }
 
+/// Asynchronously perform PIV P-256 ECDH key agreement and unwrap a `p256tagv2`
+/// stanza into an age [`FileKey`].
+///
+/// Verifies the 4-byte stanza tag against `recipient` before performing any
+/// smart-card I/O.
+pub(crate) async fn unwrap_p256_stanza(
+    backend: &dyn AgePivBackend,
+    stub: &Stub,
+    recipient: &Recipient,
+    line: &RecipientLine,
+) -> Result<FileKey, AgeError> {
+    if !line.matches_pk_sha256(&recipient.pk_sha256()) {
+        return Err(AgeError::TagMismatch);
+    }
+
+    let enc_bytes = line.enc().to_bytes();
+    let dh = match backend
+        .key_agree(stub_serial(stub), stub_slot(stub), enc_bytes.as_slice())
+        .await?
+    {
+        CardOperationOutcome::Completed(dh) => dh,
+        CardOperationOutcome::UserCancelled => return Err(AgeError::UserCancelled),
+        CardOperationOutcome::NotFound => return Err(AgeError::NotFound),
+    };
+
+    let precomputed = PrecomputedKemKey::new(recipient.hpke_public_key(), dh);
+    line.unwrap_file_key::<PrecomputedDhP256HkdfSha256<'_>>(recipient, &precomputed)
+        .map_err(AgeError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -98,11 +117,9 @@ mod tests {
 
     use age_core::{
         format::{FILE_KEY_BYTES, FileKey},
-        primitives::{hpke_open, hpke_seal},
         secrecy::ExposeSecret,
     };
-    use hpke::Deserializable;
-    use p256::{SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
+    use p256::{SecretKey, ecdh::diffie_hellman};
     use rand::RngExt;
     use smith_core::{
         BoxFuture,
@@ -113,8 +130,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        piv::{AgePivBackend, HybridKeyAgreeOutput, SyncAgePivBackend},
-        stub::{Stub, StubBinding, stub_from_piv},
+        piv::HybridKeyAgreeOutput,
+        stub::{StubBinding, stub_from_piv},
     };
 
     #[derive(Clone, Copy)]
@@ -141,9 +158,10 @@ mod tests {
     }
 
     impl AgePivBackend for MockPivBackend {
-        fn list_certificates(
-            &self,
-        ) -> BoxFuture<'_, Result<Vec<PivCertificateInfo>, smith_core::Error>> {
+        fn list_certificates<'a>(
+            &'a self,
+            _slots: &'a [Slot],
+        ) -> BoxFuture<'a, Result<Vec<PivCertificateInfo>, smith_core::Error>> {
             Box::pin(async { Ok(Vec::new()) })
         }
 
@@ -203,65 +221,48 @@ mod tests {
         }
     }
 
-    fn test_stub() -> Stub {
-        stub_from_piv(
-            Serial::new(0x1122_3344).unwrap(),
-            Slot::Retired(1),
-            StubBinding::Tag([0xAA; 32]),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn piv_kem_round_trip_and_error_propagation() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+    #[tokio::test]
+    async fn piv_p256_unwrap_round_trip_and_error_propagation() {
         let mut raw = [0u8; 32];
         raw[31] = 21;
         let sk = SecretKey::from_slice(&raw).unwrap();
-        let pk_recip = <DhP256HkdfSha256 as KemTrait>::PublicKey::from_bytes(
-            sk.public_key().to_sec1_point(false).as_bytes(),
+        let recipient = Recipient::from_public_key(sk.public_key());
+        let stub = stub_from_piv(
+            Serial::new(0x1122_3344).unwrap(),
+            Slot::Retired(1),
+            StubBinding::Tag(recipient.pk_sha256()),
         )
         .unwrap();
 
         let mut rng = rand::rng();
         let file_key = FileKey::init_with_mut(|fk| rng.fill(fk));
-        let info = b"age-encryption.org/p256tagv2";
-        let (enc, ct) =
-            hpke_seal::<DhP256HkdfSha256, _>(&pk_recip, info, file_key.expose_secret(), &mut rng);
-
-        let stub = test_stub();
+        let line = recipient.wrap_file_key(&file_key, &mut rng);
 
         // Successful decapsulation
         let ok_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::Ok));
-        let ok_sync = SyncAgePivBackend::new(Arc::clone(&ok_backend) as _, rt.handle().clone());
-        let piv_sk = PivKemPrivateKey::new(&ok_sync, &stub, &pk_recip, ());
-        let pt = hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &piv_sk, info, &ct).expect("open");
-        assert_eq!(pt.expose_secret().len(), FILE_KEY_BYTES);
-        assert_eq!(pt.expose_secret(), file_key.expose_secret());
-        assert!(piv_sk.take_error().is_none());
+        let unwrapped = unwrap_p256_stanza(&*ok_backend, &stub, &recipient, &line)
+            .await
+            .expect("unwrap");
+        assert_eq!(unwrapped.expose_secret().len(), FILE_KEY_BYTES);
+        assert_eq!(unwrapped.expose_secret(), file_key.expose_secret());
         assert_eq!(ok_backend.calls.load(Ordering::SeqCst), 1);
 
-        // UserCancelled propagates via take_error()
+        // UserCancelled propagates directly
         let cancel_backend = Arc::new(MockPivBackend::new(sk.clone(), MockOutcome::UserCancelled));
-        let cancel_sync =
-            SyncAgePivBackend::new(Arc::clone(&cancel_backend) as _, rt.handle().clone());
-        let cancel_sk = PivKemPrivateKey::new(&cancel_sync, &stub, &pk_recip, ());
-        assert!(hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &cancel_sk, info, &ct).is_err());
-        assert!(matches!(
-            cancel_sk.take_error(),
-            Some(AgeError::UserCancelled)
-        ));
+        let err = unwrap_p256_stanza(&*cancel_backend, &stub, &recipient, &line)
+            .await
+            .err()
+            .expect("must fail");
+        assert!(matches!(err, AgeError::UserCancelled));
         assert_eq!(cancel_backend.calls.load(Ordering::SeqCst), 1);
 
-        // NotFound propagates via take_error()
+        // NotFound propagates directly
         let missing_backend = Arc::new(MockPivBackend::new(sk, MockOutcome::NotFound));
-        let missing_sync =
-            SyncAgePivBackend::new(Arc::clone(&missing_backend) as _, rt.handle().clone());
-        let missing_sk = PivKemPrivateKey::new(&missing_sync, &stub, &pk_recip, ());
-        assert!(hpke_open::<PivDhP256HkdfSha256<'_>>(&enc, &missing_sk, info, &ct).is_err());
-        assert!(matches!(missing_sk.take_error(), Some(AgeError::NotFound)));
+        let err = unwrap_p256_stanza(&*missing_backend, &stub, &recipient, &line)
+            .await
+            .err()
+            .expect("must fail");
+        assert!(matches!(err, AgeError::NotFound));
         assert_eq!(missing_backend.calls.load(Ordering::SeqCst), 1);
     }
 }
