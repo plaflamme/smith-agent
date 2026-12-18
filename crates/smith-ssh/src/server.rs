@@ -121,9 +121,9 @@ impl ssh_agent_lib::agent::Session for SshAgent {
             return Err(AgentError::Failure);
         }
 
-        let rsa_sig_hash = if request.flags & 0x02 != 0 {
+        let rsa_sig_hash = if request.flags & ssh_agent_lib::proto::RSA_SHA2_256 != 0 {
             Some(HashAlg::Sha256)
-        } else if request.flags & 0x04 != 0 {
+        } else if request.flags & ssh_agent_lib::proto::RSA_SHA2_512 != 0 {
             Some(HashAlg::Sha512)
         } else {
             None
