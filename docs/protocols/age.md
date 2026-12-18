@@ -7,6 +7,8 @@ Supported C2SP tagged schemes on PIV retired slots (`82` to `95`):
 - **Classical (`p256tagv2`)**: `age1tag1...` recipients.
 - **Post-quantum hybrid (`mlkem768p256tagv2`)**: `age1tagpq1...` recipients. When every recipient in an encryption operation is post-quantum, the plugin emits the `postquantum` extension label; mixing post-quantum and classical recipients in the same encryption is rejected.
 
+For smart-card operations, `smithd` implements the C2SP [`piv-data`](https://c2sp.org/piv-data) and [`piv-hybrid`](https://c2sp.org/piv-hybrid) specifications to read and unseal existing slot data and hybrid ML-KEM-768 keys from the card (it does not provision or write keys to the card).
+
 Exported smart-card identities use `AGE-PLUGIN-SMITH-AGENT-1...` stubs bound to a card serial, PIV slot, and recipient tag.
 
 ## Architecture & Offline Encryption
@@ -59,5 +61,5 @@ PIN prompts use the `pinentry` binary and PIN cache configured in `smithd`. Beca
 
 Other PIV-backed `age` plugins exist; although similar to `age-plugin-smith-agent`, they offer different architectures and tradeoffs:
 
-- **[`age-plugin-yubikey`](https://github.com/str4d/age-plugin-yubikey)**: Agent-less — talks directly to the smart card over PC/SC without a background daemon, and includes built-in YubiKey slot setup. Uses the `piv-p256` (`age1yubikey1...`) format, which is not wire-compatible with `p256tagv2` / `mlkem768p256tagv2`.
+- **[`age-plugin-yubikey`](https://github.com/str4d/age-plugin-yubikey)**: Agent-less — talks directly to the smart card over PC/SC without a background daemon, and includes built-in YubiKey slot setup.
 - **[`age-plugin-piv-agent`](https://github.com/smlx/piv-agent)**: Daemon-backed through `piv-agent`, sharing a PIV card across SSH and `age` with different design tradeoffs than `smithd`.
