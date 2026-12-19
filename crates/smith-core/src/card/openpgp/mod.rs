@@ -22,11 +22,12 @@ use crate::{
 };
 
 use ops::{
-    OpenPgpSlotSession, decrypt_ecdh_in_session, decrypt_rsa_in_session, list_keys_in_session,
-    sign_raw_in_session,
+    OpenPgpOps, OpenPgpSlotSession, decrypt_ecdh_in_session, decrypt_rsa_in_session,
+    list_keys_in_session, sign_raw_in_session,
 };
 use session::{
-    OpenPgpSessionOpener, OpenPgpStatusView, SystemOpenPgpOpener, resolve_openpgp_serial,
+    BoxedOpenPgpSession, OpenPgpSessionOpener, OpenPgpStatusView, SystemOpenPgpOpener,
+    resolve_openpgp_serial,
 };
 
 #[derive(Clone, Debug)]
@@ -208,6 +209,81 @@ fn is_openpgp_skippable_error(err: &crate::Error) -> bool {
         )
 }
 
+struct ReconnectableOpenPgpSession<'a> {
+    session: Option<BoxedOpenPgpSession>,
+    reader: &'a str,
+    opener: &'a dyn OpenPgpSessionOpener,
+}
+
+impl<'a> ReconnectableOpenPgpSession<'a> {
+    fn new(
+        session: BoxedOpenPgpSession,
+        reader: &'a str,
+        opener: &'a dyn OpenPgpSessionOpener,
+    ) -> Self {
+        Self {
+            session: Some(session),
+            reader,
+            opener,
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.session.is_none()
+    }
+
+    fn session_mut(&mut self) -> &mut dyn OpenPgpSlotSession {
+        self.session
+            .as_deref_mut()
+            .expect("OpenPGP session is active while executing requests")
+    }
+}
+
+impl OpenPgpOps for ReconnectableOpenPgpSession<'_> {
+    fn verify_pin(&mut self, pw_ref: u8, pin: &[u8]) -> Result<(), TransportError> {
+        self.session_mut().verify_pin(pw_ref, pin)
+    }
+
+    fn sign(&mut self, digest_info: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.session_mut().sign(digest_info)
+    }
+
+    fn internal_authenticate(&mut self, auth_input: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.session_mut().internal_authenticate(auth_input)
+    }
+
+    fn decrypt(&mut self, cryptogram: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.session_mut().decrypt(cryptogram)
+    }
+
+    fn decrypt_ecdh(&mut self, ephemeral_point: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.session_mut().decrypt_ecdh(ephemeral_point)
+    }
+
+    fn reconnect(&mut self, expected_serial: Serial) -> Result<bool, crate::Error> {
+        // Drop the old PC/SC handle before opening a fresh session.
+        self.session = None;
+        let (new_session, new_status) = self.opener.open(self.reader)?;
+        if new_status.full_serial != expected_serial {
+            tracing::debug!(
+                reader = %self.reader,
+                %expected_serial,
+                actual_serial = %new_status.full_serial,
+                "OpenPGP card serial changed during reconnect; refusing to retry PIN"
+            );
+            return Ok(false);
+        }
+        self.session = Some(new_session);
+        Ok(true)
+    }
+}
+
+impl OpenPgpSlotSession for ReconnectableOpenPgpSession<'_> {
+    fn read_public_key(&mut self, crt: KeyCrt) -> Result<PublicKey, TransportError> {
+        self.session_mut().read_public_key(crt)
+    }
+}
+
 struct OpenPgpDriver {
     pin_provider: Arc<dyn PinProvider>,
     opener: Arc<dyn OpenPgpSessionOpener>,
@@ -229,13 +305,11 @@ impl CardDriver for OpenPgpDriver {
 
     fn run_shared(&self, reader: &str, req: Self::Request) {
         match self.opener.open(reader) {
-            Ok((mut session, status)) => {
-                let _ = execute_openpgp_request(
-                    session.as_mut(),
-                    &status,
-                    self.pin_provider.as_ref(),
-                    req,
-                );
+            Ok((session, status)) => {
+                let mut session =
+                    ReconnectableOpenPgpSession::new(session, reader, self.opener.as_ref());
+                let _ =
+                    execute_openpgp_request(&mut session, &status, self.pin_provider.as_ref(), req);
             }
             Err(err) => req.fail(err),
         }
@@ -247,7 +321,8 @@ impl CardDriver for OpenPgpDriver {
         pending: &mut Option<Self::Request>,
         rx: &mpsc::Receiver<WorkerMessage<Self::Request>>,
     ) -> Result<TransactionExit, crate::Error> {
-        let (mut session, status) = self.opener.open(reader)?;
+        let (session, status) = self.opener.open(reader)?;
+        let mut session = ReconnectableOpenPgpSession::new(session, reader, self.opener.as_ref());
         let first_req = pending
             .take()
             .expect("pending request present when entering transaction");
@@ -255,7 +330,9 @@ impl CardDriver for OpenPgpDriver {
             first_req,
             rx,
             |req| {
-                execute_openpgp_request(session.as_mut(), &status, self.pin_provider.as_ref(), req)
+                let fatal =
+                    execute_openpgp_request(&mut session, &status, self.pin_provider.as_ref(), req);
+                fatal || session.is_disconnected()
             },
             Self::LABEL,
         ))
@@ -547,6 +624,7 @@ mod tests {
         sign_calls: Vec<(String, Serial)>,
         decrypt_calls: Vec<(String, Serial)>,
         verify_calls: Vec<(String, Serial)>,
+        reset_next_verify: bool,
     }
 
     struct MockOpenPgpOpener {
@@ -562,8 +640,13 @@ mod tests {
                     sign_calls: Vec::new(),
                     decrypt_calls: Vec::new(),
                     verify_calls: Vec::new(),
+                    reset_next_verify: false,
                 })),
             }
+        }
+
+        fn set_reset_next_verify(&self) {
+            self.state.lock().unwrap().reset_next_verify = true;
         }
 
         fn set_readers(&self, readers: Vec<(String, MockOpenPgpReaderEntry)>) {
@@ -603,11 +686,15 @@ mod tests {
 
     impl OpenPgpOps for MockOpenOpenPgpSession {
         fn verify_pin(&mut self, pw_ref: u8, pin: &[u8]) -> Result<(), TransportError> {
-            self.state
-                .lock()
-                .unwrap()
+            let mut state = self.state.lock().unwrap();
+            state
                 .verify_calls
                 .push((self.reader.clone(), self.entry.serial));
+            if state.reset_next_verify {
+                state.reset_next_verify = false;
+                return Err(TransportError::Pcsc(pcsc::Error::ResetCard));
+            }
+            drop(state);
             if let Some(expected) = self.entry.expected_pin
                 && pin != expected.as_bytes()
             {
@@ -1038,5 +1125,44 @@ mod tests {
         assert_eq!(missing, CardOperationOutcome::NotFound);
         assert_eq!(pin_provider.pinentry().prompts(), prompts_before);
         assert_eq!(opener.verify_calls().len(), verifies_before);
+    }
+
+    #[tokio::test]
+    async fn shared_mode_reconnects_on_card_reset_during_pinentry_without_reprompting() {
+        let reader = "Yubico YubiKey OTP+FIDO+CCID 00 00";
+        let opener = Arc::new(MockOpenPgpOpener::new(vec![(
+            reader.to_owned(),
+            MockOpenPgpReaderEntry {
+                serial: serial(0x1001),
+                pubkey_byte: 0x11,
+                sig_byte: 0xAB,
+                dec_byte: 0xCD,
+                expected_pin: Some("123456"),
+                no_openpgp_applet: false,
+            },
+        )]));
+        opener.set_reset_next_verify();
+
+        let pin_provider = Arc::new(DirectPinProvider::new(MockPinentry::new(Some("123456"))));
+        let card = super::OpenPgpCard::with_opener(
+            super::CardFilter::default(),
+            Arc::clone(&pin_provider) as Arc<dyn crate::pinentry::PinProvider>,
+            crate::ConnectionMode::Shared,
+            Arc::clone(&opener) as Arc<dyn super::OpenPgpSessionOpener>,
+        );
+
+        let outcome = card
+            .sign_raw(KeyCrt::Sign, serial(0x1001), b"digest")
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, CardOperationOutcome::Completed(vec![0xAB; 64]));
+        assert_eq!(pin_provider.pinentry().prompts(), 1);
+        assert_eq!(opener.open_count(reader), 2);
+        assert_eq!(opener.verify_calls().len(), 2);
+        assert_eq!(
+            opener.sign_calls(),
+            vec![(reader.to_owned(), serial(0x1001))]
+        );
     }
 }

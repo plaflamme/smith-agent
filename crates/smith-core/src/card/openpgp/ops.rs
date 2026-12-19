@@ -18,6 +18,15 @@ pub(super) trait OpenPgpOps {
     fn internal_authenticate(&mut self, auth_input: &[u8]) -> Result<Vec<u8>, TransportError>;
     fn decrypt(&mut self, cryptogram: &[u8]) -> Result<Vec<u8>, TransportError>;
     fn decrypt_ecdh(&mut self, ephemeral_point: &[u8]) -> Result<Vec<u8>, TransportError>;
+
+    /// Re-open the underlying PC/SC session and re-select the `OpenPGP` applet.
+    ///
+    /// Returns `Ok(true)` if the reconnected card still has `expected_serial`,
+    /// or `Ok(false)` if reconnection is unsupported or a different card is now
+    /// present (so callers must not send a PIN intended for `expected_serial`).
+    fn reconnect(&mut self, _expected_serial: Serial) -> Result<bool, crate::Error> {
+        Ok(false)
+    }
 }
 
 pub(super) trait OpenPgpSlotSession: OpenPgpOps {
@@ -140,12 +149,52 @@ fn is_openpgp_wrong_pin(err: &TransportError) -> bool {
     )
 }
 
+fn is_openpgp_session_reset_error(err: &TransportError) -> bool {
+    matches!(
+        err,
+        TransportError::Pcsc(_)
+            | TransportError::Apdu {
+                sw1: 0x6A,
+                sw2: 0x86 | 0x88,
+                ..
+            }
+            | TransportError::Apdu {
+                sw1: 0x6D | 0x6E,
+                ..
+            }
+    )
+}
+
 fn classify_openpgp_verify(
     res: Result<(), TransportError>,
 ) -> Result<PinVerifyResult, crate::Error> {
     match res {
         Ok(()) => Ok(PinVerifyResult::Accepted),
         Err(err) if is_openpgp_wrong_pin(&err) => Ok(PinVerifyResult::Rejected(err.into())),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn verify_pin_with_reconnect<S: OpenPgpOps + ?Sized>(
+    ops: &mut S,
+    pw_ref: u8,
+    serial: Serial,
+    pin: &[u8],
+) -> Result<PinVerifyResult, crate::Error> {
+    match ops.verify_pin(pw_ref, pin) {
+        Ok(()) => Ok(PinVerifyResult::Accepted),
+        Err(err) if is_openpgp_wrong_pin(&err) => Ok(PinVerifyResult::Rejected(err.into())),
+        Err(err) if is_openpgp_session_reset_error(&err) => {
+            tracing::debug!(
+                %serial,
+                "OpenPGP verify_pin hit reset/deselected session; reconnecting: {err}"
+            );
+            if ops.reconnect(serial)? {
+                classify_openpgp_verify(ops.verify_pin(pw_ref, pin))
+            } else {
+                Err(err.into())
+            }
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -166,7 +215,7 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
                 allow_cache: false,
                 context: prompt,
             },
-            &mut |pin| classify_openpgp_verify(ops.verify_pin(pw_ref, pin)),
+            &mut |pin| verify_pin_with_reconnect(ops, pw_ref, serial, pin),
         )? {
             return Ok(None);
         }
@@ -186,7 +235,7 @@ fn execute_with_pin<S: OpenPgpOps + ?Sized>(
                     allow_cache: true,
                     context: prompt,
                 },
-                &mut |pin| classify_openpgp_verify(ops.verify_pin(pw_ref, pin)),
+                &mut |pin| verify_pin_with_reconnect(ops, pw_ref, serial, pin),
             )? {
                 return Ok(None);
             }
@@ -1107,6 +1156,118 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(!calls[0].allow_external_cache);
         assert!(calls[1].allow_external_cache);
+    }
+
+    struct ReconnectingMockOps {
+        first_verify_err: Option<TransportError>,
+        reconnect_result: bool,
+        reconnect_calls: usize,
+        verify_calls: usize,
+        verified: bool,
+    }
+
+    impl OpenPgpOps for ReconnectingMockOps {
+        fn verify_pin(&mut self, _pw_ref: u8, _pin: &[u8]) -> Result<(), TransportError> {
+            self.verify_calls += 1;
+            if let Some(err) = self.first_verify_err.take() {
+                return Err(err);
+            }
+            self.verified = true;
+            Ok(())
+        }
+
+        fn sign(&mut self, _digest_info: &[u8]) -> Result<Vec<u8>, TransportError> {
+            if !self.verified {
+                return Err(TransportError::Apdu {
+                    label: "PSO:CDS",
+                    sw1: 0x69,
+                    sw2: 0x82,
+                });
+            }
+            Ok(vec![0x77; 64])
+        }
+
+        fn internal_authenticate(&mut self, _auth_input: &[u8]) -> Result<Vec<u8>, TransportError> {
+            unreachable!()
+        }
+
+        fn decrypt(&mut self, _cryptogram: &[u8]) -> Result<Vec<u8>, TransportError> {
+            unreachable!()
+        }
+
+        fn decrypt_ecdh(&mut self, _ephemeral_point: &[u8]) -> Result<Vec<u8>, TransportError> {
+            unreachable!()
+        }
+
+        fn reconnect(&mut self, _expected_serial: super::Serial) -> Result<bool, crate::Error> {
+            self.reconnect_calls += 1;
+            Ok(self.reconnect_result)
+        }
+    }
+
+    #[test]
+    fn sign_reconnects_once_on_reset_or_deselected_session_during_verify_pin() {
+        for err in [
+            TransportError::Pcsc(pcsc::Error::ResetCard),
+            TransportError::Apdu {
+                label: "VERIFY",
+                sw1: 0x6A,
+                sw2: 0x86,
+            },
+        ] {
+            let provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+            let mut ops = ReconnectingMockOps {
+                first_verify_err: Some(err),
+                reconnect_result: true,
+                reconnect_calls: 0,
+                verify_calls: 0,
+                verified: false,
+            };
+
+            let outcome = sign_raw_in_session(
+                &mut ops,
+                KeyCrt::Sign,
+                serial(77),
+                serial(77),
+                false,
+                b"digest",
+                &provider,
+            )
+            .unwrap();
+
+            assert_eq!(outcome, CardOperationOutcome::Completed(vec![0x77; 64]));
+            assert_eq!(ops.reconnect_calls, 1);
+            assert_eq!(ops.verify_calls, 2);
+            assert_eq!(provider.pinentry().prompts(), 1);
+        }
+    }
+
+    #[test]
+    fn sign_does_not_retry_pin_when_reconnect_sees_different_card() {
+        let provider = DirectPinProvider::new(MockPinentry::new(Some("123456")));
+        let mut ops = ReconnectingMockOps {
+            first_verify_err: Some(TransportError::Pcsc(pcsc::Error::ResetCard)),
+            reconnect_result: false,
+            reconnect_calls: 0,
+            verify_calls: 0,
+            verified: false,
+        };
+
+        let err = sign_raw_in_session(
+            &mut ops,
+            KeyCrt::Sign,
+            serial(77),
+            serial(77),
+            false,
+            b"digest",
+            &provider,
+        )
+        .unwrap_err();
+
+        assert!(err.is_transport_error());
+        assert_eq!(ops.reconnect_calls, 1);
+        assert_eq!(ops.verify_calls, 1);
+        assert_eq!(provider.pinentry().prompts(), 1);
     }
 
     // Ed25519 OpenPGP algorithm attributes: alg_id 0x16 + Ed25519 OID (9 bytes).
