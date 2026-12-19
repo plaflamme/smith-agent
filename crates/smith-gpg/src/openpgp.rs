@@ -130,11 +130,11 @@ const fn slot_idstr(slot: KeyCrt) -> &'static str {
     }
 }
 
-fn parse_openpgp_keyref(keyref: &str) -> Option<KeyCrt> {
+pub(crate) fn parse_openpgp_keyref(keyref: &str) -> Option<KeyCrt> {
     match keyref.to_ascii_uppercase().as_str() {
-        "OPENPGP.1" => Some(KeyCrt::Sign),
-        "OPENPGP.2" => Some(KeyCrt::Decrypt),
-        "OPENPGP.3" => Some(KeyCrt::Auth),
+        "OPENPGP.1" | "$SIGNKEYID" => Some(KeyCrt::Sign),
+        "OPENPGP.2" | "$ENCRKEYID" => Some(KeyCrt::Decrypt),
+        "OPENPGP.3" | "$AUTHKEYID" => Some(KeyCrt::Auth),
         _ => None,
     }
 }
@@ -382,5 +382,25 @@ pub(crate) const fn libgcrypt_curve_name(curve: Curve) -> &'static str {
         Curve::BrainpoolP256r1 => "brainpoolP256r1",
         Curve::BrainpoolP384r1 => "brainpoolP384r1",
         Curve::BrainpoolP512r1 => "brainpoolP512r1",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use keyroost_openpgp::KeyCrt;
+
+    use super::parse_openpgp_keyref;
+
+    #[test]
+    fn parse_openpgp_keyref_accepts_openpgp_and_symbolic_refs() {
+        assert_eq!(parse_openpgp_keyref("OPENPGP.1"), Some(KeyCrt::Sign));
+        assert_eq!(parse_openpgp_keyref("openpgp.2"), Some(KeyCrt::Decrypt));
+        assert_eq!(parse_openpgp_keyref("OpenPGP.3"), Some(KeyCrt::Auth));
+        assert_eq!(parse_openpgp_keyref("$SIGNKEYID"), Some(KeyCrt::Sign));
+        assert_eq!(parse_openpgp_keyref("$encrkeyid"), Some(KeyCrt::Decrypt));
+        assert_eq!(parse_openpgp_keyref("$AUTHKEYID"), Some(KeyCrt::Auth));
+        assert_eq!(parse_openpgp_keyref("PIV.9C"), None);
+        assert_eq!(parse_openpgp_keyref("OPENPGP.4"), None);
+        assert_eq!(parse_openpgp_keyref(""), None);
     }
 }

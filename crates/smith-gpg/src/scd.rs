@@ -236,10 +236,13 @@ async fn handle_readkey<W: AsyncWrite + Unpin>(
     ctx: &ServerContext,
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
+    let mut no_data = false;
     let mut keyref: Option<&str> = None;
     for token in args.split_whitespace() {
         if token == "--advanced" {
             // Canonical S-expression output is always returned.
+        } else if token == "--no-data" || token == "--info-only" {
+            no_data = true;
         } else if token.starts_with("--") {
             // Ignore unknown flags gracefully.
         } else if keyref.is_none() {
@@ -258,11 +261,13 @@ async fn handle_readkey<W: AsyncWrite + Unpin>(
         return send_err(writer, GPG_ERR_INV_DATA, "Missing keyref for SCD READKEY").await;
     };
 
-    trace!(keyref = %keyref, "handling SCD READKEY");
+    trace!(keyref = %keyref, no_data, "handling SCD READKEY");
 
     match read_public_key_by_ref(ctx, keyref).await {
         Ok(encoded) => {
-            send_data_bytes(writer, &encoded).await?;
+            if !no_data {
+                send_data_bytes(writer, &encoded).await?;
+            }
             write_line(writer, "OK").await
         }
         Err(err) => {
@@ -905,6 +910,23 @@ mod tests {
                 ]),
             ])
         );
+
+        // Symbolic keyrefs resolve to the matching OpenPGP slots.
+        let (_, sign_data, term) = client.command("READKEY --card $SIGNKEYID").await;
+        assert_eq!(term, "OK");
+        let (_, sign_ref_data, term) = client.command("SCD READKEY OPENPGP.1").await;
+        assert_eq!(term, "OK");
+        assert_eq!(sign_data, sign_ref_data);
+
+        let (_, encr_data, term) = client.command("READKEY --card $ENCRKEYID").await;
+        assert_eq!(term, "OK");
+        let (_, encr_ref_data, term) = client.command("SCD READKEY OPENPGP.2").await;
+        assert_eq!(term, "OK");
+        assert_eq!(encr_data, encr_ref_data);
+
+        let (_, auth_data, term) = client.command("SCD READKEY $AUTHKEYID").await;
+        assert_eq!(term, "OK");
+        assert_eq!(auth_data, data);
 
         // Invalid keyref
         let (_, _, term) = client.command("SCD READKEY OPENPGP.9").await;

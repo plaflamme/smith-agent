@@ -1584,6 +1584,18 @@ async fn readkey_serves_public_key_by_keygrip_and_keyref() {
     assert_eq!(term, "OK");
     assert_eq!(ref_data, data);
 
+    // Symbolic card keyref $SIGNKEYID resolves to the signature slot.
+    let (_, sym_data, term) = client.command("READKEY --card $SIGNKEYID").await;
+    assert_eq!(term, "OK");
+    assert_eq!(sym_data, data);
+
+    // --no-data suppresses D-lines (as sent by gpg 2.4+ for READKEY --card --no-data -- $SIGNKEYID).
+    let (_, no_data, term) = client
+        .command("READKEY --card --no-data -- $SIGNKEYID")
+        .await;
+    assert_eq!(term, "OK");
+    assert_eq!(no_data, b"");
+
     // Unknown keygrip returns GPG_ERR_NO_SECKEY.
     let missing_kg = "00".repeat(20);
     let (_, _, term) = client.command(&format!("READKEY -- {missing_kg}")).await;

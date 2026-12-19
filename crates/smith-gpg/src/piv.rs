@@ -521,10 +521,17 @@ fn mismatch_err(enc_val: &EncVal, key_alg: KeyAlg) -> GpgOpError {
     GpgOpError::InvalidData("Ciphertext algorithm does not match selected key".to_owned())
 }
 
-/// Parse a PIV key reference (`PIV.<HEX>` or `PIV.<name>`, case-insensitive
-/// prefix) into a [`Slot`], or `None` for references belonging to other
-/// applets (e.g. `OPENPGP.1`) or malformed references.
+/// Parse a PIV key reference (`PIV.<HEX>`, `PIV.<name>`, or `GnuPG` symbolic
+/// `$SIGNKEYID` / `$ENCRKEYID` / `$AUTHKEYID`, case-insensitive) into a
+/// [`Slot`], or `None` for references belonging to other applets (e.g.
+/// `OPENPGP.1`) or malformed references.
 pub(crate) fn parse_piv_keyref(keyref: &str) -> Option<Slot> {
+    match keyref.to_ascii_uppercase().as_str() {
+        "$SIGNKEYID" => return Some(Slot::Signature),
+        "$ENCRKEYID" => return Some(Slot::KeyManagement),
+        "$AUTHKEYID" => return Some(Slot::Authentication),
+        _ => {}
+    }
     let (prefix, rest) = keyref.split_once('.')?;
     if !prefix.eq_ignore_ascii_case("PIV") {
         return None;
@@ -839,6 +846,10 @@ mod tests {
         assert_eq!(parse_piv_keyref("PIV.9c"), Some(Slot::Signature));
         assert_eq!(parse_piv_keyref("piv.9D"), Some(Slot::KeyManagement));
         assert_eq!(parse_piv_keyref("PIV.82"), Some(Slot::Retired(1)));
+        // Symbolic GnuPG card keyrefs.
+        assert_eq!(parse_piv_keyref("$SIGNKEYID"), Some(Slot::Signature));
+        assert_eq!(parse_piv_keyref("$encrkeyid"), Some(Slot::KeyManagement));
+        assert_eq!(parse_piv_keyref("$AUTHKEYID"), Some(Slot::Authentication));
         // Foreign or malformed references belong to other applets.
         assert_eq!(parse_piv_keyref("OPENPGP.1"), None);
         assert_eq!(parse_piv_keyref("PIV.9B"), None);

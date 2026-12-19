@@ -320,13 +320,7 @@ impl GpgApplet for MockCard {
         keyref: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, GpgOpError>> {
         Box::pin(async move {
-            let slot = match keyref.to_ascii_uppercase().as_str() {
-                "OPENPGP.1" => Some(KeyCrt::Sign),
-                "OPENPGP.2" => Some(KeyCrt::Decrypt),
-                "OPENPGP.3" => Some(KeyCrt::Auth),
-                _ => None,
-            };
-            let Some(slot) = slot else {
+            let Some(slot) = crate::openpgp::parse_openpgp_keyref(keyref) else {
                 return Ok(None);
             };
 

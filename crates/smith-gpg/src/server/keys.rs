@@ -219,6 +219,7 @@ pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
     writer: &mut W,
 ) -> Result<(), std::io::Error> {
     let mut card_mode = false;
+    let mut no_data = false;
     let mut end_of_options = false;
     let mut target: Option<&str> = None;
 
@@ -231,6 +232,10 @@ pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
                 }
                 "--card" => {
                     card_mode = true;
+                    continue;
+                }
+                "--no-data" => {
+                    no_data = true;
                     continue;
                 }
                 t if t.starts_with("--") => continue,
@@ -254,7 +259,7 @@ pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
         .await;
     };
 
-    trace!(card_mode, target = %target, "handling READKEY");
+    trace!(card_mode, no_data, target = %target, "handling READKEY");
 
     let result = if card_mode {
         scd::read_public_key_by_ref(ctx, target)
@@ -266,7 +271,9 @@ pub(super) async fn handle_readkey<W: AsyncWrite + Unpin>(
 
     match result {
         Ok(sexp) => {
-            send_data_bytes(writer, &sexp).await?;
+            if !no_data {
+                send_data_bytes(writer, &sexp).await?;
+            }
             write_line(writer, "OK").await
         }
         Err((code, msg)) => send_err(writer, code, &msg).await,
