@@ -50,6 +50,18 @@ impl<K, V> Cache<K, V> {
         entries.clear();
     }
 
+    /// Clear the cache when it is non-empty and no entry satisfies `predicate`.
+    ///
+    /// Returns `true` if cached entries were cleared.
+    pub fn clear_unless(&self, mut predicate: impl FnMut(&K, &V) -> bool) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.is_empty() || entries.iter().any(|(k, v)| predicate(k, v)) {
+            return false;
+        }
+        entries.clear();
+        true
+    }
+
     #[cfg(test)]
     fn all(&self) -> Vec<(K, V)>
     where
@@ -104,6 +116,19 @@ mod tests {
         cache.clear();
         assert_eq!(cache.all(), Vec::new());
         assert_eq!(cache.get(&3), None);
+    }
+
+    #[test]
+    fn clear_unless_clears_only_when_non_empty_and_no_entry_matches() {
+        let cache = Cache::new();
+        assert!(!cache.clear_unless(|_, _: &String| false));
+
+        cache.replace([(1, "card-a".to_owned()), (2, "card-a".to_owned())]);
+        assert!(!cache.clear_unless(|_, v| v == "card-a"));
+        assert_eq!(cache.get(&1), Some("card-a".to_owned()));
+
+        assert!(cache.clear_unless(|_, v| v == "card-b"));
+        assert_eq!(cache.all(), Vec::new());
     }
 
     #[test]

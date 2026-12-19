@@ -1624,3 +1624,74 @@ async fn readkey_serves_public_key_by_keygrip_and_keyref() {
     client.command("BYE").await;
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn scd_serialno_invalidates_stale_keyinfo_cache_when_card_swapped_with_same_key() {
+    let (mut key_a, kg) = ed25519_key_info(KeyCrt::Sign, 0x1111_2222);
+    key_a.aid = vec![
+        0xD2, 0x76, 0x00, 0x01, 0x24, 0x01, 0x03, 0x04, 0x00, 0x06, 0x11, 0x11, 0x22, 0x22, 0x00,
+        0x00,
+    ];
+
+    let mut key_b = key_a.clone();
+    key_b.serial = Some(0x3333_4444);
+    key_b.full_serial = Serial::new(0x3333_4444).unwrap();
+    key_b.aid = vec![
+        0xD2, 0x76, 0x00, 0x01, 0x24, 0x01, 0x03, 0x04, 0x00, 0x06, 0x33, 0x33, 0x44, 0x44, 0x00,
+        0x00,
+    ];
+
+    let card = MockCard::new(vec![key_a]);
+    let (mut client, handle) =
+        spawn_server(card.clone(), None, None, DEFAULT_AGENT_VERSION.to_owned()).await;
+
+    // Prime the key cache with card A.
+    let (status, _, term) = client.command(&format!("KEYINFO {kg}")).await;
+    assert_eq!(term, "OK");
+    assert_eq!(status.len(), 1);
+    assert!(
+        status[0].contains("111122220000"),
+        "expected card A AID in KEYINFO, got: {}",
+        status[0]
+    );
+    assert_eq!(card.list_calls(), 1);
+
+    // Swap in card B carrying the exact same private key (same keygrip, different AID/serial).
+    card.set_keys(vec![key_b]);
+
+    // SCD SERIALNO observes card B and invalidates the stale key cache.
+    let (status, _, term) = client.command("SCD SERIALNO").await;
+    assert_eq!(term, "OK");
+    assert!(
+        status.iter().any(|l| l.contains("333344440000")),
+        "expected card B AID in SCD SERIALNO, got: {status:?}"
+    );
+
+    // Subsequent KEYINFO refreshes from card B instead of serving card A's stale card_id.
+    let (status, _, term) = client.command(&format!("KEYINFO {kg}")).await;
+    assert_eq!(term, "OK");
+    assert_eq!(status.len(), 1);
+    assert!(
+        status[0].contains("333344440000"),
+        "expected card B AID in KEYINFO after swap, got: {}",
+        status[0]
+    );
+    assert_eq!(card.list_calls(), 2);
+
+    // PKSIGN immediately targets card B without a stale-serial retry.
+    card.push_sign(Ok(CardOperationOutcome::Completed(vec![0x55; 64])));
+    let (_, _, term) = client.command(&format!("SIGKEY {kg}")).await;
+    assert_eq!(term, "OK");
+    let (_, _, term) = client
+        .command(&format!("SETHASH 8 {}", "AA".repeat(32)))
+        .await;
+    assert_eq!(term, "OK");
+    let (_, _, term) = client.command("PKSIGN").await;
+    assert_eq!(term, "OK");
+    let calls = card.sign_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].expected_serial, Serial::new(0x3333_4444).unwrap());
+
+    client.command("BYE").await;
+    handle.await.unwrap();
+}

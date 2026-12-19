@@ -330,7 +330,25 @@ impl<A: GpgApplet> GpgBackend for CachedGpgBackend<A> {
     }
 
     fn openpgp_status(&self) -> BoxFuture<'_, Result<Option<OpenPgpCardStatus>, Error>> {
-        Box::pin(self.applet.openpgp_status())
+        Box::pin(async move {
+            let status = self.applet.openpgp_status().await?;
+            if let Some(status) = status.as_ref()
+                && !status.aid.is_empty()
+            {
+                let live_card_id = crate::openpgp::encode_hex_upper(&status.aid);
+                if self
+                    .cache
+                    .clear_unless(|_, (info, _)| info.card_id == live_card_id)
+                {
+                    tracing::debug!(
+                        backend = self.applet.name(),
+                        card_id = %live_card_id,
+                        "cleared stale GPG key cache after observing a different OpenPGP card"
+                    );
+                }
+            }
+            Ok(status)
+        })
     }
 
     fn read_public_key_sexp<'a>(

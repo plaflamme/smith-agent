@@ -111,7 +111,7 @@ fn openpgp_key_info(keygrip: Keygrip, aid: &[u8], slot: KeyCrt) -> GpgKeyInfo {
     }
 }
 
-fn encode_hex_upper(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_upper(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "-".to_owned();
     }
