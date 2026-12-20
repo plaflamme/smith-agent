@@ -1,11 +1,11 @@
-//! Re-exports of [`smith_agent_age_ipc::stub`] with `smith-core` PIV conversion helpers.
+//! Re-exports of [`smith_age_ipc::stub`] with `smith-core` PIV conversion helpers.
 
 #[cfg(test)]
 use std::num::NonZeroU32;
 
 use smith_core::card::{PivSlot as Slot, Serial};
 
-pub(crate) use smith_agent_age_ipc::stub::{Stub, StubBinding};
+pub(crate) use smith_age_ipc::stub::{Stub, StubBinding};
 
 use crate::piv::retired_slot_from_byte;
 #[cfg(test)]

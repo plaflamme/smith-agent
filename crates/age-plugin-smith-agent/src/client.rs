@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use smith_agent_age_ipc::{IpcError, client::Client, ipc::ErrorCode};
+use smith_age_ipc::{IpcError, client::Client, ipc::ErrorCode};
 
 /// Resolve the `smithd` age Unix socket path from `--socket`, `SMITH_AGE_SOCK`,
 /// or the platform runtime directory default.

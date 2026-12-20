@@ -302,7 +302,7 @@ let
           src = ../docs/age-ipc.md;
           build = ''
             mkdir -p "$book_src/generated"
-            ln -s ${../crates/smith-agent-age-ipc/protocol/ipc-v1.cddl} "$book_src/generated/age-ipc-v1.cddl"
+            ln -s ${../crates/smith-age-ipc/protocol/ipc-v1.cddl} "$book_src/generated/age-ipc-v1.cddl"
           '';
         }
         {

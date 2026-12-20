@@ -6,7 +6,7 @@ pub(crate) mod piv;
 pub(crate) mod query;
 mod server;
 pub(crate) mod stub;
-pub(crate) use smith_agent_age_ipc::tag;
+pub(crate) use smith_age_ipc::tag;
 
 pub use error::AgeError;
 pub use piv::AGE_PIV_SLOTS;

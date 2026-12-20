@@ -1,4 +1,4 @@
-use smith_agent_age_ipc::ipc::{ResolvedRecipient, SlotEntry};
+use smith_age_ipc::ipc::{ResolvedRecipient, SlotEntry};
 use smith_core::{
     card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot, Serial},
     secrecy::ExposeSecret,
@@ -62,7 +62,7 @@ pub(crate) fn validate_list_slots_request(
 }
 
 /// Inspect matching PIV slots across connected smart cards and return structured
-/// [`SlotEntry`] items for [`smith_agent_age_ipc::ipc::Request::ListSlots`].
+/// [`SlotEntry`] items for [`smith_age_ipc::ipc::Request::ListSlots`].
 ///
 /// Non-P-256 and unparseable certificates are skipped. For hybrid slots, inspects
 /// `0x5fa100 | slot` and populates [`SlotEntry::warning`] if the

@@ -4,7 +4,7 @@
 
 ## Schema (`ipc-v1.cddl`)
 
-Canonical CDDL schema from `crates/smith-agent-age-ipc/protocol/ipc-v1.cddl`:
+Canonical CDDL schema from `crates/smith-age-ipc/protocol/ipc-v1.cddl`:
 
 ```cddl
 {{#include generated/age-ipc-v1.cddl}}

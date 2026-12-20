@@ -118,7 +118,7 @@ dependencies = [
  "hpke",
  "p256 0.14.0",
  "rand 0.10.5",
- "smith-agent-age-ipc",
+ "smith-age-ipc",
 ]
 
 [[package]]
@@ -2859,7 +2859,7 @@ dependencies = [
  "rand 0.10.5",
  "sha2 0.11.3",
  "sha3",
- "smith-agent-age-ipc",
+ "smith-age-ipc",
  "smith-core",
  "subtle",
  "tempfile",
@@ -2867,6 +2867,27 @@ dependencies = [
  "tokio-util",
  "tracing",
  "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "smith-age-ipc"
+version = "0.1.0"
+dependencies = [
+ "age-core",
+ "base64 0.23.1",
+ "bech32",
+ "cddl",
+ "futures-io",
+ "futures-util",
+ "hkdf 0.13.0",
+ "hpke",
+ "minicbor",
+ "ml-kem",
+ "p256 0.14.0",
+ "rand 0.10.5",
+ "sha2 0.11.3",
+ "subtle",
  "zeroize",
 ]
 
@@ -2888,27 +2909,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "smith-agent-age-ipc"
-version = "0.1.0"
-dependencies = [
- "age-core",
- "base64 0.23.1",
- "bech32",
- "cddl",
- "futures-io",
- "futures-util",
- "hkdf 0.13.0",
- "hpke",
- "minicbor",
- "ml-kem",
- "p256 0.14.0",
- "rand 0.10.5",
- "sha2 0.11.3",
- "subtle",
- "zeroize",
 ]
 
 [[package]]

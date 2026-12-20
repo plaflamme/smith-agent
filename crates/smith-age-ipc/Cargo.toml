@@ -1,5 +1,5 @@
 [package]
-name = "smith-agent-age-ipc"
+name = "smith-age-ipc"
 version.workspace = true
 edition.workspace = true
 description = "Shared C2SP age tagged recipient types and versioned CBOR IPC protocol for smith-agent"
