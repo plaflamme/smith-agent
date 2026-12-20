@@ -13,7 +13,7 @@ age-core = "0.13"
 age-plugin = "0.8"
 clap = { version = "4", features = ["derive"] }
 rand = "0.10"
-smith-agent-age-ipc = { path = "../smith-agent-age-ipc" }
+smith-age-ipc = { path = "../smith-age-ipc" }
 
 [dev-dependencies]
 hpke = { version = "0.15", default-features = false, features = [

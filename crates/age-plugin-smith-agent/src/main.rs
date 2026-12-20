@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use age_plugin::{PluginHandler, run_state_machine};
 use clap::{Args, Parser, ValueEnum};
-use smith_agent_age_ipc::client::Client;
+use smith_age_ipc::client::Client;
 
 use crate::{
     client::connect_unix_socket,

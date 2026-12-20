@@ -6,7 +6,7 @@ use age_plugin::{
     Callbacks,
     recipient::{self, RecipientPluginV1},
 };
-use smith_agent_age_ipc::{
+use smith_age_ipc::{
     IpcError,
     client::Client,
     stub::{PLUGIN_NAME, Stub, StubBinding},
@@ -195,7 +195,7 @@ mod tests {
         kem::{DhP256HkdfSha256, Kem as KemTrait, MlKem768P256},
     };
     use p256::{SecretKey, elliptic_curve::sec1::ToSec1Point};
-    use smith_agent_age_ipc::{
+    use smith_age_ipc::{
         ipc::{ErrorCode, Reply, Request, ResolvedRecipient, StatusItem, StreamItem},
         server::ServerConn,
         tag::{

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
 
-use smith_agent_age_ipc::{
+use smith_age_ipc::{
     client::Client,
     ipc::{ResolvedRecipient, SlotEntry},
     stub::{RETIRED_SLOT_MAX, RETIRED_SLOT_MIN, Stub, StubBinding, is_retired_slot},
@@ -202,7 +202,7 @@ mod tests {
         kem::{Kem as KemTrait, MlKem768P256},
     };
     use p256::SecretKey;
-    use smith_agent_age_ipc::{
+    use smith_age_ipc::{
         ipc::{ErrorCode, Reply, Request, StatusItem, StreamItem},
         server::ServerConn,
     };

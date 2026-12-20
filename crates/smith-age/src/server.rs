@@ -1,7 +1,7 @@
 use std::{collections::HashMap, io, sync::Arc};
 
 use age_core::format::{FileKey, Stanza};
-use smith_agent_age_ipc::{
+use smith_age_ipc::{
     IpcError,
     ipc::{ErrorCode, IpcFileKey, Reply, Request, ResolvedRecipient, StreamItem},
     server::AsyncServerConn,
@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Unix-socket `age` protocol frontend serving the versioned CBOR IPC protocol
-/// (`smith-agent-age-ipc`) asynchronously.
+/// (`smith-age-ipc`) asynchronously.
 #[derive(Clone)]
 pub struct AgeAgent {
     backend: Arc<dyn AgePivBackend>,
@@ -324,7 +324,7 @@ mod tests {
     };
     use ml_kem::{DecapsulationKey768, Seed};
     use p256::{SecretKey, ecdh::diffie_hellman};
-    use smith_agent_age_ipc::{client::Client, ipc::SlotEntry};
+    use smith_age_ipc::{client::Client, ipc::SlotEntry};
     use smith_core::{
         card::{
             CardOperationOutcome, PivCertificateInfo, PivPinPolicy as PinPolicy, PivSlot as Slot,

@@ -6,7 +6,7 @@ use hpke::{
     kem::{Kem as KemTrait, MlKem768P256},
 };
 use p256::SecretKey;
-use smith_agent_age_ipc::tag::TaggedRecipient;
+use smith_age_ipc::tag::TaggedRecipient;
 
 fn run_recipient_v1(
     recipient: &TaggedRecipient,
