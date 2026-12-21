@@ -8,7 +8,7 @@ use std::{fmt, num::NonZeroUsize};
 use smith_core::pinentry::{PromptOrigin, SshForwarding, SshSignKind};
 use ssh_agent_lib::{
     proto::{PublicCredential, extension::SessionBind},
-    ssh_encoding::Decode,
+    ssh_encoding::{Decode, Decoder},
     ssh_key::{HashAlg, public::KeyData},
 };
 
@@ -157,64 +157,59 @@ struct UserauthRequest {
 /// Attempt to parse `data` as an `SSH_MSG_USERAUTH_REQUEST` public-key
 /// signature payload. Returns `None` if `data` is not a well-formed userauth
 /// payload (e.g., an `SSHSIG` payload or arbitrary data).
-fn parse_userauth_request(mut data: &[u8]) -> Option<UserauthRequest> {
-    let session_id = Vec::<u8>::decode(&mut data).ok()?;
+fn parse_userauth_request(data: &[u8]) -> Option<UserauthRequest> {
+    let mut decoder = Decoder::from_bytes(data).ok()?;
+    let session_id = Vec::<u8>::decode(&mut decoder).ok()?;
     if session_id.is_empty() {
         return None;
     }
 
-    let msg_type = u8::decode(&mut data).ok()?;
+    let msg_type = u8::decode(&mut decoder).ok()?;
     if msg_type != SSH_MSG_USERAUTH_REQUEST {
         return None;
     }
 
     // Username (arbitrary bytes; RFC 4252 specifies UTF-8 string).
-    let _username = Vec::<u8>::decode(&mut data).ok()?;
+    let _username = Vec::<u8>::decode(&mut decoder).ok()?;
 
-    let service = Vec::<u8>::decode(&mut data).ok()?;
+    let service = Vec::<u8>::decode(&mut decoder).ok()?;
     if service != SSH_CONNECTION_SERVICE {
         return None;
     }
 
-    let method = Vec::<u8>::decode(&mut data).ok()?;
+    let method = Vec::<u8>::decode(&mut decoder).ok()?;
     let is_hostbound = match method.as_slice() {
         USERAUTH_METHOD_PUBLICKEY => false,
         USERAUTH_METHOD_PUBLICKEY_HOSTBOUND => true,
         _ => return None,
     };
 
-    let has_sig = u8::decode(&mut data).ok()?;
+    let has_sig = u8::decode(&mut decoder).ok()?;
     if has_sig != 1 {
         return None;
     }
 
-    let pkalg = Vec::<u8>::decode(&mut data).ok()?;
+    let pkalg = Vec::<u8>::decode(&mut decoder).ok()?;
     if pkalg.is_empty() {
         return None;
     }
 
-    let cred_blob = Vec::<u8>::decode(&mut data).ok()?;
-    let mut cred_slice = cred_blob.as_slice();
-    let credential = PublicCredential::decode(&mut cred_slice).ok()?;
-    if !cred_slice.is_empty() {
-        return None;
-    }
+    let cred_blob = Vec::<u8>::decode(&mut decoder).ok()?;
+    let mut cred_decoder = Decoder::from_bytes(&cred_blob).ok()?;
+    let credential = PublicCredential::decode(&mut cred_decoder).ok()?;
+    cred_decoder.finish(()).ok()?;
 
     let host_key = if is_hostbound {
-        let host_key_blob = Vec::<u8>::decode(&mut data).ok()?;
-        let mut hk_slice = host_key_blob.as_slice();
-        let hk = KeyData::decode(&mut hk_slice).ok()?;
-        if !hk_slice.is_empty() {
-            return None;
-        }
+        let host_key_blob = Vec::<u8>::decode(&mut decoder).ok()?;
+        let mut hk_decoder = Decoder::from_bytes(&host_key_blob).ok()?;
+        let hk = KeyData::decode(&mut hk_decoder).ok()?;
+        hk_decoder.finish(()).ok()?;
         Some(hk)
     } else {
         None
     };
 
-    if !data.is_empty() {
-        return None;
-    }
+    decoder.finish(()).ok()?;
 
     Some(UserauthRequest {
         session_id,
@@ -225,13 +220,15 @@ fn parse_userauth_request(mut data: &[u8]) -> Option<UserauthRequest> {
 
 /// Decode a `session-bind@openssh.com` extension payload, rejecting trailing
 /// bytes.
-pub(crate) fn decode_session_bind(mut payload: &[u8]) -> Result<SessionBind, SessionBindError> {
-    let bind = SessionBind::decode(&mut payload)
+pub(crate) fn decode_session_bind(payload: &[u8]) -> Result<SessionBind, SessionBindError> {
+    let mut decoder = Decoder::from_bytes(payload)
         .map_err(|e| SessionBindError::InvalidPayload(e.to_string()))?;
-    if !payload.is_empty() {
+    let bind = SessionBind::decode(&mut decoder)
+        .map_err(|e| SessionBindError::InvalidPayload(e.to_string()))?;
+    if decoder.remaining_len() > 0 {
         return Err(SessionBindError::InvalidPayload(format!(
             "{} trailing byte(s)",
-            payload.len()
+            decoder.remaining_len()
         )));
     }
     Ok(bind)
@@ -494,7 +491,7 @@ mod tests {
 
         let secret = p256::SecretKey::from_bytes(&[0x22; 32].into()).unwrap();
         let signing = p256::ecdsa::SigningKey::from(&secret);
-        let public = signing.verifying_key().to_encoded_point(false);
+        let public = signing.verifying_key().to_sec1_point(false);
         let keypair = EcdsaKeypair::NistP256 {
             public,
             private: secret.into(),

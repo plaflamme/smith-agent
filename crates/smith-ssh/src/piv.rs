@@ -188,10 +188,10 @@ fn ssh_public_credentials(
         ));
     }
     let key_data = match public_key {
-        PublicKey::Rsa { modulus, exponent } => KeyData::Rsa(RsaPublicKey {
-            n: Mpint::from_positive_bytes(&modulus)?,
-            e: Mpint::from_positive_bytes(&exponent)?,
-        }),
+        PublicKey::Rsa { modulus, exponent } => KeyData::Rsa(RsaPublicKey::new(
+            Mpint::from_bytes(&exponent)?,
+            Mpint::from_bytes(&modulus)?,
+        )?),
         PublicKey::Ecc { point } => match key_alg {
             KeyAlg::EccP256 => {
                 KeyData::Ecdsa(EcdsaPublicKey::NistP256(EncodedPoint::from_bytes(&point)?))
@@ -312,12 +312,8 @@ mod tests {
         let PublicCredential::Key(KeyData::Rsa(rsa)) = cred else {
             panic!("expected RSA key data");
         };
-        assert_eq!(rsa.n.as_bytes()[0], 0x00);
-        assert_eq!(rsa.n.as_positive_bytes(), Some(modulus.as_slice()));
-        assert_eq!(
-            rsa.e.as_positive_bytes(),
-            Some([0x01, 0x00, 0x01].as_slice())
-        );
+        assert_eq!(rsa.n().as_bytes(), modulus.as_slice());
+        assert_eq!(rsa.e().as_bytes(), [0x01, 0x00, 0x01].as_slice());
     }
 
     #[test]
