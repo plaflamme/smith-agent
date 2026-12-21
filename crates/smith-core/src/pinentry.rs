@@ -1,6 +1,7 @@
 use std::{
     fmt::Display,
     io::{BufRead, ErrorKind, Write},
+    num::NonZeroUsize,
     process::{Command, Stdio},
 };
 
@@ -92,24 +93,104 @@ impl Display for PromptSlot {
     }
 }
 
+/// Classification of the SSH signing payload verified against session bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshSignKind {
+    /// Standard RFC 4252 `publickey` `SSH_MSG_USERAUTH_REQUEST` for SSH login.
+    Userauth,
+    /// OpenSSH `publickey-hostbound-v00@openssh.com` `SSH_MSG_USERAUTH_REQUEST`,
+    /// which binds the target server host key into the signed payload.
+    HostboundUserauth,
+    /// Non-userauth payload (e.g. `SSHSIG` for commit or file signing) or any
+    /// payload that is not a well-formed `SSH_MSG_USERAUTH_REQUEST`.
+    NonUserauth,
+}
+
+/// Forwarding metadata for a bound SSH agent connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SshForwarding {
+    /// Number of verified session bindings (hops) on this connection (always >= 1).
+    pub hops: NonZeroUsize,
+    /// True when the latest binding is itself forwarding (e.g. remote signing
+    /// or a downstream client that did not bind its target host).
+    pub last_hop_forwarding: bool,
+}
+
+/// Remote provenance for a PIN prompt.
+///
+/// Only agent-derived, server-verified metadata belongs here so untrusted
+/// client text cannot be forwarded to `pinentry`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PromptOrigin {
+    #[default]
+    Unspecified,
+    /// Cryptographically verified `session-bind@openssh.com` session provenance.
+    SshSession {
+        /// `<algorithm> <SHA256-fp>` of the most recently bound host key.
+        host_key: String,
+        /// Present when any binding in the connection chain is a forwarding binding.
+        forwarding: Option<SshForwarding>,
+        /// Faithful classification of the signing payload.
+        sign_kind: SshSignKind,
+    },
+}
+
+impl Display for PromptOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unspecified => Ok(()),
+            Self::SshSession {
+                host_key,
+                forwarding: None,
+                sign_kind: SshSignKind::Userauth | SshSignKind::HostboundUserauth,
+            } => write!(f, "SSH login to {host_key}"),
+            Self::SshSession {
+                host_key,
+                forwarding: None,
+                sign_kind: SshSignKind::NonUserauth,
+            } => write!(f, "SSH signing for {host_key}"),
+            Self::SshSession {
+                host_key,
+                forwarding: Some(fwd),
+                sign_kind,
+            } => {
+                let hops = fwd.hops.get();
+                let hop_label = if hops == 1 { "hop" } else { "hops" };
+                match (sign_kind, fwd.last_hop_forwarding) {
+                    (SshSignKind::Userauth | SshSignKind::HostboundUserauth, false) => {
+                        write!(f, "Forwarded SSH login ({hops} {hop_label}) to {host_key}")
+                    }
+                    (SshSignKind::Userauth | SshSignKind::HostboundUserauth, true) => {
+                        write!(f, "Forwarded SSH login ({hops} {hop_label}) via {host_key}")
+                    }
+                    (SshSignKind::NonUserauth, _) => {
+                        write!(f, "Forwarded signing ({hops} {hop_label}) from {host_key}")
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Structured, agent-controlled context for PIN prompts.
 ///
-/// Only typed card/operation metadata is carried here so untrusted client text
-/// cannot be forwarded to `pinentry`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Only typed card/operation metadata and verified provenance are carried here
+/// so untrusted client text cannot be forwarded to `pinentry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptContext {
     pub operation: PromptOperation,
     pub slot: PromptSlot,
+    pub origin: PromptOrigin,
 }
 
 impl PromptContext {
     #[must_use]
-    pub const fn applet(self) -> Applet {
+    pub const fn applet(&self) -> Applet {
         self.slot.applet()
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinPromptOptions<'a> {
     pub allow_external_cache: bool,
     pub error: Option<&'a str>,
@@ -129,7 +210,7 @@ pub trait Pinentry {
     ) -> Result<Option<SecretBox<str>>, crate::Error>;
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PinRequest {
     pub serial: Serial,
     pub allow_cache: bool,
@@ -221,12 +302,13 @@ impl<P: Pinentry + Send + Sync> PinProvider for ExternalCachedPinProvider<P> {
         verify: &mut dyn FnMut(&[u8]) -> Result<PinVerifyResult, crate::Error>,
     ) -> Result<bool, crate::Error> {
         let use_external_cache = request.allow_cache;
+        let applet = request.context.applet();
         let Some(fresh_pin) = self.pinentry.prompt_pin(
             request.serial,
             PinPromptOptions {
                 allow_external_cache: use_external_cache,
                 error: None,
-                context: request.context,
+                context: request.context.clone(),
             },
         )?
         else {
@@ -237,7 +319,7 @@ impl<P: Pinentry + Send + Sync> PinProvider for ExternalCachedPinProvider<P> {
             PinVerifyResult::Accepted => Ok(true),
             PinVerifyResult::Rejected(_) if use_external_cache => {
                 tracing::debug!(
-                    applet = %request.context.applet(),
+                    %applet,
                     serial = %request.serial,
                     "PIN from external-cache-enabled pinentry rejected by card, retrying once without external cache"
                 );
@@ -310,7 +392,7 @@ impl Pinentry for SystemPinentry {
         };
 
         let mut reader = ZeroizingBufReader::new(stdout);
-        let result = interact_assuan(&mut reader, &mut stdin, serial, options);
+        let result = interact_assuan(&mut reader, &mut stdin, serial, &options);
 
         drop(stdin);
         drop(reader);
@@ -426,7 +508,7 @@ fn interact_assuan(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     serial: Serial,
-    options: PinPromptOptions<'_>,
+    options: &PinPromptOptions<'_>,
 ) -> Result<Option<SecretBox<str>>, AssuanError> {
     match read_response(reader)? {
         AssuanResponse::Ok(_) => {}
@@ -436,10 +518,14 @@ fn interact_assuan(
     let result = (|| {
         let applet = options.context.applet();
         let formatted_serial = applet.format_serial(serial);
-        let description = format!(
+        let mut description = format!(
             "Please unlock {applet} card {formatted_serial} to {} ({})",
             options.context.operation, options.context.slot
         );
+        if !matches!(options.context.origin, PromptOrigin::Unspecified) {
+            use std::fmt::Write;
+            let _ = write!(description, "\n{}", options.context.origin);
+        }
         expect_ok(
             reader,
             writer,
@@ -510,14 +596,15 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::{
-        Applet, KeyCrt, PinPromptOptions, PivSlot, PromptContext, PromptOperation, PromptSlot,
-        interact_assuan,
+        Applet, KeyCrt, PinPromptOptions, PivSlot, PromptContext, PromptOperation, PromptOrigin,
+        PromptSlot, interact_assuan,
     };
 
     fn piv_sign_ctx() -> PromptContext {
         PromptContext {
             operation: PromptOperation::Sign,
             slot: PromptSlot::Piv(PivSlot::Authentication),
+            origin: PromptOrigin::Unspecified,
         }
     }
 
@@ -525,13 +612,14 @@ mod tests {
         PromptContext {
             operation: PromptOperation::Sign,
             slot: PromptSlot::OpenPgp(KeyCrt::Sign),
+            origin: PromptOrigin::Unspecified,
         }
     }
 
     fn run_assuan_with_options(
         server_responses: &str,
         serial: u128,
-        options: PinPromptOptions<'_>,
+        options: &PinPromptOptions<'_>,
     ) -> (Result<Option<String>, String>, Vec<String>) {
         let mut reader = Cursor::new(server_responses.as_bytes());
         let mut writer = Vec::new();
@@ -561,7 +649,7 @@ mod tests {
         run_assuan_with_options(
             server_responses,
             serial,
-            PinPromptOptions {
+            &PinPromptOptions {
                 allow_external_cache: use_external_cache,
                 error,
                 context,
@@ -692,6 +780,88 @@ mod tests {
     }
 
     #[test]
+    fn prompt_origin_summarizes_ssh_session_in_setdesc() {
+        use std::num::NonZeroUsize;
+
+        use super::{PromptOrigin, SshForwarding, SshSignKind};
+
+        let fp = "ssh-ed25519 SHA256:abc123";
+        for (origin, expected_line) in [
+            (
+                PromptOrigin::SshSession {
+                    host_key: fp.to_owned(),
+                    forwarding: None,
+                    sign_kind: SshSignKind::Userauth,
+                },
+                "SSH login to ssh-ed25519 SHA256:abc123",
+            ),
+            (
+                PromptOrigin::SshSession {
+                    host_key: fp.to_owned(),
+                    forwarding: None,
+                    sign_kind: SshSignKind::HostboundUserauth,
+                },
+                "SSH login to ssh-ed25519 SHA256:abc123",
+            ),
+            (
+                PromptOrigin::SshSession {
+                    host_key: fp.to_owned(),
+                    forwarding: Some(SshForwarding {
+                        hops: NonZeroUsize::new(2).unwrap(),
+                        last_hop_forwarding: false,
+                    }),
+                    sign_kind: SshSignKind::Userauth,
+                },
+                "Forwarded SSH login (2 hops) to ssh-ed25519 SHA256:abc123",
+            ),
+            (
+                PromptOrigin::SshSession {
+                    host_key: fp.to_owned(),
+                    forwarding: Some(SshForwarding {
+                        hops: NonZeroUsize::new(1).unwrap(),
+                        last_hop_forwarding: true,
+                    }),
+                    sign_kind: SshSignKind::Userauth,
+                },
+                "Forwarded SSH login (1 hop) via ssh-ed25519 SHA256:abc123",
+            ),
+            (
+                PromptOrigin::SshSession {
+                    host_key: fp.to_owned(),
+                    forwarding: Some(SshForwarding {
+                        hops: NonZeroUsize::new(1).unwrap(),
+                        last_hop_forwarding: true,
+                    }),
+                    sign_kind: SshSignKind::NonUserauth,
+                },
+                "Forwarded signing (1 hop) from ssh-ed25519 SHA256:abc123",
+            ),
+        ] {
+            let responses = concat!(
+                "OK Pleased to meet you\n",
+                "OK\n", // SETDESC
+                "OK\n", // SETPROMPT
+                "D 123456\n",
+                "OK\n", // GETPIN
+                "OK closing connection\n",
+            );
+            let ctx = PromptContext {
+                operation: PromptOperation::Sign,
+                slot: PromptSlot::Piv(PivSlot::Authentication),
+                origin,
+            };
+            let (res, commands) = run_assuan(responses, ctx, 87_654_321, false, None);
+            assert_eq!(res, Ok(Some("123456".to_owned())));
+            let expected_desc =
+                format!("Please unlock PIV card 87654321 to sign (slot 9a)\n{expected_line}");
+            assert_eq!(
+                commands[0],
+                format!("SETDESC {}", super::percent_encode(&expected_desc))
+            );
+        }
+    }
+
+    #[test]
     fn empty_pin_reprompts_with_seterror() {
         let responses = concat!(
             "OK Pleased to meet you\n",
@@ -727,6 +897,7 @@ mod tests {
                 PromptContext {
                     operation: PromptOperation::Sign,
                     slot: PromptSlot::OpenPgp(KeyCrt::Sign),
+                    origin: PromptOrigin::Unspecified,
                 },
                 "SETDESC Please unlock OpenPGP card 0000002A to sign (slot SIG)",
             ),
@@ -735,6 +906,7 @@ mod tests {
                 PromptContext {
                     operation: PromptOperation::Decrypt,
                     slot: PromptSlot::OpenPgp(KeyCrt::Decrypt),
+                    origin: PromptOrigin::Unspecified,
                 },
                 "SETDESC Please unlock OpenPGP card 0000002A to decrypt (slot DEC)",
             ),
@@ -743,6 +915,7 @@ mod tests {
                 PromptContext {
                     operation: PromptOperation::Sign,
                     slot: PromptSlot::OpenPgp(KeyCrt::Auth),
+                    origin: PromptOrigin::Unspecified,
                 },
                 "SETDESC Please unlock OpenPGP card 0000002A to sign (slot AUT)",
             ),
@@ -751,6 +924,7 @@ mod tests {
                 PromptContext {
                     operation: PromptOperation::Sign,
                     slot: PromptSlot::Piv(PivSlot::Signature),
+                    origin: PromptOrigin::Unspecified,
                 },
                 "SETDESC Please unlock PIV card 87654321 to sign (slot 9c)",
             ),
@@ -759,6 +933,7 @@ mod tests {
                 PromptContext {
                     operation: PromptOperation::Decrypt,
                     slot: PromptSlot::Piv(PivSlot::retired(1).unwrap()),
+                    origin: PromptOrigin::Unspecified,
                 },
                 "SETDESC Please unlock PIV card 87654321 to decrypt (slot 82)",
             ),
@@ -775,7 +950,7 @@ mod tests {
             let (res, commands) = run_assuan_with_options(
                 responses,
                 serial,
-                PinPromptOptions {
+                &PinPromptOptions {
                     allow_external_cache: false,
                     error: None,
                     context,
@@ -850,7 +1025,7 @@ mod tests {
                 PinRequest {
                     serial: crate::card::Serial::new(42).unwrap(),
                     allow_cache: true,
-                    context: ctx,
+                    context: ctx.clone(),
                 },
                 &mut |pin| {
                     seen.push(pin.to_vec());
@@ -918,13 +1093,14 @@ mod tests {
         let ctx = PromptContext {
             operation: PromptOperation::Decrypt,
             slot: PromptSlot::Piv(PivSlot::retired(1).unwrap()),
+            origin: PromptOrigin::Unspecified,
         };
         let ok = provider
             .verify_pin(
                 PinRequest {
                     serial: crate::card::Serial::new(7).unwrap(),
                     allow_cache: true,
-                    context: ctx,
+                    context: ctx.clone(),
                 },
                 &mut |pin| {
                     verified.push(pin.to_vec());
@@ -948,7 +1124,7 @@ mod tests {
                     serial: crate::card::Serial::new(7).unwrap(),
                     allow_external_cache: true,
                     error: None,
-                    context: ctx,
+                    context: ctx.clone(),
                 },
                 RecordedPrompt {
                     serial: crate::card::Serial::new(7).unwrap(),

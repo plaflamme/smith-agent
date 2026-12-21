@@ -23,7 +23,7 @@ use crate::{
             serve_in_transaction,
         },
     },
-    pinentry::PinProvider,
+    pinentry::{PinProvider, PromptOrigin},
 };
 
 use ops::{
@@ -80,6 +80,7 @@ enum PivRequest {
         key_alg: KeyAlg,
         expected_serial: Serial,
         prepared: Vec<u8>,
+        origin: PromptOrigin,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
     KeyAgree {
@@ -165,6 +166,7 @@ fn execute_piv_request(
             key_alg,
             expected_serial,
             prepared,
+            origin,
             reply,
         } => {
             let result = sign_raw_in_session(
@@ -174,6 +176,7 @@ fn execute_piv_request(
                 *serial,
                 expected_serial,
                 &prepared,
+                origin,
                 config.pin_provider.as_ref(),
             )
             .map(|outcome| (*serial, outcome));
@@ -495,12 +498,37 @@ impl PivCard {
         expected_serial: Serial,
         prepared: &[u8],
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
+        self.sign_raw_with_origin(
+            slot,
+            key_alg,
+            expected_serial,
+            prepared,
+            PromptOrigin::Unspecified,
+        )
+        .await
+    }
+
+    /// Sign `prepared` with the PIV key in `slot` on card `expected_serial`,
+    /// attaching verified remote provenance to any PIN prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communicating with PC/SC or verifying the PIN fails.
+    pub async fn sign_raw_with_origin(
+        &self,
+        slot: Slot,
+        key_alg: KeyAlg,
+        expected_serial: Serial,
+        prepared: &[u8],
+        origin: PromptOrigin,
+    ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| PivRequest::SignRaw {
                 slot,
                 key_alg,
                 expected_serial: expected,
                 prepared: prepared.to_vec(),
+                origin: origin.clone(),
                 reply,
             })
             .await

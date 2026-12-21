@@ -44,7 +44,7 @@ impl MockPinentry {
             .lock()
             .unwrap()
             .iter()
-            .map(|c| c.context)
+            .map(|c| c.context.clone())
             .collect()
     }
 

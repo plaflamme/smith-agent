@@ -9,7 +9,8 @@ use crate::{
         piv::{PivCertificateInfo, PivKeyInfo},
     },
     pinentry::{
-        PinProvider, PinRequest, PinVerifyResult, PromptContext, PromptOperation, PromptSlot,
+        PinProvider, PinRequest, PinVerifyResult, PromptContext, PromptOperation, PromptOrigin,
+        PromptSlot,
     },
 };
 
@@ -224,7 +225,7 @@ fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
     current_serial: Serial,
     expected_serial: Serial,
     pin_provider: &dyn PinProvider,
-    operation: PromptOperation,
+    context: PromptContext,
     op: impl FnMut(&mut S) -> Result<T, TransportError>,
 ) -> Result<CardOperationOutcome<T>, crate::Error> {
     if current_serial != expected_serial {
@@ -239,13 +240,14 @@ fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
     let pin_policy = session.slot_policy(slot).map(|(pin, _touch)| pin);
     tracing::debug!("slot {:?} PIN policy: {:?}", slot, pin_policy);
 
+    let operation = context.operation;
     match run_with_pin_policy(
         session,
         slot,
         pin_policy,
         current_serial,
         pin_provider,
-        operation,
+        context,
         op,
     ) {
         Ok(Some(value)) => Ok(CardOperationOutcome::Completed(value)),
@@ -262,6 +264,7 @@ fn run_slot_op_in_session<T, S: PivSlotSession + ?Sized>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sign_raw_in_session(
     session: &mut (impl PivSlotSession + ?Sized),
     slot: Slot,
@@ -269,6 +272,7 @@ pub(super) fn sign_raw_in_session(
     current_serial: Serial,
     expected_serial: Serial,
     prepared: &[u8],
+    origin: PromptOrigin,
     pin_provider: &dyn PinProvider,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     run_slot_op_in_session(
@@ -277,7 +281,11 @@ pub(super) fn sign_raw_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        PromptOperation::Sign,
+        PromptContext {
+            operation: PromptOperation::Sign,
+            slot: PromptSlot::Piv(slot),
+            origin,
+        },
         |s| s.sign(slot, key_alg, prepared),
     )
 }
@@ -297,7 +305,11 @@ pub(super) fn key_agree_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        PromptOperation::Decrypt,
+        PromptContext {
+            operation: PromptOperation::Decrypt,
+            slot: PromptSlot::Piv(slot),
+            origin: PromptOrigin::Unspecified,
+        },
         |s| {
             s.key_agree(slot, key_alg, peer_public_key)
                 .map(Zeroizing::new)
@@ -320,7 +332,11 @@ pub(super) fn decrypt_in_session(
         current_serial,
         expected_serial,
         pin_provider,
-        PromptOperation::Decrypt,
+        PromptContext {
+            operation: PromptOperation::Decrypt,
+            slot: PromptSlot::Piv(slot),
+            origin: PromptOrigin::Unspecified,
+        },
         |s| s.decrypt(slot, key_alg, ciphertext).map(Zeroizing::new),
     )
 }
@@ -371,13 +387,9 @@ fn run_with_pin_policy<T, S: PivSigner + ?Sized>(
     pin_policy: Option<PinPolicy>,
     serial: Serial,
     pin_provider: &dyn PinProvider,
-    operation: PromptOperation,
+    context: PromptContext,
     mut op: impl FnMut(&mut S) -> Result<T, TransportError>,
 ) -> Result<Option<T>, crate::Error> {
-    let context = PromptContext {
-        operation,
-        slot: PromptSlot::Piv(slot),
-    };
     match resolve_pin_policy(slot, pin_policy) {
         PinPolicy::Never => Ok(Some(op(signer)?)),
         PinPolicy::Always => {
@@ -429,7 +441,11 @@ fn sign_with_policy(
         pin_policy,
         serial,
         pin_provider,
-        PromptOperation::Sign,
+        PromptContext {
+            operation: PromptOperation::Sign,
+            slot: PromptSlot::Piv(slot),
+            origin: PromptOrigin::Unspecified,
+        },
         |s| s.sign(slot, alg, prepared),
     )
 }
@@ -450,7 +466,7 @@ mod tests {
         pin_cache::MemoryCachedPinProvider,
         pinentry::{
             DirectPinProvider, ExternalCachedPinProvider, PinPromptOptions, Pinentry,
-            PromptContext, PromptOperation, PromptSlot,
+            PromptContext, PromptOperation, PromptOrigin, PromptSlot,
         },
     };
     use keyroost_piv::{KeyAlg, PinPolicy, Slot, TouchPolicy};
@@ -711,6 +727,7 @@ mod tests {
             vec![PromptContext {
                 operation: PromptOperation::Sign,
                 slot: PromptSlot::Piv(Slot::Signature),
+                origin: PromptOrigin::Unspecified,
             }]
         );
         assert_eq!(signer.verifies, 1);
@@ -1048,6 +1065,7 @@ mod tests {
             serial(42),
             serial(42),
             b"challenge",
+            PromptOrigin::Unspecified,
             &provider,
         )
         .unwrap();
@@ -1070,6 +1088,7 @@ mod tests {
             serial(99),
             serial(42),
             b"challenge",
+            PromptOrigin::Unspecified,
             &provider,
         )
         .unwrap();
@@ -1096,6 +1115,7 @@ mod tests {
             serial(42),
             serial(42),
             b"challenge",
+            PromptOrigin::Unspecified,
             &provider,
         )
         .unwrap();
@@ -1110,6 +1130,7 @@ mod tests {
             serial(42),
             serial(42),
             b"challenge",
+            PromptOrigin::Unspecified,
             &cancel_provider,
         )
         .unwrap();
@@ -1369,6 +1390,7 @@ mod tests {
             vec![PromptContext {
                 operation: PromptOperation::Decrypt,
                 slot: PromptSlot::Piv(Slot::KeyManagement),
+                origin: PromptOrigin::Unspecified,
             }]
         );
 
