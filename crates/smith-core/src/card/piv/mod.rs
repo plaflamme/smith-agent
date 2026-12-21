@@ -30,10 +30,7 @@ use ops::{
     PivSlotSession, decrypt_in_session, key_agree_in_session, list_keys_in_session,
     read_certificate_in_session, read_certificates_in_session, sign_raw_in_session,
 };
-use session::{
-    BoundPivSession, PivSessionOpener, SystemPivOpener, probe_yubikey_otp_serial,
-    resolve_piv_serial,
-};
+use session::{BoundPivSession, PivSessionOpener, SystemPivOpener, resolve_piv_serial};
 use slots::dedup_slots;
 pub use slots::{default_gpg_slots, default_ssh_slots, parse_slot};
 
@@ -338,16 +335,12 @@ impl PivCard {
         filter: &CardFilter,
         slots: &[Slot],
     ) -> Result<Vec<PivKeyInfo>, crate::Error> {
-        let otp_serial = probe_yubikey_otp_serial(reader);
         PivSession::with_transaction(reader, |session| {
-            let serial = resolve_piv_serial(&session.status()?, otp_serial)?;
+            let serial = resolve_piv_serial(&session.status()?)?;
             if !filter.matches_serial(serial) {
                 return Ok(Vec::new());
             }
-            let mut bound = BoundPivSession {
-                session,
-                otp_fallback: otp_serial,
-            };
+            let mut bound = BoundPivSession { session };
             list_keys_in_session(slots, &mut bound, serial)
         })
     }
@@ -389,9 +382,8 @@ impl PivCard {
     pub fn probe_card_matching(filter: &CardFilter) -> Result<bool, crate::Error> {
         let readers = SystemReaderDiscovery.matching_readers(filter.reader_filter.as_deref())?;
         for reader in readers {
-            let otp_serial = probe_yubikey_otp_serial(&reader);
             match PivSession::with_transaction(&reader, |session| {
-                resolve_piv_serial(&session.status()?, otp_serial)
+                resolve_piv_serial(&session.status()?)
             }) {
                 Ok(serial) => {
                     if filter.matches_serial(serial) {

@@ -18,6 +18,6 @@ edition = "2024"
 pedantic = "warn"
 
 [workspace.dependencies]
-keyroost-openpgp = "0.17.0"
-keyroost-piv = "0.17.0"
-keyroost-transport = "0.17.0"
+keyroost-openpgp = { git = "https://github.com/framefilter/keyroost", rev = "6f5f8817630100451b7bafdf87818a63ba314b16" }
+keyroost-piv = { git = "https://github.com/framefilter/keyroost", rev = "6f5f8817630100451b7bafdf87818a63ba314b16" }
+keyroost-transport = { git = "https://github.com/framefilter/keyroost", rev = "6f5f8817630100451b7bafdf87818a63ba314b16" }
