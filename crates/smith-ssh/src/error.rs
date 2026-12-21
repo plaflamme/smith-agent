@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use ssh_agent_lib::{proto::Error as ProtoError, ssh_key};
+use ssh_agent_lib::{proto::Error as ProtoError, ssh_encoding, ssh_key};
 
 #[non_exhaustive]
 #[derive(Debug)]
@@ -59,6 +59,12 @@ impl From<ssh_key::Error> for SshError {
 impl From<ssh_key::sec1::Error> for SshError {
     fn from(value: ssh_key::sec1::Error) -> Self {
         Self::SshKey(ssh_key::Error::Ecdsa(value))
+    }
+}
+
+impl From<ssh_encoding::Error> for SshError {
+    fn from(value: ssh_encoding::Error) -> Self {
+        Self::SshKey(value.into())
     }
 }
 
