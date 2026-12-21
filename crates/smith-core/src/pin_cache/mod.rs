@@ -750,6 +750,7 @@ mod tests {
         crate::pinentry::PromptContext {
             operation: crate::pinentry::PromptOperation::Sign,
             slot: crate::pinentry::PromptSlot::Piv(keyroost_piv::Slot::Authentication),
+            origin: crate::pinentry::PromptOrigin::Unspecified,
         }
     }
 
@@ -757,6 +758,7 @@ mod tests {
         crate::pinentry::PromptContext {
             operation: crate::pinentry::PromptOperation::Sign,
             slot: crate::pinentry::PromptSlot::OpenPgp(keyroost_openpgp::KeyCrt::Sign),
+            origin: crate::pinentry::PromptOrigin::Unspecified,
         }
     }
 
@@ -776,7 +778,7 @@ mod tests {
         // Miss -> prompt -> cache
         assert!(
             provider
-                .verify_pin(req, &mut |pin| {
+                .verify_pin(req.clone(), &mut |pin| {
                     assert_eq!(pin, b"123456");
                     Ok(PinVerifyResult::Accepted)
                 })
@@ -787,7 +789,7 @@ mod tests {
         // Hit -> no prompt
         assert!(
             provider
-                .verify_pin(req, &mut |pin| {
+                .verify_pin(req.clone(), &mut |pin| {
                     assert_eq!(pin, b"123456");
                     Ok(PinVerifyResult::Accepted)
                 })
@@ -799,7 +801,7 @@ mod tests {
         let mut attempts = Vec::new();
         assert!(
             provider
-                .verify_pin(req, &mut |pin| {
+                .verify_pin(req.clone(), &mut |pin| {
                     attempts.push(pin.to_vec());
                     if pin == b"654321" {
                         Ok(PinVerifyResult::Accepted)

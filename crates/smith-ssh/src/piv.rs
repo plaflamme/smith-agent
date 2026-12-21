@@ -13,7 +13,7 @@ use smith_core::{
         CardFilter, CardOperationOutcome, PivCard, PivKeyAlg as KeyAlg, PivKeyInfo,
         PivPublicKey as PublicKey, PivSlot as Slot, Serial,
     },
-    pinentry::Applet,
+    pinentry::{Applet, PromptOrigin},
 };
 
 use crate::{backend::SshApplet, error::SshError};
@@ -65,12 +65,19 @@ impl SshApplet for PivCard {
         _check_serial: bool,
         data: &[u8],
         rsa_sig_hash: Option<HashAlg>,
+        origin: &PromptOrigin,
     ) -> Result<CardOperationOutcome<Signature>, SshError> {
         let Some(prepared) = prepare_sign_input(meta.key_alg, data, rsa_sig_hash)? else {
             return Ok(CardOperationOutcome::NotFound);
         };
         match self
-            .sign_raw(meta.slot, meta.key_alg, meta.serial, &prepared)
+            .sign_raw_with_origin(
+                meta.slot,
+                meta.key_alg,
+                meta.serial,
+                &prepared,
+                origin.clone(),
+            )
             .await?
         {
             CardOperationOutcome::Completed(raw_sig) => {

@@ -8,7 +8,8 @@ use crate::{
         openpgp::{OpenPgpKeyInfo, session::OpenPgpStatusView},
     },
     pinentry::{
-        PinProvider, PinRequest, PinVerifyResult, PromptContext, PromptOperation, PromptSlot,
+        PinProvider, PinRequest, PinVerifyResult, PromptContext, PromptOperation, PromptOrigin,
+        PromptSlot,
     },
 };
 
@@ -284,6 +285,7 @@ fn execute_checked<S: OpenPgpOps + ?Sized>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sign_raw_in_session(
     ops: &mut (impl OpenPgpOps + ?Sized),
     slot: KeyCrt,
@@ -291,6 +293,7 @@ pub(super) fn sign_raw_in_session(
     expected_serial: Serial,
     pw1_valid_multiple: bool,
     data: &[u8],
+    origin: PromptOrigin,
     pin_provider: &dyn PinProvider,
 ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
     let (pw_ref, allow_cache) = match slot {
@@ -313,6 +316,7 @@ pub(super) fn sign_raw_in_session(
         PromptContext {
             operation: PromptOperation::Sign,
             slot: PromptSlot::OpenPgp(slot),
+            origin,
         },
         |s| match slot {
             KeyCrt::Sign => s.sign(data),
@@ -351,6 +355,7 @@ pub(super) fn decrypt_rsa_in_session(
         PromptContext {
             operation: PromptOperation::Decrypt,
             slot: PromptSlot::OpenPgp(KeyCrt::Decrypt),
+            origin: PromptOrigin::Unspecified,
         },
         |s| s.decrypt(cryptogram),
     )
@@ -374,6 +379,7 @@ pub(super) fn decrypt_ecdh_in_session(
         PromptContext {
             operation: PromptOperation::Decrypt,
             slot: PromptSlot::OpenPgp(KeyCrt::Decrypt),
+            origin: PromptOrigin::Unspecified,
         },
         |s| s.decrypt_ecdh(ephemeral_point),
     )
@@ -395,7 +401,10 @@ mod tests {
             test_support::{MockPinentry, PromptCall, serial},
         },
         pin_cache::MemoryCachedPinProvider,
-        pinentry::{DirectPinProvider, PinProvider, PromptContext, PromptOperation, PromptSlot},
+        pinentry::{
+            DirectPinProvider, PinProvider, PromptContext, PromptOperation, PromptOrigin,
+            PromptSlot,
+        },
     };
     use keyroost_openpgp::{
         AlgorithmAttributes, Curve, EccKind, KeyCrt, PW1_OTHER, PW1_SIGN, PublicKey,
@@ -544,6 +553,7 @@ mod tests {
             PromptContext {
                 operation: PromptOperation::Sign,
                 slot: PromptSlot::OpenPgp(slot),
+                origin: PromptOrigin::Unspecified,
             },
             |s| match slot {
                 KeyCrt::Sign => s.sign(prepared),
@@ -888,6 +898,7 @@ mod tests {
             serial(77),
             true,
             b"challenge",
+            PromptOrigin::Unspecified,
             &provider,
         )
         .unwrap();
@@ -908,6 +919,7 @@ mod tests {
             serial(77),
             true,
             b"challenge",
+            PromptOrigin::Unspecified,
             &provider,
         )
         .unwrap();
@@ -923,6 +935,7 @@ mod tests {
             serial(77),
             true,
             b"challenge",
+            PromptOrigin::Unspecified,
             &cancel_provider,
         )
         .unwrap();
@@ -960,6 +973,7 @@ mod tests {
                 context: PromptContext {
                     operation: PromptOperation::Decrypt,
                     slot: PromptSlot::OpenPgp(KeyCrt::Decrypt),
+                    origin: PromptOrigin::Unspecified,
                 },
             }]
         );
@@ -1032,6 +1046,7 @@ mod tests {
                 context: PromptContext {
                     operation: PromptOperation::Decrypt,
                     slot: PromptSlot::OpenPgp(KeyCrt::Decrypt),
+                    origin: PromptOrigin::Unspecified,
                 },
             }]
         );
@@ -1067,6 +1082,7 @@ mod tests {
                 serial(77),
                 false,
                 b"challenge",
+                PromptOrigin::Unspecified,
                 &provider,
             )
             .unwrap(),
@@ -1087,6 +1103,7 @@ mod tests {
                     serial(77),
                     false,
                     b"digest",
+                    PromptOrigin::Unspecified,
                     &provider,
                 )
                 .unwrap(),
@@ -1107,6 +1124,7 @@ mod tests {
                 serial(77),
                 true,
                 b"digest",
+                PromptOrigin::Unspecified,
                 &provider,
             )
             .unwrap(),
@@ -1131,6 +1149,7 @@ mod tests {
                 serial(77),
                 false,
                 b"digest",
+                PromptOrigin::Unspecified,
                 &provider,
             )
             .unwrap(),
@@ -1146,6 +1165,7 @@ mod tests {
                 serial(77),
                 true,
                 b"digest",
+                PromptOrigin::Unspecified,
                 &provider,
             )
             .unwrap(),
@@ -1231,6 +1251,7 @@ mod tests {
                 serial(77),
                 false,
                 b"digest",
+                PromptOrigin::Unspecified,
                 &provider,
             )
             .unwrap();
@@ -1260,6 +1281,7 @@ mod tests {
             serial(77),
             false,
             b"digest",
+            PromptOrigin::Unspecified,
             &provider,
         )
         .unwrap_err();

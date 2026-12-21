@@ -3,8 +3,9 @@
 //! Tracks cryptographically verified SSH transport session bindings per agent
 //! connection, following `OpenSSH` `PROTOCOL.agent` section 1.
 
-use std::fmt;
+use std::{fmt, num::NonZeroUsize};
 
+use smith_core::pinentry::{PromptOrigin, SshForwarding, SshSignKind};
 use ssh_agent_lib::{
     proto::{PublicCredential, extension::SessionBind},
     ssh_encoding::Decode,
@@ -317,18 +318,21 @@ impl SessionBindings {
 
     /// Authorize a `SSH_AGENTC_SIGN_REQUEST` against the connection's session
     /// bindings per `OpenSSH` `PROTOCOL.agent` section 1.
+    ///
+    /// On success, returns verified [`PromptOrigin`] metadata (or
+    /// [`PromptOrigin::Unspecified`] when the connection has no bound session).
     pub(crate) fn authorize_sign(
         &self,
         credential: &PublicCredential,
         data: &[u8],
-    ) -> Result<(), SessionSignError> {
+    ) -> Result<PromptOrigin, SessionSignError> {
         let Some(last) = self.bindings.last() else {
-            return Ok(());
+            return Ok(PromptOrigin::Unspecified);
         };
 
         let parsed = parse_userauth_request(data);
 
-        if !last.is_forwarding {
+        let sign_kind = if !last.is_forwarding {
             // Auth-only binding: only permit SSH_MSG_USERAUTH_REQUEST for the
             // bound session_id (and matching credential / host key).
             let req = parsed.ok_or(SessionSignError::NotUserauthRequest)?;
@@ -338,36 +342,57 @@ impl SessionBindings {
             if &req.credential != credential {
                 return Err(SessionSignError::CredentialMismatch);
             }
-            if let Some(host_key) = req.host_key
-                && host_key != last.host_key
-            {
-                return Err(SessionSignError::HostKeyMismatch);
+            if let Some(host_key) = req.host_key {
+                if host_key != last.host_key {
+                    return Err(SessionSignError::HostKeyMismatch);
+                }
+                SshSignKind::HostboundUserauth
+            } else {
+                SshSignKind::Userauth
             }
-            return Ok(());
-        }
-
-        // Forwarding binding: non-userauth payloads (e.g. SSHSIG) and userauth
-        // requests for new unbound downstream sessions are allowed, but
-        // replaying userauth for an already-bound forwarding session or using a
-        // mismatched credential is rejected.
-        if let Some(req) = parsed {
+        } else if let Some(req) = parsed {
+            // Forwarding binding: non-userauth payloads (e.g. SSHSIG) and userauth
+            // requests for new unbound downstream sessions are allowed, but
+            // replaying userauth for an already-bound forwarding session or using a
+            // mismatched credential is rejected.
             if &req.credential != credential {
                 return Err(SessionSignError::CredentialMismatch);
             }
             if self.bindings.iter().any(|b| b.session_id == req.session_id) {
                 return Err(SessionSignError::ForwardedSessionReplay);
             }
-        }
+            if req.host_key.is_some() {
+                SshSignKind::HostboundUserauth
+            } else {
+                SshSignKind::Userauth
+            }
+        } else {
+            SshSignKind::NonUserauth
+        };
 
-        Ok(())
+        let forwarding = if self.is_forwarding() {
+            NonZeroUsize::new(self.bindings.len()).map(|hops| SshForwarding {
+                hops,
+                last_hop_forwarding: last.is_forwarding,
+            })
+        } else {
+            None
+        };
+
+        Ok(PromptOrigin::SshSession {
+            host_key: last.host_key_summary(),
+            forwarding,
+            sign_kind,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SESSION_BINDINGS, PublicCredential, SessionBind, SessionBindError, SessionBindings,
-        SessionSignError, decode_session_bind,
+        MAX_SESSION_BINDINGS, NonZeroUsize, PromptOrigin, PublicCredential, SessionBind,
+        SessionBindError, SessionBindings, SessionSignError, SshForwarding, SshSignKind,
+        decode_session_bind,
     };
     use signature::Signer;
     use ssh_agent_lib::{
@@ -654,7 +679,10 @@ mod tests {
     fn unbound_session_allows_any_sign_payload() {
         let bindings = SessionBindings::default();
         let cred = test_credential(0x10);
-        assert_eq!(bindings.authorize_sign(&cred, b"arbitrary payload"), Ok(()));
+        assert_eq!(
+            bindings.authorize_sign(&cred, b"arbitrary payload"),
+            Ok(PromptOrigin::Unspecified)
+        );
     }
 
     #[test]
@@ -667,15 +695,30 @@ mod tests {
         bindings
             .bind(make_ed25519_bind(&host_kp, b"sid-auth", false))
             .unwrap();
+        let expected_host_key = bindings.last().unwrap().host_key_summary();
 
         // Standard publickey userauth with matching session_id and credential succeeds.
         let valid_pub = encode_userauth_request(b"sid-auth", "alice", &cred, None);
-        assert_eq!(bindings.authorize_sign(&cred, &valid_pub), Ok(()));
+        assert_eq!(
+            bindings.authorize_sign(&cred, &valid_pub),
+            Ok(PromptOrigin::SshSession {
+                host_key: expected_host_key.clone(),
+                forwarding: None,
+                sign_kind: SshSignKind::Userauth,
+            })
+        );
 
         // Host-bound publickey userauth with matching host_key succeeds.
         let host_key = KeyData::Ed25519(host_kp.public);
         let valid_hostbound = encode_userauth_request(b"sid-auth", "alice", &cred, Some(&host_key));
-        assert_eq!(bindings.authorize_sign(&cred, &valid_hostbound), Ok(()));
+        assert_eq!(
+            bindings.authorize_sign(&cred, &valid_hostbound),
+            Ok(PromptOrigin::SshSession {
+                host_key: expected_host_key,
+                forwarding: None,
+                sign_kind: SshSignKind::HostboundUserauth,
+            })
+        );
 
         // Arbitrary non-userauth data is rejected.
         assert_eq!(
@@ -725,13 +768,34 @@ mod tests {
         bindings
             .bind(make_ed25519_bind(&kp_a, b"sid-fwd", true))
             .unwrap();
+        let host_a = bindings.last().unwrap().host_key_summary();
 
         // Non-userauth signing (e.g. git sshsig) is permitted over forwarded agent.
-        assert_eq!(bindings.authorize_sign(&cred, b"SSHSIG\x00commit"), Ok(()));
+        assert_eq!(
+            bindings.authorize_sign(&cred, b"SSHSIG\x00commit"),
+            Ok(PromptOrigin::SshSession {
+                host_key: host_a.clone(),
+                forwarding: Some(SshForwarding {
+                    hops: NonZeroUsize::new(1).unwrap(),
+                    last_hop_forwarding: true,
+                }),
+                sign_kind: SshSignKind::NonUserauth,
+            })
+        );
 
         // Userauth for a new unbound downstream session (older ssh client) is permitted.
         let downstream = encode_userauth_request(b"sid-downstream", "alice", &cred, None);
-        assert_eq!(bindings.authorize_sign(&cred, &downstream), Ok(()));
+        assert_eq!(
+            bindings.authorize_sign(&cred, &downstream),
+            Ok(PromptOrigin::SshSession {
+                host_key: host_a,
+                forwarding: Some(SshForwarding {
+                    hops: NonZeroUsize::new(1).unwrap(),
+                    last_hop_forwarding: true,
+                }),
+                sign_kind: SshSignKind::Userauth,
+            })
+        );
 
         // Replaying userauth against the already-bound forwarding session_id is rejected.
         let replay = encode_userauth_request(b"sid-fwd", "alice", &cred, None);
@@ -751,13 +815,24 @@ mod tests {
         bindings
             .bind(make_ed25519_bind(&kp_b, b"sid-hop2", false))
             .unwrap();
+        let host_b = bindings.last().unwrap().host_key_summary();
         let hop2_valid = encode_userauth_request(
             b"sid-hop2",
             "alice",
             &cred,
             Some(&KeyData::Ed25519(kp_b.public)),
         );
-        assert_eq!(bindings.authorize_sign(&cred, &hop2_valid), Ok(()));
+        assert_eq!(
+            bindings.authorize_sign(&cred, &hop2_valid),
+            Ok(PromptOrigin::SshSession {
+                host_key: host_b,
+                forwarding: Some(SshForwarding {
+                    hops: NonZeroUsize::new(2).unwrap(),
+                    last_hop_forwarding: false,
+                }),
+                sign_kind: SshSignKind::HostboundUserauth,
+            })
+        );
         assert_eq!(
             bindings.authorize_sign(&cred, b"SSHSIG\x00commit"),
             Err(SessionSignError::NotUserauthRequest)

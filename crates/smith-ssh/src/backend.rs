@@ -3,7 +3,7 @@ use ssh_agent_lib::{
     ssh_key::{HashAlg, Signature},
 };
 
-use smith_core::{Cache, card::CardOperationOutcome};
+use smith_core::{Cache, card::CardOperationOutcome, pinentry::PromptOrigin};
 
 use super::error::SshError;
 
@@ -28,6 +28,7 @@ pub trait SshBackend: Send + Sync {
         credential: &PublicCredential,
         data: &[u8],
         rsa_sig_hash: Option<HashAlg>,
+        origin: &PromptOrigin,
     ) -> Result<SignOutcome, SshError>;
 }
 
@@ -45,6 +46,7 @@ pub trait SshApplet: Send + Sync {
         check_serial: bool,
         data: &[u8],
         rsa_sig_hash: Option<HashAlg>,
+        origin: &PromptOrigin,
     ) -> Result<CardOperationOutcome<Signature>, SshError>;
 }
 
@@ -92,11 +94,12 @@ impl<A: SshApplet> SshBackend for CachedSshBackend<A> {
         credential: &PublicCredential,
         data: &[u8],
         rsa_sig_hash: Option<HashAlg>,
+        origin: &PromptOrigin,
     ) -> Result<SignOutcome, SshError> {
         if let Some(meta) = self.cache.get(credential) {
             match self
                 .applet
-                .sign_with_meta(&meta, true, data, rsa_sig_hash)
+                .sign_with_meta(&meta, true, data, rsa_sig_hash, origin)
                 .await
             {
                 Ok(CardOperationOutcome::Completed(sig)) => return Ok(SignOutcome::Signed(sig)),
@@ -138,7 +141,7 @@ impl<A: SshApplet> SshBackend for CachedSshBackend<A> {
 
         let outcome = match self
             .applet
-            .sign_with_meta(&meta, false, data, rsa_sig_hash)
+            .sign_with_meta(&meta, false, data, rsa_sig_hash, origin)
             .await?
         {
             CardOperationOutcome::Completed(sig) => SignOutcome::Signed(sig),
@@ -165,7 +168,7 @@ mod tests {
     };
 
     use super::{CachedSshBackend, SignOutcome, SshApplet, SshBackend, SshError};
-    use smith_core::card::CardOperationOutcome;
+    use smith_core::{card::CardOperationOutcome, pinentry::PromptOrigin};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct TestMeta(u32);
@@ -234,6 +237,7 @@ mod tests {
             check_serial: bool,
             _data: &[u8],
             _rsa_sig_hash: Option<HashAlg>,
+            _origin: &PromptOrigin,
         ) -> Result<CardOperationOutcome<Signature>, SshError> {
             let mut state = self.state.lock().unwrap();
             state.sign_calls.push((*meta, check_serial));
@@ -270,7 +274,10 @@ mod tests {
         let backend = CachedSshBackend::new(applet.clone());
 
         backend.request_identities().await.unwrap();
-        let outcome = backend.sign(&cred, b"msg", None).await.unwrap();
+        let outcome = backend
+            .sign(&cred, b"msg", None, &PromptOrigin::Unspecified)
+            .await
+            .unwrap();
 
         assert!(matches!(outcome, SignOutcome::Signed(actual) if actual == sig));
         assert_eq!(applet.list_calls(), vec![false]);
@@ -296,7 +303,10 @@ mod tests {
         let backend = CachedSshBackend::new(applet.clone());
 
         backend.request_identities().await.unwrap();
-        let outcome = backend.sign(&cred, b"msg", None).await.unwrap();
+        let outcome = backend
+            .sign(&cred, b"msg", None, &PromptOrigin::Unspecified)
+            .await
+            .unwrap();
         assert!(matches!(outcome, SignOutcome::Signed(actual) if actual == sig1));
         assert_eq!(applet.list_calls(), vec![false, true]);
         assert_eq!(
@@ -305,7 +315,10 @@ mod tests {
         );
 
         // Cache was refreshed to TestMeta(2), so a subsequent sign hits cache with the new meta.
-        let outcome2 = backend.sign(&cred, b"msg2", None).await.unwrap();
+        let outcome2 = backend
+            .sign(&cred, b"msg2", None, &PromptOrigin::Unspecified)
+            .await
+            .unwrap();
         assert!(matches!(outcome2, SignOutcome::Signed(actual) if actual == sig2));
         assert_eq!(applet.list_calls(), vec![false, true]);
         assert_eq!(
@@ -337,7 +350,10 @@ mod tests {
         let backend = CachedSshBackend::new(applet.clone());
 
         backend.request_identities().await.unwrap();
-        let outcome = backend.sign(&cred, b"msg", None).await.unwrap();
+        let outcome = backend
+            .sign(&cred, b"msg", None, &PromptOrigin::Unspecified)
+            .await
+            .unwrap();
 
         assert!(matches!(outcome, SignOutcome::Signed(actual) if actual == sig));
         assert_eq!(applet.list_calls(), vec![false, true]);
@@ -359,7 +375,10 @@ mod tests {
         let backend = CachedSshBackend::new(applet.clone());
 
         backend.request_identities().await.unwrap();
-        let err = backend.sign(&cred, b"msg", None).await.unwrap_err();
+        let err = backend
+            .sign(&cred, b"msg", None, &PromptOrigin::Unspecified)
+            .await
+            .unwrap_err();
 
         assert!(!err.is_transport_error());
         assert_eq!(applet.list_calls(), vec![false]);
@@ -376,7 +395,10 @@ mod tests {
         let backend = CachedSshBackend::new(applet.clone());
 
         backend.request_identities().await.unwrap();
-        let outcome = backend.sign(&cred, b"msg", None).await.unwrap();
+        let outcome = backend
+            .sign(&cred, b"msg", None, &PromptOrigin::Unspecified)
+            .await
+            .unwrap();
 
         assert!(matches!(outcome, SignOutcome::UserCancelled));
         assert_eq!(applet.list_calls(), vec![false]);

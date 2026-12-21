@@ -109,17 +109,20 @@ impl ssh_agent_lib::agent::Session for SshAgent {
             debug!("sign({})", format_credential(&request.credential));
         }
 
-        if let Err(err) = self
+        let origin = match self
             .session_bindings
             .authorize_sign(&request.credential, &request.data)
         {
-            warn!(
-                credential = %format_credential(&request.credential),
-                %err,
-                "rejected sign request violating session-bind@openssh.com policy"
-            );
-            return Err(AgentError::Failure);
-        }
+            Ok(origin) => origin,
+            Err(err) => {
+                warn!(
+                    credential = %format_credential(&request.credential),
+                    %err,
+                    "rejected sign request violating session-bind@openssh.com policy"
+                );
+                return Err(AgentError::Failure);
+            }
+        };
 
         let rsa_sig_hash = if request.flags & ssh_agent_lib::proto::RSA_SHA2_256 != 0 {
             Some(HashAlg::Sha256)
@@ -140,7 +143,7 @@ impl ssh_agent_lib::agent::Session for SshAgent {
 
         for idx in order {
             match self.backends[idx]
-                .sign(&request.credential, &request.data, rsa_sig_hash)
+                .sign(&request.credential, &request.data, rsa_sig_hash, &origin)
                 .await?
             {
                 SignOutcome::Signed(signature) => return Ok(signature),
@@ -355,6 +358,7 @@ mod tests {
             _credential: &PublicCredential,
             _data: &[u8],
             _rsa_sig_hash: Option<HashAlg>,
+            _origin: &smith_core::pinentry::PromptOrigin,
         ) -> Result<SignOutcome, SshError> {
             self.sign_calls.lock().unwrap().push(self.name);
             Ok(match &self.sign_behavior {

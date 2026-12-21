@@ -11,7 +11,7 @@ use ssh_agent_lib::{
 
 use smith_core::{
     card::{CardFilter, CardOperationOutcome, OpenPgpCard, OpenPgpKeyInfo, Serial},
-    pinentry::Applet,
+    pinentry::{Applet, PromptOrigin},
 };
 
 use crate::{backend::SshApplet, error::SshError};
@@ -61,9 +61,13 @@ impl SshApplet for OpenPgpCard {
         _check_serial: bool,
         data: &[u8],
         rsa_sig_hash: Option<HashAlg>,
+        origin: &PromptOrigin,
     ) -> Result<CardOperationOutcome<Signature>, SshError> {
         let prepared = prepare_sign_input(meta.attrs, data, rsa_sig_hash)?;
-        match self.sign_raw(meta.slot, meta.serial, &prepared).await? {
+        match self
+            .sign_raw_with_origin(meta.slot, meta.serial, &prepared, origin.clone())
+            .await?
+        {
             CardOperationOutcome::Completed(raw_sig) => {
                 let signature = encode_signature(meta.attrs, &raw_sig, rsa_sig_hash)?;
                 Ok(CardOperationOutcome::Completed(signature))

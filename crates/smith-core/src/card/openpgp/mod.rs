@@ -18,7 +18,7 @@ use crate::{
             serve_in_transaction,
         },
     },
-    pinentry::PinProvider,
+    pinentry::{PinProvider, PromptOrigin},
 };
 
 use ops::{
@@ -101,6 +101,7 @@ enum OpenPgpRequest {
         slot: KeyCrt,
         expected_serial: Serial,
         data: Vec<u8>,
+        origin: PromptOrigin,
         reply: WorkerReply<(Serial, CardOperationOutcome<Vec<u8>>)>,
     },
     DecryptRsa {
@@ -154,6 +155,7 @@ fn execute_openpgp_request(
             slot,
             expected_serial,
             data,
+            origin,
             reply,
         } => {
             let result = sign_raw_in_session(
@@ -163,6 +165,7 @@ fn execute_openpgp_request(
                 expected_serial,
                 status.pw1_valid_multiple,
                 &data,
+                origin,
                 pin_provider,
             )
             .map(|outcome| (status.full_serial, outcome));
@@ -525,11 +528,29 @@ impl OpenPgpCard {
         expected_serial: Serial,
         data: &[u8],
     ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
+        self.sign_raw_with_origin(slot, expected_serial, data, PromptOrigin::Unspecified)
+            .await
+    }
+
+    /// Sign `data` on the `OpenPGP` card identified by `expected_serial`,
+    /// attaching verified remote provenance to any PIN prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communicating with PC/SC or verifying the PIN fails.
+    pub async fn sign_raw_with_origin(
+        &self,
+        slot: KeyCrt,
+        expected_serial: Serial,
+        data: &[u8],
+        origin: PromptOrigin,
+    ) -> Result<CardOperationOutcome<Vec<u8>>, crate::Error> {
         self.executor
             .route_operation(expected_serial, |expected, reply| OpenPgpRequest::SignRaw {
                 slot,
                 expected_serial: expected,
                 data: data.to_vec(),
+                origin: origin.clone(),
                 reply,
             })
             .await
