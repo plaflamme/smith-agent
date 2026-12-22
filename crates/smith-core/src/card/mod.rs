@@ -24,7 +24,7 @@
 //!   Each folder contains `mod.rs` (card type and driver), `session.rs`
 //!   (PC/SC opener), and `ops.rs` (APDU operations and PIN checks).
 //!   The `piv` folder also includes `slots.rs` for PIV slot parsing and
-//!   defaults.
+//!   defaults, and `write.rs` for authenticated management writes.
 //!
 //! # Request Lifecycle
 //!
@@ -56,8 +56,9 @@ mod worker;
 pub use discovery::{CardFilter, ReaderProbe, probe_readers};
 pub use openpgp::{OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo};
 pub use piv::{
-    PivCard, PivCertificateInfo, PivHybridKeyAgreeOutput, PivKeyAlg, PivKeyInfo, PivPinPolicy,
-    PivPublicKey, PivSlot, PivTouchPolicy, default_gpg_slots as default_piv_gpg_slots,
+    PivAdminSession, PivApduTransport, PivCard, PivCertificateInfo, PivHybridKeyAgreeOutput,
+    PivKeyAlg, PivKeyInfo, PivMgmtAlg, PivPinPolicy, PivPublicKey, PivRetiredSlot, PivSlot,
+    PivTouchPolicy, default_gpg_slots as default_piv_gpg_slots,
     default_ssh_slots as default_piv_ssh_slots, parse_slot as parse_piv_slot,
 };
 pub use serial::Serial;

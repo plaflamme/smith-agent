@@ -1,15 +1,17 @@
 mod ops;
 mod session;
 mod slots;
+mod write;
 
 use std::sync::{Arc, mpsc};
 
 pub use keyroost_piv::{
-    KeyAlg as PivKeyAlg, PinPolicy as PivPinPolicy, PublicKey as PivPublicKey, Slot as PivSlot,
-    TouchPolicy as PivTouchPolicy,
+    KeyAlg as PivKeyAlg, MgmtAlg as PivMgmtAlg, PinPolicy as PivPinPolicy,
+    PublicKey as PivPublicKey, Slot as PivSlot, TouchPolicy as PivTouchPolicy,
 };
 use keyroost_piv::{KeyAlg, PinPolicy, PublicKey, Slot, TouchPolicy};
 use keyroost_transport::{PivSession, TransportError};
+pub use write::{PivAdminSession, PivApduTransport, RetiredSlot as PivRetiredSlot};
 use zeroize::Zeroizing;
 
 use crate::{
