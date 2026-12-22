@@ -2632,9 +2632,12 @@ name = "smithctl"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom",
+ "keyroost-piv",
  "keyroost-transport",
  "ml-kem",
  "p256",
+ "pcsc",
  "rpassword",
  "smith-age-ipc",
  "smith-core",

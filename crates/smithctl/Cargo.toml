@@ -10,19 +10,18 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+getrandom = { version = "0.4", features = ["std"] }
+keyroost-piv = { workspace = true }
 keyroost-transport = { workspace = true }
+ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
+pcsc = "2.9"
 rpassword = "7"
 smith-age-ipc = { path = "../smith-age-ipc" }
 smith-core = { path = "../smith-core" }
-smith-piv-data = { path = "../smith-piv-data" }
-x509-cert = "0.3"
-zeroize = { version = "1", default-features = false, features = ["alloc"] }
-
-[dev-dependencies]
-ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
 smith-piv-data = { path = "../smith-piv-data", features = ["cert-gen"] }
 x509-cert = { version = "0.3", features = ["builder"] }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true
