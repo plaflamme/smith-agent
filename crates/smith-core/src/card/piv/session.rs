@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use keyroost_piv::{KeyAlg, PinPolicy, Slot};
 use keyroost_transport::{PivSession, PivSessionState, PivStatus, TransportError};
+use zeroize::Zeroizing;
 
 use crate::card::{
     Serial,
@@ -76,6 +77,15 @@ impl PivSlotSession for BoundPivSession<'_, '_> {
 
     fn read_certificate(&mut self, slot: Slot) -> Result<Option<Vec<u8>>, TransportError> {
         self.session.read_certificate(slot)
+    }
+
+    fn read_data_object(
+        &mut self,
+        tag: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, TransportError> {
+        self.session
+            .read_data_object(tag)
+            .map(|opt| opt.map(Zeroizing::new))
     }
 
     fn slot_policy(&mut self, slot: Slot) -> Option<(PinPolicy, keyroost_piv::TouchPolicy)> {

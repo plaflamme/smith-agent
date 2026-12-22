@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 use crate::{
     card::{
         CardOperationOutcome, Serial,
-        piv::{PivCertificateInfo, PivKeyInfo},
+        piv::{PivCertificateInfo, PivHybridKeyAgreeOutput, PivKeyInfo},
     },
     pinentry::{
         PinProvider, PinRequest, PinVerifyResult, PromptContext, PromptOperation, PromptOrigin,
@@ -35,6 +35,10 @@ pub(super) trait PivSigner {
 pub(super) trait PivSlotSession: PivSigner {
     fn refresh(&mut self) -> Result<Serial, crate::Error>;
     fn read_certificate(&mut self, slot: Slot) -> Result<Option<Vec<u8>>, TransportError>;
+    fn read_data_object(
+        &mut self,
+        tag: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, TransportError>;
     fn slot_policy(&mut self, slot: Slot) -> Option<(PinPolicy, keyroost_piv::TouchPolicy)>;
 }
 
@@ -94,6 +98,25 @@ pub(super) fn read_certificate_in_session(
         Some(cert) => Ok(CardOperationOutcome::Completed(cert)),
         None => Ok(CardOperationOutcome::NotFound),
     }
+}
+
+pub(super) fn read_data_object_in_session(
+    session: &mut (impl PivSlotSession + ?Sized),
+    tag: &[u8],
+    current_serial: Serial,
+    expected_serial: Serial,
+) -> Result<CardOperationOutcome<Option<Zeroizing<Vec<u8>>>>, crate::Error> {
+    if current_serial != expected_serial {
+        tracing::debug!(
+            %expected_serial,
+            %current_serial,
+            "PIV card serial changed"
+        );
+        return Ok(CardOperationOutcome::NotFound);
+    }
+
+    let data = session.read_data_object(tag)?;
+    Ok(CardOperationOutcome::Completed(data))
 }
 
 fn read_slot_certificate(
@@ -317,6 +340,69 @@ pub(super) fn key_agree_in_session(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hybrid_key_agree_in_session(
+    session: &mut (impl PivSlotSession + ?Sized),
+    slot: Slot,
+    key_alg: KeyAlg,
+    current_serial: Serial,
+    expected_serial: Serial,
+    peer_public_key: &[u8],
+    sealing_key_object_tag: Option<&[u8]>,
+    pin_provider: &dyn PinProvider,
+) -> Result<CardOperationOutcome<PivHybridKeyAgreeOutput>, crate::Error> {
+    if current_serial != expected_serial {
+        tracing::debug!(
+            %expected_serial,
+            %current_serial,
+            "PIV card serial changed"
+        );
+        return Ok(CardOperationOutcome::NotFound);
+    }
+
+    let pin_policy = session.slot_policy(slot).map(|(pin, _touch)| pin);
+    tracing::debug!("slot {:?} PIN policy: {:?}", slot, pin_policy);
+
+    let context = PromptContext {
+        operation: PromptOperation::Decrypt,
+        slot: PromptSlot::Piv(slot),
+        origin: PromptOrigin::Unspecified,
+    };
+    let operation = context.operation;
+    match run_with_pin_policy(
+        session,
+        slot,
+        pin_policy,
+        current_serial,
+        pin_provider,
+        context,
+        |s| {
+            let shared_secret = Zeroizing::new(s.key_agree(slot, key_alg, peer_public_key)?);
+            let sealing_key_object = match sealing_key_object_tag {
+                Some(tag) => s.read_data_object(tag)?,
+                None => None,
+            };
+            Ok(PivHybridKeyAgreeOutput {
+                shared_secret,
+                sealing_key_object,
+                pin_policy,
+            })
+        },
+    ) {
+        Ok(Some(value)) => Ok(CardOperationOutcome::Completed(value)),
+        Ok(None) => Ok(CardOperationOutcome::UserCancelled),
+        Err(err) if is_piv_stale_apdu_error(&err) => {
+            tracing::debug!(
+                slot = ?slot,
+                op = %operation,
+                "PIV slot operation failed with stale APDU error: {err}"
+            );
+            Ok(CardOperationOutcome::NotFound)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn decrypt_in_session(
     session: &mut (impl PivSlotSession + ?Sized),
     slot: Slot,
@@ -453,14 +539,14 @@ fn sign_with_policy(
 #[cfg(test)]
 mod tests {
     use super::{
-        PivSigner, PivSlotSession, decrypt_in_session, key_agree_in_session, list_keys_in_session,
-        read_certificate_in_session, read_certificates_in_session, sign_raw_in_session,
-        sign_with_policy,
+        PivSigner, PivSlotSession, decrypt_in_session, hybrid_key_agree_in_session,
+        key_agree_in_session, list_keys_in_session, read_certificate_in_session,
+        read_certificates_in_session, sign_raw_in_session, sign_with_policy,
     };
     use crate::{
         card::{
             CardOperationOutcome, Serial,
-            piv::PivCertificateInfo,
+            piv::{PivCertificateInfo, PivHybridKeyAgreeOutput},
             test_support::{MockPinentry, secret, serial},
         },
         pin_cache::MemoryCachedPinProvider,
@@ -1043,6 +1129,13 @@ mod tests {
                 .get(&slot.key_ref())
                 .cloned()
                 .map(|c| c.to_der().unwrap()))
+        }
+
+        fn read_data_object(
+            &mut self,
+            _tag: &[u8],
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, TransportError> {
+            Ok(None)
         }
 
         fn slot_policy(&mut self, slot: Slot) -> Option<(PinPolicy, TouchPolicy)> {
@@ -1727,5 +1820,180 @@ mod tests {
         );
         assert_eq!(provider_none_custom_pin.pinentry().prompts(), 1);
         assert_eq!(signer_none_custom_pin.verifies, 1);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedPivCall {
+        SlotPolicy(Slot),
+        VerifyPin,
+        KeyAgree(Slot),
+        ReadDataObject(Vec<u8>),
+    }
+
+    struct RecordingPivSlotSession {
+        verified: bool,
+        policy: Option<(PinPolicy, TouchPolicy)>,
+        key_agree_result: Vec<u8>,
+        data_objects: HashMap<Vec<u8>, Vec<u8>>,
+        calls: Vec<RecordedPivCall>,
+    }
+
+    impl RecordingPivSlotSession {
+        fn new(verified: bool, policy: Option<(PinPolicy, TouchPolicy)>) -> Self {
+            Self {
+                verified,
+                policy,
+                key_agree_result: vec![0xA5; 32],
+                data_objects: HashMap::new(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl PivSigner for RecordingPivSlotSession {
+        fn verify_pin(&mut self, pin: &[u8]) -> Result<(), TransportError> {
+            self.calls.push(RecordedPivCall::VerifyPin);
+            if pin == b"123456" {
+                self.verified = true;
+                Ok(())
+            } else {
+                Err(TransportError::PivPinRejected {
+                    tries_remaining: Some(2),
+                })
+            }
+        }
+
+        fn sign(
+            &mut self,
+            _slot: Slot,
+            _alg: KeyAlg,
+            _prepared: &[u8],
+        ) -> Result<Vec<u8>, TransportError> {
+            unreachable!("sign not expected in RecordingPivSlotSession")
+        }
+
+        fn key_agree(
+            &mut self,
+            slot: Slot,
+            _alg: KeyAlg,
+            _peer_public_key: &[u8],
+        ) -> Result<Vec<u8>, TransportError> {
+            self.calls.push(RecordedPivCall::KeyAgree(slot));
+            if !self.verified && !matches!(self.policy, Some((PinPolicy::Never, _))) {
+                return Err(TransportError::PivSecurityNotSatisfied);
+            }
+            Ok(self.key_agree_result.clone())
+        }
+
+        fn decrypt(
+            &mut self,
+            _slot: Slot,
+            _alg: KeyAlg,
+            _ciphertext: &[u8],
+        ) -> Result<Vec<u8>, TransportError> {
+            unreachable!("decrypt not expected in RecordingPivSlotSession")
+        }
+    }
+
+    impl PivSlotSession for RecordingPivSlotSession {
+        fn refresh(&mut self) -> Result<Serial, crate::Error> {
+            Ok(serial(42))
+        }
+
+        fn read_certificate(&mut self, _slot: Slot) -> Result<Option<Vec<u8>>, TransportError> {
+            Ok(None)
+        }
+
+        fn read_data_object(
+            &mut self,
+            tag: &[u8],
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, TransportError> {
+            self.calls
+                .push(RecordedPivCall::ReadDataObject(tag.to_vec()));
+            Ok(self.data_objects.get(tag).cloned().map(Zeroizing::new))
+        }
+
+        fn slot_policy(&mut self, slot: Slot) -> Option<(PinPolicy, TouchPolicy)> {
+            self.calls.push(RecordedPivCall::SlotPolicy(slot));
+            self.policy
+        }
+    }
+
+    #[test]
+    fn hybrid_key_agree_always_policy_verifies_without_cache_then_agrees_then_reads_object() {
+        let tag = [0x5F, 0xC1, 0x21];
+        let mut session =
+            RecordingPivSlotSession::new(false, Some((PinPolicy::Always, TouchPolicy::Never)));
+        session.data_objects.insert(tag.to_vec(), vec![0x5E; 48]);
+        let provider = ExternalCachedPinProvider::new(MockPinentry::new(Some("123456")));
+
+        let outcome = hybrid_key_agree_in_session(
+            &mut session,
+            Slot::Retired(1),
+            KeyAlg::EccP256,
+            serial(42),
+            serial(42),
+            &[0x04; 65],
+            Some(&tag),
+            &provider,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CardOperationOutcome::Completed(PivHybridKeyAgreeOutput {
+                shared_secret: Zeroizing::new(vec![0xA5; 32]),
+                sealing_key_object: Some(Zeroizing::new(vec![0x5E; 48])),
+                pin_policy: Some(PinPolicy::Always),
+            })
+        );
+        assert_eq!(
+            session.calls,
+            vec![
+                RecordedPivCall::SlotPolicy(Slot::Retired(1)),
+                RecordedPivCall::VerifyPin,
+                RecordedPivCall::KeyAgree(Slot::Retired(1)),
+                RecordedPivCall::ReadDataObject(tag.to_vec()),
+            ]
+        );
+        let pin_calls = provider.pinentry().full_calls();
+        assert_eq!(pin_calls.len(), 1);
+        assert!(!pin_calls[0].allow_external_cache);
+    }
+
+    #[test]
+    fn hybrid_key_agree_never_policy_without_tag_runs_key_agree_only() {
+        let mut session =
+            RecordingPivSlotSession::new(false, Some((PinPolicy::Never, TouchPolicy::Never)));
+        let provider = ExternalCachedPinProvider::new(MockPinentry::new(Some("123456")));
+
+        let outcome = hybrid_key_agree_in_session(
+            &mut session,
+            Slot::Retired(1),
+            KeyAlg::EccP256,
+            serial(42),
+            serial(42),
+            &[0x04; 65],
+            None,
+            &provider,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            CardOperationOutcome::Completed(PivHybridKeyAgreeOutput {
+                shared_secret: Zeroizing::new(vec![0xA5; 32]),
+                sealing_key_object: None,
+                pin_policy: Some(PinPolicy::Never),
+            })
+        );
+        assert_eq!(
+            session.calls,
+            vec![
+                RecordedPivCall::SlotPolicy(Slot::Retired(1)),
+                RecordedPivCall::KeyAgree(Slot::Retired(1)),
+            ]
+        );
+        assert_eq!(provider.pinentry().prompts(), 0);
     }
 }
