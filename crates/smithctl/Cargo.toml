@@ -9,6 +9,8 @@ name = "smithctl"
 path = "src/main.rs"
 
 [dependencies]
+age = { version = "0.13", features = ["armor"] }
+bip39 = "2"
 clap = { version = "4", features = ["derive"] }
 getrandom = { version = "0.4", features = ["std"] }
 keyroost-piv = { workspace = true }
@@ -16,10 +18,14 @@ keyroost-transport = { workspace = true }
 ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
 pcsc = "2.9"
+printpdf = "0.7"
+qrcode = { version = "0.14", default-features = false }
 rpassword = "7"
+sha2 = "0.11"
 smith-age-ipc = { path = "../smith-age-ipc" }
 smith-core = { path = "../smith-core" }
 smith-piv-data = { path = "../smith-piv-data", features = ["cert-gen"] }
+subtle = "2"
 x509-cert = { version = "0.3", features = ["builder"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 

@@ -1,4 +1,5 @@
 mod inspect;
+mod paper_key;
 mod provision;
 mod tty;
 
@@ -81,6 +82,16 @@ enum AgeCommand {
         dry_run: bool,
 
         /// Allow overwriting an existing key or certificate in the target slot.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Generate a passphrase-encrypted PQ age paper backup (`<key-name>.pdf`, `.pub`, `.age`).
+    PaperKey {
+        /// Base output path/name without extension (writes `<key-name>.pdf`, `.pub`, and `.age`).
+        key_name: String,
+
+        /// Overwrite existing output files.
         #[arg(long)]
         force: bool,
     },
@@ -187,6 +198,9 @@ fn main() -> ExitCode {
             dry_run,
             force,
         }),
+        Command::Age {
+            command: AgeCommand::PaperKey { key_name, force },
+        } => paper_key::run_paper_key(&key_name, force),
     };
 
     match result {
@@ -247,6 +261,20 @@ mod tests {
             }
             other @ Command::Age { .. } => panic!("unexpected command: {other:?}"),
         }
+
+        let paper = Cli::try_parse_from(["smithctl", "age", "paper-key", "backup-2026", "--force"])
+            .unwrap();
+        match paper.command {
+            Command::Age {
+                command: AgeCommand::PaperKey { key_name, force },
+            } => {
+                assert_eq!(key_name, "backup-2026");
+                assert!(force);
+            }
+            other @ Command::Age { .. } => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["smithctl", "age", "paper-key"]).is_err());
 
         assert!(Cli::try_parse_from(["smithctl", "age", "inspect", "--serial", "0"]).is_err());
         assert!(Cli::try_parse_from(["smithctl", "age", "inspect", "--slot", "9a"]).is_err());

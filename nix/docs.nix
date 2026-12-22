@@ -291,6 +291,12 @@ let
         }
         {
           data = "numbered";
+          name = "smithctl Reference";
+          path = "smithctl.md";
+          src = ../docs/smithctl.md;
+        }
+        {
+          data = "numbered";
           name = "Home Manager Options";
           path = "options.md";
           src = optionsMd;

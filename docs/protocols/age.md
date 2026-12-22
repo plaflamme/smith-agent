@@ -7,7 +7,7 @@ Supported C2SP tagged schemes on PIV retired slots (`82` to `95`):
 - **Classical (`p256tagv2`)**: `age1tag1...` recipients.
 - **Post-quantum hybrid (`mlkem768p256tagv2`)**: `age1tagpq1...` recipients. When every recipient in an encryption operation is post-quantum, the plugin emits the `postquantum` extension label; mixing post-quantum and classical recipients in the same encryption is rejected.
 
-For smart-card operations, `smithd` implements the C2SP [`piv-data`](https://c2sp.org/piv-data) and [`piv-hybrid`](https://c2sp.org/piv-hybrid) specifications to read and unseal existing slot data and hybrid ML-KEM-768 keys from the card (it does not provision or write keys to the card).
+For smart-card operations, `smithd` implements the C2SP [`piv-data`](https://c2sp.org/piv-data) and [`piv-hybrid`](https://c2sp.org/piv-hybrid) specifications to read and unseal existing slot data and hybrid ML-KEM-768 keys from the card (it does not provision or write keys to the card — use [`smithctl`](../smithctl.md) for provisioning).
 
 Exported smart-card identities use `AGE-PLUGIN-SMITH-AGENT-1...` stubs bound to a card serial, PIV slot, and recipient tag.
 
@@ -25,6 +25,38 @@ When `age` is enabled, `smithd` listens on `$XDG_RUNTIME_DIR/smithd/age.socket` 
 3. The default path (`$XDG_RUNTIME_DIR/smithd/age.socket` on Linux or `~/smithd/age.socket` on macOS).
 
 PIN prompts use the `pinentry` binary and PIN cache configured in `smithd`. Because `smithd` manages the smart-card connection, `age` shares the PIV card with `ssh-agent` and `gpg-agent` without PC/SC sharing violations.
+
+## Provisioning
+
+Use the standalone [`smithctl`](../smithctl.md) CLI to create and inspect keys. It talks directly to smart cards over PC/SC (no `smithd` interaction) and prompts for secrets on an interactive TTY only.
+
+### Smart card
+
+Provision a retired PIV slot (`82` to `95`) with a new P-256 key and optional ML-KEM-768 hybrid key (`mlkem768p256tagv2` by default):
+
+```bash
+smithctl age provision --slot 82 --dry-run
+smithctl age provision --slot 82
+```
+
+Inspect provisioned retired slots, policies, `0x5FC121` sealing key status, and `0x5FA100 | slot` `piv-data` metadata:
+
+```bash
+smithctl age inspect
+smithctl age inspect --slot 82 --verify-pin
+```
+
+### Offline
+
+Generate a passphrase-encrypted post-quantum `age` paper backup (`<key-name>.pdf`, `<key-name>.pub`, and `<key-name>.age`) with a vector QR code, SHA-256 checksums, and recovery steps:
+
+```bash
+smithctl age paper-key recovery-key
+```
+
+Leave the passphrase prompt blank to auto-generate a 10-word dash-separated BIP-39 passphrase printed once to stdout, or enter a passphrase manually (never printed or embedded in the PDF).
+
+Print `<key-name>.pdf` on good-quality paper, write the passphrase manually in the blank box on the printed page, and store the resulting page safely.
 
 ## Usage
 
