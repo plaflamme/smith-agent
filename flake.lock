@@ -2,11 +2,11 @@
   "nodes": {
     "crane": {
       "locked": {
-        "lastModified": 1787326676,
-        "narHash": "sha256-lWhBbBvC05/xwivKBBiM2YNizpmgqCgyOIzomvRuwxs=",
+        "lastModified": 1797626930,
+        "narHash": "sha256-nyuiKlVSUR0uSPxoChkjRiOyr9zib9OAqIDFeCLYntU=",
         "owner": "ipetkov",
         "repo": "crane",
-        "rev": "692f7e9ef2ece8125b466f66f2af532b3edaed0d",
+        "rev": "d34be037e76a38deabf3b0e5605781e667f806f0",
         "type": "github"
       },
       "original": {
@@ -371,42 +371,18 @@
     },
     "root": {
       "inputs": {
+        "crane": "crane",
         "flake-parts": "flake-parts",
         "home-manager": "home-manager",
         "keyroost": "keyroost",
         "nix-darwin": "nix-darwin",
         "nix-wrapper-modules": "nix-wrapper-modules",
         "nixpkgs": "nixpkgs_2",
-        "rust-flake": "rust-flake",
         "rust-overlay": "rust-overlay",
         "sftcrd": "sftcrd"
       }
     },
     "rust-flake": {
-      "inputs": {
-        "crane": "crane",
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "rust-overlay": [
-          "rust-overlay"
-        ]
-      },
-      "locked": {
-        "lastModified": 1788207360,
-        "narHash": "sha256-wn/LGeHDVgqzSB0vCYZPPTp9Fzjw5/d465VAXXIhjNo=",
-        "owner": "juspay",
-        "repo": "rust-flake",
-        "rev": "ae133ab42d622ac17d4847480422574f51f61e9a",
-        "type": "github"
-      },
-      "original": {
-        "owner": "juspay",
-        "repo": "rust-flake",
-        "type": "github"
-      }
-    },
-    "rust-flake_2": {
       "inputs": {
         "crane": "crane_2",
         "nixpkgs": [
@@ -480,7 +456,7 @@
         "nix-darwin": "nix-darwin_2",
         "nix-wrapper-modules": "nix-wrapper-modules_2",
         "nixpkgs": "nixpkgs_4",
-        "rust-flake": "rust-flake_2",
+        "rust-flake": "rust-flake",
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
