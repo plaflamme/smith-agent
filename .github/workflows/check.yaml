@@ -37,10 +37,13 @@ jobs:
           nix build -L
       - run: |
           set -Eeu
-          checks=$(nix flake show --json | jq -r '.checks["${{ matrix.system }}"] | keys | map(select(startswith("e2e-") | not) | ".#checks.${{ matrix.system }}." + .) | join(" ")')
-          if [ -n "$checks" ]; then
-            nix build -L $checks
-          fi
+          checks=$(nix eval --json '.#checks.${{ matrix.system }}' --apply builtins.attrNames | jq -r 'map(select(startswith("e2e-") | not)) | .[]')
+          for c in $checks;
+          do
+            echo "::group::${c}"
+            nix build -L ".#checks.${{ matrix.system }}.${c}"
+            echo "::endgroup::"
+          done
 
   e2e:
     needs:
@@ -72,7 +75,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           system="${{ matrix.system }}"
-          flake_json="$(nix flake show --json)"
           failed=()
 
           while IFS= read -r check; do
@@ -83,7 +85,7 @@ jobs:
               failed+=("${check}")
             fi
             echo "::endgroup::"
-          done < <(jq -r --arg sys "$system" '.checks[$sys] // {} | keys[] | select(startswith("e2e-"))' <<<"$flake_json")
+          done < <(nix eval --json ".#checks.${system}" --apply builtins.attrNames | jq -r 'map(select(startswith("e2e-"))) | .[]')
 
           while IFS= read -r app; do
             [ -n "$app" ] || continue
@@ -93,7 +95,7 @@ jobs:
               failed+=("${app}")
             fi
             echo "::endgroup::"
-          done < <(jq -r --arg sys "$system" '.apps[$sys] // {} | keys[] | select(startswith("e2e-"))' <<<"$flake_json")
+          done < <(nix eval --json ".#apps.${system}" --apply builtins.attrNames | jq -r 'map(select(startswith("e2e-"))) | .[]')
 
           if [ "${#failed[@]}" -gt 0 ]; then
             echo "Failed e2e checks: ${failed[*]}"
