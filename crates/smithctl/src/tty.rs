@@ -10,17 +10,17 @@ use zeroize::Zeroizing;
 /// # Errors
 ///
 /// Returns an error if stdin is not a terminal, reading fails, or the entered
-/// PIN is empty.
-pub fn prompt_pin(prompt: &str) -> Result<Zeroizing<String>, String> {
+/// value is empty.
+pub fn prompt_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
     if !io::stdin().is_terminal() {
-        return Err("--verify-pin requires an interactive terminal (stdin is not a TTY)".into());
+        return Err("secret prompt requires an interactive terminal (stdin is not a TTY)".into());
     }
 
-    let pin = rpassword::prompt_password(prompt)
+    let secret = rpassword::prompt_password(prompt)
         .map(Zeroizing::new)
-        .map_err(|err| format!("failed to read PIN: {err}"))?;
-    if pin.is_empty() {
-        return Err("PIN cannot be empty".into());
+        .map_err(|err| format!("failed to read secret: {err}"))?;
+    if secret.is_empty() {
+        return Err("input cannot be empty".into());
     }
-    Ok(pin)
+    Ok(secret)
 }

@@ -1,4 +1,5 @@
 mod inspect;
+mod provision;
 mod tty;
 
 use std::process::ExitCode;
@@ -8,6 +9,9 @@ use keyroost_transport::PivSession;
 use smith_core::card::{PivRetiredSlot, Serial, parse_piv_slot};
 
 use inspect::{LiveInspectSession, all_retired_slots, collect_reports, inspect_card};
+use provision::{
+    MgmtAlgArg, PinPolicyArg, ProvisionOptions, Scheme, TouchPolicyArg, run_provision,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,6 +49,41 @@ enum AgeCommand {
         #[arg(long)]
         verify_pin: bool,
     },
+
+    /// Provision a retired PIV slot for C2SP piv-data/piv-hybrid age decryption.
+    Provision {
+        /// Target retired PIV slot (82-95 or retired1-retired20).
+        #[arg(long, value_parser = parse_retired_slot)]
+        slot: PivRetiredSlot,
+
+        /// Recipient scheme to provision.
+        #[arg(long, value_enum, default_value_t = Scheme::MlKem768P256TagV2)]
+        scheme: Scheme,
+
+        /// PIV PIN policy for the generated slot key.
+        #[arg(long, value_enum, default_value_t = PinPolicyArg::Once)]
+        pin_policy: PinPolicyArg,
+
+        /// PIV touch policy for the generated slot key.
+        #[arg(long, value_enum, default_value_t = TouchPolicyArg::Always)]
+        touch_policy: TouchPolicyArg,
+
+        /// Override the slot 9B management key algorithm (auto-detected from card metadata when available).
+        #[arg(long, value_enum)]
+        mgmt_alg: Option<MgmtAlgArg>,
+
+        /// Select the card matching this serial number (decimal or 0x-prefixed hex).
+        #[arg(long)]
+        serial: Option<Serial>,
+
+        /// Print the provisioning plan without modifying the card (prompts for PIN if needed to check 0x5FC121).
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Allow overwriting an existing key or certificate in the target slot.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn parse_retired_slot(s: &str) -> Result<PivRetiredSlot, String> {
@@ -62,7 +101,7 @@ fn run_inspect(
     verify_pin: bool,
 ) -> Result<(), String> {
     let pin = if verify_pin {
-        Some(tty::prompt_pin("PIV PIN: ")?)
+        Some(tty::prompt_secret("PIV PIN: ")?)
     } else {
         None
     };
@@ -126,6 +165,28 @@ fn main() -> ExitCode {
                     verify_pin,
                 },
         } => run_inspect(serial, slot, verify_pin),
+        Command::Age {
+            command:
+                AgeCommand::Provision {
+                    slot,
+                    scheme,
+                    pin_policy,
+                    touch_policy,
+                    mgmt_alg,
+                    serial,
+                    dry_run,
+                    force,
+                },
+        } => run_provision(&ProvisionOptions {
+            slot,
+            scheme,
+            pin_policy: pin_policy.into_piv(),
+            touch_policy: touch_policy.into_piv(),
+            mgmt_alg_override: mgmt_alg.map(MgmtAlgArg::into_piv),
+            serial_filter: serial,
+            dry_run,
+            force,
+        }),
     };
 
     match result {
@@ -167,6 +228,7 @@ mod tests {
                 assert_eq!(slot.map(PivRetiredSlot::key_ref), Some(0x82));
                 assert!(verify_pin);
             }
+            other @ Command::Age { .. } => panic!("unexpected command: {other:?}"),
         }
 
         let no_flags = Cli::try_parse_from(["smithctl", "age", "inspect"]).unwrap();
@@ -183,10 +245,102 @@ mod tests {
                 assert_eq!(slot, None);
                 assert!(!verify_pin);
             }
+            other @ Command::Age { .. } => panic!("unexpected command: {other:?}"),
         }
 
         assert!(Cli::try_parse_from(["smithctl", "age", "inspect", "--serial", "0"]).is_err());
         assert!(Cli::try_parse_from(["smithctl", "age", "inspect", "--slot", "9a"]).is_err());
         assert!(Cli::try_parse_from(["smithctl", "age", "inspect", "--slot", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_age_provision_defaults_and_flags() {
+        let defaults =
+            Cli::try_parse_from(["smithctl", "age", "provision", "--slot", "82"]).unwrap();
+        match defaults.command {
+            Command::Age {
+                command:
+                    AgeCommand::Provision {
+                        slot,
+                        scheme,
+                        pin_policy,
+                        touch_policy,
+                        mgmt_alg,
+                        serial,
+                        dry_run,
+                        force,
+                    },
+            } => {
+                assert_eq!(slot.key_ref(), 0x82);
+                assert_eq!(scheme, Scheme::MlKem768P256TagV2);
+                assert_eq!(pin_policy, PinPolicyArg::Once);
+                assert_eq!(touch_policy, TouchPolicyArg::Always);
+                assert_eq!(mgmt_alg, None);
+                assert_eq!(serial, None);
+                assert!(!dry_run);
+                assert!(!force);
+            }
+            other @ Command::Age { .. } => panic!("unexpected command: {other:?}"),
+        }
+
+        let explicit = Cli::try_parse_from([
+            "smithctl",
+            "age",
+            "provision",
+            "--slot",
+            "retired2",
+            "--scheme",
+            "p256tagv2",
+            "--pin-policy",
+            "never",
+            "--touch-policy",
+            "cached",
+            "--mgmt-alg",
+            "aes192",
+            "--serial",
+            "0x10",
+            "--dry-run",
+            "--force",
+        ])
+        .unwrap();
+        match explicit.command {
+            Command::Age {
+                command:
+                    AgeCommand::Provision {
+                        slot,
+                        scheme,
+                        pin_policy,
+                        touch_policy,
+                        mgmt_alg,
+                        serial,
+                        dry_run,
+                        force,
+                    },
+            } => {
+                assert_eq!(slot.key_ref(), 0x83);
+                assert_eq!(scheme, Scheme::P256TagV2);
+                assert_eq!(pin_policy, PinPolicyArg::Never);
+                assert_eq!(touch_policy, TouchPolicyArg::Cached);
+                assert_eq!(mgmt_alg, Some(MgmtAlgArg::Aes192));
+                assert_eq!(serial, Serial::new(0x10));
+                assert!(dry_run);
+                assert!(force);
+            }
+            other @ Command::Age { .. } => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["smithctl", "age", "provision", "--slot", "9a"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "smithctl",
+                "age",
+                "provision",
+                "--slot",
+                "82",
+                "--scheme",
+                "invalid",
+            ])
+            .is_err()
+        );
     }
 }
