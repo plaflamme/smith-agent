@@ -12,11 +12,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    rust-flake = {
-      url = "github:juspay/rust-flake";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
+    crane.url = "github:ipetkov/crane";
     keyroost.url = "github:framefilter/keyroost/v0.17.0";
     sftcrd.url = "github:plaflamme/sftcrd/v0.2.4";
     home-manager = {
@@ -38,6 +34,8 @@
       self,
       nixpkgs,
       flake-parts,
+      rust-overlay,
+      crane,
       keyroost,
       sftcrd,
       home-manager,
@@ -78,11 +76,6 @@
         "aarch64-darwin"
       ];
 
-      imports = [
-        inputs.rust-flake.flakeModules.default
-        inputs.rust-flake.flakeModules.nixpkgs
-      ];
-
       flake = {
         homeModules = {
           smith-agent = smithAgentModule;
@@ -115,72 +108,29 @@
         }@inputs:
         let
           keyroostctl = keyroost.packages.${system}.keyroostctl;
-          craneLib = config.rust-project.crane-lib;
-          src = config.rust-project.src;
-          rustdoc = craneLib.cargoDoc (
-            config.rust-project.crates.smith-agent.crane.args
-            // {
-              inherit src;
-              pname = "smith-agent-rustdoc";
-              cargoArtifacts = craneLib.buildDepsOnly (
-                config.rust-project.crates.smith-agent.crane.args
-                // {
-                  inherit src;
-                  pname = "smith-agent-rustdoc-deps";
-                }
-              );
-              cargoDocExtraArgs = "--workspace --no-deps";
-              RUSTDOCFLAGS = "-Z unstable-options --enable-index-page";
-            }
-          );
+          crates = import ./nix/crates.nix {
+            inherit self pkgs crane;
+            inherit (pkgs) lib;
+          };
           smith-agent = config.packages.smith-agent;
         in
         {
-          formatter = pkgs.nixfmt-tree;
-
-          rust-project = {
-            src = pkgs.lib.cleanSourceWith {
-              src = self;
-              filter = path: type: (pkgs.lib.hasSuffix ".cddl" path) || (craneLib.filterCargoSources path type);
-            };
-            defaults = {
-              perCrate = {
-                crane = {
-                  args = {
-                    nativeBuildInputs = [ pkgs.pkg-config ];
-                    buildInputs = [ pkgs.pcsclite ];
-                  };
-                };
-              };
-            };
-            crates = {
-              smith-agent = {
-                crane = {
-                  args = {
-                    meta.mainProgram = "smithd";
-                  };
-                };
-              };
-              age-plugin-smith-agent = {
-                crane = {
-                  args = {
-                    nativeBuildInputs = pkgs.lib.mkForce [ ];
-                    buildInputs = pkgs.lib.mkForce [ ];
-                  };
-                };
-              };
-            };
+          _module.args.pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ (import rust-overlay) ];
           };
 
-          packages = {
+          formatter = pkgs.nixfmt-tree;
+
+          packages = crates.packages // {
             default = smith-agent;
             docs = pkgs.callPackage ./nix/docs.nix {
               inherit
                 self
                 nix-wrapper-modules
                 smithAgentModule
-                rustdoc
                 ;
+              inherit (crates) rustdoc;
             };
           };
 
@@ -197,7 +147,7 @@
                   ;
               };
             in
-            { } // (import ./nix/checks/e2e.nix ctx) // (removeAttrs config.packages [ "default" ]);
+            crates.checks // (import ./nix/checks/e2e.nix ctx) // (removeAttrs config.packages [ "default" ]);
 
           apps = import ./nix/apps (
             inputs
@@ -211,7 +161,7 @@
             }
           );
 
-          devShells.default = config.devShells.rust;
+          devShells.default = crates.devShell;
         };
     };
 }
