@@ -1,0 +1,28 @@
+[package]
+name = "smithctl"
+version.workspace = true
+edition.workspace = true
+description = "Direct PC/SC provisioning and inspection CLI for C2SP piv-data/piv-hybrid age slots"
+
+[[bin]]
+name = "smithctl"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+keyroost-transport = { workspace = true }
+rpassword = "7"
+smith-age-ipc = { path = "../smith-age-ipc" }
+smith-core = { path = "../smith-core" }
+smith-piv-data = { path = "../smith-piv-data" }
+x509-cert = "0.3"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
+smith-piv-data = { path = "../smith-piv-data", features = ["cert-gen"] }
+x509-cert = { version = "0.3", features = ["builder"] }
+
+[lints]
+workspace = true

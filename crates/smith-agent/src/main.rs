@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use clap::Parser;
 
-use crate::cli::{Cli, PinCacheMode, harden_process_memory, resolve_pin_cache, resolve_piv_slots};
+use crate::cli::{Cli, PinCacheMode, resolve_pin_cache, resolve_piv_slots};
 use crate::config::{
     probe_openpgp_identities, probe_piv_identities, probe_presence, resolve_config,
     resolve_piv_probe_slots, select_readers,
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_level(opts.verbosity)
         .init();
 
-    harden_process_memory();
+    smith_core::harden_process_memory();
 
     let pin_cache_strategy =
         resolve_pin_cache(opts.pin_cache, opts.pin_cache_ttl, opts.pin_cache_max_ttl)?;
