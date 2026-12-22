@@ -2533,7 +2533,10 @@ dependencies = [
 name = "smith-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
+ "cipher",
+ "des",
  "ed25519-dalek",
  "getrandom",
  "keyroost-openpgp",
@@ -2545,6 +2548,7 @@ dependencies = [
  "rsa",
  "secrecy",
  "sha2 0.11.3",
+ "subtle",
  "tokio",
  "tracing",
  "x509-cert",
