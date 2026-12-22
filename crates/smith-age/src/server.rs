@@ -190,6 +190,7 @@ async fn resolve_stub_recipient(
                         parsed
                     }
                     Err(err) => {
+                        let err = AgeError::from(err);
                         let cached = CachedCertError {
                             code: err.error_code(),
                             message: err.to_string(),
@@ -341,47 +342,58 @@ mod tests {
     use x509_cert::builder::Builder;
     use zeroize::Zeroizing;
 
-    use crate::{
-        piv::{
-            HybridKeyAgreeOutput,
-            cert::build_hybrid_cert_for_test,
-            data::{
-                SEALING_KEY_OBJECT_TAG, p256_spki_binding, slot_data_object_tag,
-                test_helpers::{
-                    build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
-                },
-            },
+    use smith_piv_data::{
+        cert::build_self_signed_piv_cert,
+        data::{
+            PIV_HYBRID_ENTRY_NAME, PivDataBuilder, SEALING_KEY_OBJECT_TAG, SealingKey,
+            encode_rfc9935_seed_der, slot_data_object_tag,
         },
+    };
+
+    use crate::{
+        piv::HybridKeyAgreeOutput,
         stub::{Stub, StubBinding, stub_from_piv},
         tag::{mlkem768p256::Recipient as HybridRecipient, p256::Recipient},
     };
 
     use super::*;
 
-    fn build_x509_cert(secret_key: &p256::SecretKey, cn: &str) -> x509_cert::Certificate {
-        let public_key = secret_key.public_key();
+    fn test_cert_metadata(
+        cn: &str,
+    ) -> (
+        x509_cert::name::Name,
+        x509_cert::serial_number::SerialNumber,
+        x509_cert::time::Validity,
+    ) {
         let subject: x509_cert::name::Name = format!("CN={cn},O=SomeOrg,C=CA")
             .parse()
             .expect("valid subject");
+        let serial_number = x509_cert::serial_number::SerialNumber::new(&[0x01, 0x02, 0x03, 0x04])
+            .expect("valid serial");
         let validity = x509_cert::time::Validity::<x509_cert::certificate::Rfc5280>::new(
             x509_cert::time::Time::UtcTime(
                 x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
                     1_700_000_000,
                 ))
-                .unwrap(),
+                .expect("valid notBefore"),
             ),
             x509_cert::time::Time::UtcTime(
-                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_hours(
-                    500_000,
+                x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
+                    2_000_000_000,
                 ))
-                .unwrap(),
+                .expect("valid notAfter"),
             ),
         );
+        (subject, serial_number, validity)
+    }
+
+    fn build_x509_cert(secret_key: &p256::SecretKey, cn: &str) -> x509_cert::Certificate {
+        let public_key = secret_key.public_key();
+        let (subject, serial_number, validity) = test_cert_metadata(cn);
 
         x509_cert::builder::CertificateBuilder::new(
             x509_cert::builder::profile::cabf::Root::new(false, subject).expect("valid root"),
-            x509_cert::serial_number::SerialNumber::new(&[0x01, 0x02, 0x03, 0x04])
-                .expect("valid serial"),
+            serial_number,
             validity,
             x509_cert::spki::SubjectPublicKeyInfo::from_key(&public_key).expect("valid spki"),
         )
@@ -629,33 +641,44 @@ mod tests {
         let ek_pq = DecapsulationKey768::from_seed(Seed::from(seed_bytes))
             .encapsulation_key()
             .clone();
-        let cert = build_hybrid_cert_for_test(&secret_key, &ek_pq, cn);
-        let binding = p256_spki_binding(&public_key);
-        let seed_der = build_rfc9935_seed_der(&seed_bytes);
+        let signing_key = p256::ecdsa::SigningKey::from(&secret_key);
+        let (subject, serial_number, validity) = test_cert_metadata(cn);
+        let cert = build_self_signed_piv_cert(
+            &public_key,
+            Some(&ek_pq),
+            subject,
+            serial_number,
+            validity,
+            |digest| {
+                p256::ecdsa::signature::hazmat::PrehashSigner::sign_prehash(&signing_key, digest)
+                    .map_err(|e| smith_piv_data::PivDataError::Crypto(e.to_string()))
+            },
+        )
+        .expect("build hybrid cert");
+        let seed_der = encode_rfc9935_seed_der(&SecretBox::new(Box::new(seed_bytes))).unwrap();
 
         let (piv_data, sealing_key_object) = if sealed {
-            let sealing_key = [seed_byte ^ 0x5A; 32];
-            let sealed_val = seal_for_test(
-                slot_data_object_tag(slot),
-                &binding,
-                "c2sp.org/piv-hybrid",
-                [0x22; 12],
-                &seed_der,
-                &sealing_key,
-            );
+            let sealing_key =
+                SealingKey::from_bytes(SecretBox::new(Box::new([seed_byte ^ 0x5A; 32])));
             (
-                Some(build_piv_data(
-                    &binding,
-                    &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)],
-                )),
-                Some(build_iris_tlv(&sealing_key)),
+                Some(
+                    PivDataBuilder::new(slot, &public_key)
+                        .add_sealed(PIV_HYBRID_ENTRY_NAME, &seed_der)
+                        .encode(Some(&sealing_key))
+                        .unwrap()
+                        .to_vec(),
+                ),
+                Some(sealing_key.to_tlv().to_vec()),
             )
         } else {
             (
-                Some(build_piv_data(
-                    &binding,
-                    &[(b"c2sp.org/piv-hybrid", 0x00, &seed_der)],
-                )),
+                Some(
+                    PivDataBuilder::new(slot, &public_key)
+                        .add_plaintext(PIV_HYBRID_ENTRY_NAME, &seed_der)
+                        .encode(None)
+                        .unwrap()
+                        .to_vec(),
+                ),
                 None,
             )
         };

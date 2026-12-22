@@ -1,10 +1,6 @@
-//! Smart-card PIV backend abstractions, certificate parsing, C2SP `piv-data`
-//! unsealing, and PIV-backed HPKE KEM adapters.
+//! Smart-card PIV backend abstractions and PIV-backed HPKE KEM adapters.
 
-pub(crate) mod cert;
-pub(crate) mod data;
 pub(crate) mod kem;
-mod tlv;
 
 use smith_core::{
     BoxFuture,
@@ -16,7 +12,7 @@ use smith_core::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) use cert::ParsedPivCertificate;
+pub(crate) use smith_piv_data::cert::ParsedPivCertificate;
 
 /// All 20 PIV retired key management slots (`0x82..=0x95`) scanned for age identities.
 pub const AGE_PIV_SLOTS: &[Slot] = &[

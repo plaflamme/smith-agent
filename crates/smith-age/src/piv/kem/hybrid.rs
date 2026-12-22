@@ -11,15 +11,14 @@ use sha3::{Digest, Sha3_256};
 use smith_core::{card::CardOperationOutcome, secrecy::ExposeSecret};
 use zeroize::Zeroizing;
 
+use smith_piv_data::data::{
+    PivData, SEALING_KEY_OBJECT_TAG, SealingKey, open_and_verify_hybrid_key, p256_spki_binding,
+    slot_data_object_tag,
+};
+
 use crate::{
     error::AgeError,
-    piv::{
-        AgePivBackend,
-        data::{
-            PivData, SEALING_KEY_OBJECT_TAG, SealingKey, open_and_verify_hybrid_key,
-            p256_spki_binding, slot_data_object_tag,
-        },
-    },
+    piv::AgePivBackend,
     stub::{Stub, stub_serial, stub_slot},
     tag::mlkem768p256::{CT_PQ_LEN, EK_PQ_LEN, Recipient, RecipientLine},
 };
@@ -195,14 +194,11 @@ mod tests {
     };
     use zeroize::Zeroizing;
 
+    use smith_piv_data::data::{PIV_HYBRID_ENTRY_NAME, PivDataBuilder, encode_rfc9935_seed_der};
+
     use super::*;
     use crate::{
-        piv::{
-            HybridKeyAgreeOutput,
-            data::test_helpers::{
-                build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
-            },
-        },
+        piv::HybridKeyAgreeOutput,
         stub::{StubBinding, stub_from_piv},
     };
 
@@ -332,7 +328,7 @@ mod tests {
         let ek_pq = DecapsulationKey768::from_seed(Seed::from(seed_bytes))
             .encapsulation_key()
             .clone();
-        let seed_der = build_rfc9935_seed_der(&seed_bytes);
+        let seed_der = encode_rfc9935_seed_der(&SecretBox::new(Box::new(seed_bytes))).unwrap();
 
         let recipient = Recipient::from_keys(&ek_pq, &public_key);
         let stub = stub_from_piv(
@@ -346,21 +342,14 @@ mod tests {
         let file_key = FileKey::init_with_mut(|fk| rng.fill(fk));
         let line = recipient.wrap_file_key(&file_key, &mut rng);
 
-        let binding = p256_spki_binding(&public_key);
-
         // 1. Sealed (PIN=once) with sealing key object
-        let sealing_key = [0x6Au8; 32];
-        let sealed_val = seal_for_test(
-            slot_data_object_tag(stub_slot(&stub)),
-            &binding,
-            "c2sp.org/piv-hybrid",
-            [0x11u8; 12],
-            &seed_der,
-            &sealing_key,
-        );
-        let sealed_piv_data =
-            build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)]);
-        let sealing_tlv = build_iris_tlv(&sealing_key);
+        let sealing_key = SealingKey::from_bytes(SecretBox::new(Box::new([0x6Au8; 32])));
+        let sealed_piv_data = PivDataBuilder::new(stub_slot(&stub), &public_key)
+            .add_sealed(PIV_HYBRID_ENTRY_NAME, &seed_der)
+            .encode(Some(&sealing_key))
+            .unwrap()
+            .to_vec();
+        let sealing_tlv = sealing_key.to_tlv().to_vec();
 
         let sealed_backend = Arc::new(MockHybridPivBackend::new(
             secret_key.clone(),
@@ -388,7 +377,11 @@ mod tests {
         );
 
         // 2. Plaintext (PIN=never) without sealing key object
-        let plain_piv_data = build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x00, &seed_der)]);
+        let plain_piv_data = PivDataBuilder::new(stub_slot(&stub), &public_key)
+            .add_plaintext(PIV_HYBRID_ENTRY_NAME, &seed_der)
+            .encode(None)
+            .unwrap()
+            .to_vec();
         let plain_backend = Arc::new(MockHybridPivBackend::new(
             secret_key,
             MockOutcome::Ok,
@@ -420,7 +413,7 @@ mod tests {
         let ek_pq = DecapsulationKey768::from_seed(Seed::from(seed_bytes))
             .encapsulation_key()
             .clone();
-        let seed_der = build_rfc9935_seed_der(&seed_bytes);
+        let seed_der = encode_rfc9935_seed_der(&SecretBox::new(Box::new(seed_bytes))).unwrap();
 
         let recipient = Recipient::from_keys(&ek_pq, &public_key);
         let stub = stub_from_piv(
@@ -434,20 +427,18 @@ mod tests {
         let file_key = FileKey::init_with_mut(|fk| rng.fill(fk));
         let line = recipient.wrap_file_key(&file_key, &mut rng);
 
-        let binding = p256_spki_binding(&public_key);
-        let plain_piv_data = build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x00, &seed_der)]);
-        let sealing_key = [0x7Au8; 32];
-        let sealed_val = seal_for_test(
-            slot_data_object_tag(stub_slot(&stub)),
-            &binding,
-            "c2sp.org/piv-hybrid",
-            [0x13u8; 12],
-            &seed_der,
-            &sealing_key,
-        );
-        let sealed_piv_data =
-            build_piv_data(&binding, &[(b"c2sp.org/piv-hybrid", 0x01, &sealed_val)]);
-        let sealing_tlv = build_iris_tlv(&sealing_key);
+        let plain_piv_data = PivDataBuilder::new(stub_slot(&stub), &public_key)
+            .add_plaintext(PIV_HYBRID_ENTRY_NAME, &seed_der)
+            .encode(None)
+            .unwrap()
+            .to_vec();
+        let sealing_key = SealingKey::from_bytes(SecretBox::new(Box::new([0x7Au8; 32])));
+        let sealed_piv_data = PivDataBuilder::new(stub_slot(&stub), &public_key)
+            .add_sealed(PIV_HYBRID_ENTRY_NAME, &seed_der)
+            .encode(Some(&sealing_key))
+            .unwrap()
+            .to_vec();
+        let sealing_tlv = sealing_key.to_tlv().to_vec();
 
         // 1. Missing piv-data fails before hybrid_key_agree (0 PIN/ECDH calls)
         let missing = Arc::new(MockHybridPivBackend::new(

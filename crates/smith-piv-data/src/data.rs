@@ -1,7 +1,7 @@
-//! Read-only C2SP `piv-data` (`0x5fa100 | slot`) parser and AES-256-GCM
-//! unsealer.
+//! C2SP `piv-data` (`0x5fa100 | slot`) parser, encoder, and AES-256-GCM
+//! sealer/unsealer.
 //!
-//! Implements the read path of [`c2sp.org/piv-data`](https://c2sp.org/piv-data)
+//! Implements the read and write paths of [`c2sp.org/piv-data`](https://c2sp.org/piv-data)
 //! and the `c2sp.org/piv-hybrid` entry format from
 //! [`c2sp.org/piv-hybrid`](https://c2sp.org/piv-hybrid).
 
@@ -11,7 +11,10 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use ml_kem::{DecapsulationKey768, EncapsulationKey768, pkcs8::DecodePrivateKey};
+use ml_kem::{
+    DecapsulationKey768, EncapsulationKey768, Seed,
+    pkcs8::{DecodePrivateKey, EncodePrivateKey},
+};
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
 use smith_core::{
@@ -19,20 +22,21 @@ use smith_core::{
     secrecy::{ExposeSecret, SecretBox, SecretSlice},
 };
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
-use crate::error::AgeError;
+use crate::error::PivDataError;
 
-use super::tlv::iter_ber_tlv;
+use crate::tlv::{encode_ber_tlv, iter_ber_tlv};
 
 /// Magic header prefix for C2SP `piv-data` slot data objects.
 const PIV_DATA_MAGIC: &[u8; 17] = b"c2sp.org/piv-data";
 
 /// Entry name for C2SP `piv-hybrid` ML-KEM-768 private seeds stored in `piv-data`.
-const PIV_HYBRID_ENTRY_NAME: &str = "c2sp.org/piv-hybrid";
+pub const PIV_HYBRID_ENTRY_NAME: &str = "c2sp.org/piv-hybrid";
 
 /// PIV data object tag where `c2sp.org/piv-data` stores the PIN-protected
 /// AES-256-GCM sealing key (NIST SP 800-73 Cardholder Iris Images, `0x5FC121`).
-pub(crate) const SEALING_KEY_OBJECT_TAG: [u8; 3] = [0x5F, 0xC1, 0x21];
+pub const SEALING_KEY_OBJECT_TAG: [u8; 3] = [0x5F, 0xC1, 0x21];
 
 /// Byte length of the SHA-256 SPKI binding in a `piv-data` header.
 const BINDING_LEN: usize = 32;
@@ -56,7 +60,7 @@ const SEALING_KEY_OUTER_TAG: u8 = 0xE1;
 const SEALING_KEY_TAG: u8 = 0xC1;
 
 /// Required byte length of the AES-256-GCM sealing key in tag `0xC1`.
-const SEALING_KEY_LEN: usize = 32;
+pub const SEALING_KEY_LEN: usize = 32;
 
 /// 32-byte AES-256-GCM sealing key defined by `c2sp.org/piv-data`.
 ///
@@ -66,9 +70,36 @@ const SEALING_KEY_LEN: usize = 32;
 /// cannot be confused with other 32-byte values (such as SPKI bindings) or
 /// logged.
 #[derive(Debug)]
-pub(crate) struct SealingKey(SecretBox<[u8; SEALING_KEY_LEN]>);
+pub struct SealingKey(SecretBox<[u8; SEALING_KEY_LEN]>);
 
 impl SealingKey {
+    /// Wrap a 32-byte AES-256-GCM sealing key in a zeroizing [`SealingKey`].
+    #[must_use]
+    pub const fn from_bytes(key: SecretBox<[u8; SEALING_KEY_LEN]>) -> Self {
+        Self(key)
+    }
+
+    /// Encode this sealing key into the BER-TLV payload for the PIN-protected
+    /// Cardholder Iris Images object (`0x5FC121`): `E1 22 C1 20 <32-byte key>`.
+    ///
+    /// The returned buffer is zeroized on drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if encoding the fixed-length 32-byte TLV fails, which is
+    /// infallible.
+    #[must_use]
+    pub fn to_tlv(&self) -> Zeroizing<Vec<u8>> {
+        let inner = Zeroizing::new(
+            encode_ber_tlv(&[SEALING_KEY_TAG], self.as_bytes())
+                .expect("32-byte sealing key fits in BER-TLV"),
+        );
+        Zeroizing::new(
+            encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &inner)
+                .expect("34-byte inner container fits in BER-TLV"),
+        )
+    }
+
     /// Decode the 32-byte AES-256-GCM sealing key from the BER-TLV payload of
     /// the PIN-protected sealing key object (`0x5FC121`, Cardholder Iris
     /// Images).
@@ -79,12 +110,12 @@ impl SealingKey {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidPivData`] if the BER-TLV structure is
+    /// Returns [`PivDataError::InvalidPivData`] if the BER-TLV structure is
     /// malformed, `0xE1` is missing or duplicated, `0xC1` is missing or
     /// duplicated, or the `0xC1` value is not exactly 32 bytes.
-    pub(crate) fn from_tlv(bytes: &[u8]) -> Result<Self, AgeError> {
+    pub fn from_tlv(bytes: &[u8]) -> Result<Self, PivDataError> {
         if bytes.is_empty() {
-            return Err(AgeError::InvalidPivData(
+            return Err(PivDataError::InvalidPivData(
                 "sealing key object (0x5fc121) is empty".into(),
             ));
         }
@@ -93,7 +124,7 @@ impl SealingKey {
         let key_bytes = find_unique_tlv(inner, SEALING_KEY_TAG, "0xC1 sealing key")?;
 
         if key_bytes.len() != SEALING_KEY_LEN {
-            return Err(AgeError::InvalidPivData(format!(
+            return Err(PivDataError::InvalidPivData(format!(
                 "0xC1 sealing key must be {SEALING_KEY_LEN} bytes, got {}",
                 key_bytes.len()
             )));
@@ -104,11 +135,6 @@ impl SealingKey {
                 buf.copy_from_slice(key_bytes);
             },
         )))
-    }
-
-    #[cfg(test)]
-    fn from_raw_for_test(bytes: [u8; SEALING_KEY_LEN]) -> Self {
-        Self(SecretBox::new(Box::new(bytes)))
     }
 
     fn as_bytes(&self) -> &[u8; SEALING_KEY_LEN] {
@@ -123,25 +149,27 @@ fn find_unique_tlv<'a>(
     bytes: &'a [u8],
     expected_tag: u8,
     label: &str,
-) -> Result<&'a [u8], AgeError> {
+) -> Result<&'a [u8], PivDataError> {
     let mut found = None;
     for entry in iter_ber_tlv(bytes) {
         let tlv = entry?;
         if tlv.tag == [expected_tag] {
             if found.is_some() {
-                return Err(AgeError::InvalidPivData(format!(
+                return Err(PivDataError::InvalidPivData(format!(
                     "duplicate {label} in sealing key object"
                 )));
             }
             found = Some(tlv.value);
         }
     }
-    found.ok_or_else(|| AgeError::InvalidPivData(format!("missing {label} in sealing key object")))
+    found.ok_or_else(|| {
+        PivDataError::InvalidPivData(format!("missing {label} in sealing key object"))
+    })
 }
 
 /// Returns the 3-byte PIV data object tag (`0x5fa100 | slot`) for `slot`.
 #[must_use]
-pub(crate) const fn slot_data_object_tag(slot: Slot) -> [u8; 3] {
+pub const fn slot_data_object_tag(slot: Slot) -> [u8; 3] {
     [0x5F, 0xA1, slot.key_ref()]
 }
 
@@ -156,7 +184,7 @@ pub(crate) const fn slot_data_object_tag(slot: Slot) -> [u8; 3] {
 /// Panics only if encoding a validated [`p256::PublicKey`] to PKCS#8 SPKI DER fails,
 /// which is infallible for valid P-256 keys.
 #[must_use]
-pub(crate) fn p256_spki_binding(public_key: &p256::PublicKey) -> [u8; BINDING_LEN] {
+pub fn p256_spki_binding(public_key: &p256::PublicKey) -> [u8; BINDING_LEN] {
     let spki = public_key
         .to_public_key_der()
         .expect("validated P-256 public key encodes to normalized SPKI DER");
@@ -166,7 +194,7 @@ pub(crate) fn p256_spki_binding(public_key: &p256::PublicKey) -> [u8; BINDING_LE
 /// Classification of a slot's `0x5fa100 | slot` data object without unsealing
 /// any entries or prompting for a PIN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SlotDataStatus {
+pub enum SlotDataStatus {
     /// No PIV data object exists at `0x5fa100 | slot` (`6A82` / not found).
     Missing,
     /// Object does not carry the `c2sp.org/piv-data` magic or its binding does
@@ -218,7 +246,7 @@ impl PivDataEntryValue<'_> {
 
 /// A parsed `piv-data` entry with a recognized type (`0x00` or `0x01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PivDataEntry<'a> {
+pub struct PivDataEntry<'a> {
     /// Entry name (`1..=255` bytes of printable ASCII `0x21..=0x7E`).
     name: &'a str,
     /// Entry payload (plaintext or AES-256-GCM sealed).
@@ -226,9 +254,15 @@ pub(crate) struct PivDataEntry<'a> {
 }
 
 impl PivDataEntry<'_> {
+    /// Returns the entry name.
+    #[must_use]
+    pub const fn name(&self) -> &str {
+        self.name
+    }
+
     /// Returns `true` if this entry is AES-256-GCM sealed (`type = 0x01`).
     #[must_use]
-    pub(crate) const fn is_sealed(&self) -> bool {
+    pub const fn is_sealed(&self) -> bool {
         self.value.is_sealed()
     }
 
@@ -237,20 +271,20 @@ impl PivDataEntry<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidPivData`] if the entry is sealed and
-    /// `sealing_key` is `None`, or [`AgeError::Crypto`] if AES-256-GCM
+    /// Returns [`PivDataError::InvalidPivData`] if the entry is sealed and
+    /// `sealing_key` is `None`, or [`PivDataError::Crypto`] if AES-256-GCM
     /// authentication fails.
-    pub(crate) fn open(
+    pub fn open(
         &self,
         object_id: [u8; 3],
         binding: &[u8; BINDING_LEN],
         sealing_key: Option<&SealingKey>,
-    ) -> Result<SecretSlice<u8>, AgeError> {
+    ) -> Result<SecretSlice<u8>, PivDataError> {
         match self.value {
             PivDataEntryValue::Plaintext(bytes) => Ok(SecretSlice::from(bytes.to_vec())),
             PivDataEntryValue::Sealed { nonce, ciphertext } => {
                 let key = sealing_key.ok_or_else(|| {
-                    AgeError::InvalidPivData(format!(
+                    PivDataError::InvalidPivData(format!(
                         "missing sealing key for sealed piv-data entry '{}'",
                         self.name
                     ))
@@ -263,7 +297,7 @@ impl PivDataEntry<'_> {
 
 /// Parsed C2SP `piv-data` object whose binding matches the expected slot public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PivData<'a> {
+pub struct PivData<'a> {
     binding: [u8; BINDING_LEN],
     entries: Vec<PivDataEntry<'a>>,
 }
@@ -272,29 +306,29 @@ impl<'a> PivData<'a> {
     /// Parse a raw `0x5fa100 | slot` data object and check its binding against
     /// `expected_binding`.
     ///
-    /// - Returns `Ok(None)` if `raw` does not start with [`PIV_DATA_MAGIC`]
-    ///   (foreign object) or if its 32-byte binding does not match
+    /// - Returns `Ok(None)` if `raw` does not start with the `c2sp.org/piv-data`
+    ///   magic (foreign object) or if its 32-byte binding does not match
     ///   `expected_binding` (stale data from a previous slot key).
-    /// - Returns `Err(AgeError::InvalidPivData)` if `raw` starts with
-    ///   [`PIV_DATA_MAGIC`] and either has a truncated binding or matches
+    /// - Returns `Err(PivDataError::InvalidPivData)` if `raw` starts with the
+    ///   `c2sp.org/piv-data` magic and either has a truncated binding or matches
     ///   `expected_binding` with malformed, empty, non-ASCII, or duplicate entries.
     /// - Entries with reserved types (`type > 0x01`) are validated for framing
     ///   and name uniqueness, then ignored per `c2sp.org/piv-data`.
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::InvalidPivData`] when a bound `piv-data` object is
+    /// Returns [`PivDataError::InvalidPivData`] when a bound `piv-data` object is
     /// structurally invalid.
-    pub(crate) fn parse_bound(
+    pub fn parse_bound(
         raw: &'a [u8],
         expected_binding: &[u8; BINDING_LEN],
-    ) -> Result<Option<Self>, AgeError> {
+    ) -> Result<Option<Self>, PivDataError> {
         let Some(after_magic) = raw.strip_prefix(PIV_DATA_MAGIC) else {
             return Ok(None);
         };
 
         let Some((&binding, mut rest)) = after_magic.split_first_chunk::<BINDING_LEN>() else {
-            return Err(AgeError::InvalidPivData(
+            return Err(PivDataError::InvalidPivData(
                 "truncated piv-data binding".into(),
             ));
         };
@@ -304,7 +338,7 @@ impl<'a> PivData<'a> {
         }
 
         if rest.is_empty() {
-            return Err(AgeError::InvalidPivData(
+            return Err(PivDataError::InvalidPivData(
                 "piv-data object contains no entries".into(),
             ));
         }
@@ -317,7 +351,7 @@ impl<'a> PivData<'a> {
             rest = remaining;
 
             if !seen_names.insert(name) {
-                return Err(AgeError::InvalidPivData(format!(
+                return Err(PivDataError::InvalidPivData(format!(
                     "duplicate piv-data entry name '{name}'"
                 )));
             }
@@ -331,19 +365,19 @@ impl<'a> PivData<'a> {
 
     /// Returns the 32-byte SPKI binding hash from this object.
     #[must_use]
-    pub(crate) const fn binding(&self) -> &[u8; BINDING_LEN] {
+    pub const fn binding(&self) -> &[u8; BINDING_LEN] {
         &self.binding
     }
 
     /// Look up a recognized entry by `name`.
     #[must_use]
-    fn entry(&self, name: &str) -> Option<&PivDataEntry<'a>> {
+    pub fn entry(&self, name: &str) -> Option<&PivDataEntry<'a>> {
         self.entries.iter().find(|entry| entry.name == name)
     }
 
     /// Look up the `c2sp.org/piv-hybrid` entry, if present with a recognized type.
     #[must_use]
-    pub(crate) fn hybrid_entry(&self) -> Option<&PivDataEntry<'a>> {
+    pub fn hybrid_entry(&self) -> Option<&PivDataEntry<'a>> {
         self.entry(PIV_HYBRID_ENTRY_NAME)
     }
 }
@@ -352,49 +386,49 @@ impl<'a> PivData<'a> {
 /// from the front of `input`, returning `(name, recognized_value, remaining)`.
 fn parse_next_entry(
     input: &[u8],
-) -> Result<(&str, Option<PivDataEntryValue<'_>>, &[u8]), AgeError> {
+) -> Result<(&str, Option<PivDataEntryValue<'_>>, &[u8]), PivDataError> {
     let (&name_len, rest) = input
         .split_first()
-        .ok_or_else(|| AgeError::InvalidPivData("unexpected end of piv-data".into()))?;
+        .ok_or_else(|| PivDataError::InvalidPivData("unexpected end of piv-data".into()))?;
     if name_len == 0 {
-        return Err(AgeError::InvalidPivData(
+        return Err(PivDataError::InvalidPivData(
             "piv-data entry name length must be non-zero".into(),
         ));
     }
 
     let (name_bytes, rest) = rest
         .split_at_checked(usize::from(name_len))
-        .ok_or_else(|| AgeError::InvalidPivData("truncated piv-data entry header".into()))?;
+        .ok_or_else(|| PivDataError::InvalidPivData("truncated piv-data entry header".into()))?;
     let name = parse_entry_name(name_bytes)?;
 
     let (&[entry_type, len_hi, len_lo], rest) = rest
         .split_first_chunk::<3>()
-        .ok_or_else(|| AgeError::InvalidPivData("truncated piv-data entry header".into()))?;
+        .ok_or_else(|| PivDataError::InvalidPivData("truncated piv-data entry header".into()))?;
     let val_len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
 
     let (val_bytes, remaining) = rest.split_at_checked(val_len).ok_or_else(|| {
-        AgeError::InvalidPivData(format!("truncated piv-data value for entry '{name}'"))
+        PivDataError::InvalidPivData(format!("truncated piv-data value for entry '{name}'"))
     })?;
 
     let value = parse_entry_value(name, entry_type, val_bytes)?;
     Ok((name, value, remaining))
 }
 
-fn parse_entry_name(bytes: &[u8]) -> Result<&str, AgeError> {
+fn parse_entry_name(bytes: &[u8]) -> Result<&str, PivDataError> {
     if !bytes.iter().all(u8::is_ascii_graphic) {
-        return Err(AgeError::InvalidPivData(
+        return Err(PivDataError::InvalidPivData(
             "piv-data entry name must be printable ASCII (0x21..=0x7E)".into(),
         ));
     }
     std::str::from_utf8(bytes)
-        .map_err(|_| AgeError::InvalidPivData("piv-data entry name is not valid UTF-8".into()))
+        .map_err(|_| PivDataError::InvalidPivData("piv-data entry name is not valid UTF-8".into()))
 }
 
 fn parse_entry_value<'a>(
     name: &'a str,
     entry_type: u8,
     val_bytes: &'a [u8],
-) -> Result<Option<PivDataEntryValue<'a>>, AgeError> {
+) -> Result<Option<PivDataEntryValue<'a>>, PivDataError> {
     match entry_type {
         ENTRY_TYPE_PLAINTEXT => Ok(Some(PivDataEntryValue::Plaintext(val_bytes))),
         ENTRY_TYPE_SEALED => {
@@ -402,7 +436,7 @@ fn parse_entry_value<'a>(
                 .split_first_chunk::<SEALED_NONCE_LEN>()
                 .filter(|(_, ct)| ct.len() >= SEALED_TAG_LEN)
             else {
-                return Err(AgeError::InvalidPivData(format!(
+                return Err(PivDataError::InvalidPivData(format!(
                     "sealed piv-data entry '{name}' is too short ({} bytes, minimum {})",
                     val_bytes.len(),
                     SEALED_NONCE_LEN + SEALED_TAG_LEN
@@ -417,7 +451,7 @@ fn parse_entry_value<'a>(
 
 /// Classify a slot's `0x5fa100 | slot` data object without unsealing any entries.
 #[must_use]
-pub(crate) fn classify_slot_data(
+pub fn classify_slot_data(
     raw: Option<&[u8]>,
     expected_binding: &[u8; BINDING_LEN],
 ) -> SlotDataStatus {
@@ -440,7 +474,7 @@ pub(crate) fn classify_slot_data(
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::Crypto`] if AES-256-GCM decryption/authentication fails.
+/// Returns [`PivDataError::Crypto`] if AES-256-GCM decryption/authentication fails.
 fn unseal_piv_data_entry(
     object_id: [u8; 3],
     binding: &[u8; BINDING_LEN],
@@ -448,7 +482,7 @@ fn unseal_piv_data_entry(
     nonce: [u8; SEALED_NONCE_LEN],
     ciphertext: &[u8],
     sealing_key: &SealingKey,
-) -> Result<SecretSlice<u8>, AgeError> {
+) -> Result<SecretSlice<u8>, PivDataError> {
     let nonce = Nonce::from(nonce);
 
     let aad = [object_id.as_slice(), binding, entry_name.as_bytes()].concat();
@@ -463,12 +497,238 @@ fn unseal_piv_data_entry(
             },
         )
         .map_err(|_| {
-            AgeError::Crypto(format!(
+            PivDataError::Crypto(format!(
                 "AES-256-GCM unseal failed for piv-data entry '{entry_name}'"
             ))
         })?;
 
     Ok(SecretSlice::from(plaintext))
+}
+
+enum EntryInput<'a> {
+    Plaintext(&'a [u8]),
+    Sealed(&'a [u8]),
+}
+
+/// Builder for C2SP `piv-data` (`0x5fa100 | slot`) objects.
+///
+/// Derives the object ID and P-256 SPKI binding once from `slot` and
+/// `public_key` so sealed entries cannot be authenticated under a mismatched
+/// slot, binding, or entry name, and entry type bytes are always consistent
+/// with the payload. A single sealing key is passed to [`Self::encode`], and a
+/// fresh random AES-256-GCM nonce is generated for each sealed entry.
+#[must_use]
+pub struct PivDataBuilder<'a> {
+    object_id: [u8; 3],
+    binding: [u8; BINDING_LEN],
+    entries: Vec<(&'a str, EntryInput<'a>)>,
+}
+
+impl<'a> PivDataBuilder<'a> {
+    /// Start building a `piv-data` object bound to `slot` and `public_key`.
+    pub fn new(slot: Slot, public_key: &p256::PublicKey) -> Self {
+        Self {
+            object_id: slot_data_object_tag(slot),
+            binding: p256_spki_binding(public_key),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Append a plaintext entry (`type = 0x00`).
+    pub fn add_plaintext(mut self, name: &'a str, value: &'a [u8]) -> Self {
+        self.entries.push((name, EntryInput::Plaintext(value)));
+        self
+    }
+
+    /// Append an AES-256-GCM sealed entry (`type = 0x01`).
+    ///
+    /// Sealing is performed during [`Self::encode`] with the single card
+    /// sealing key (`0x5FC121`), a fresh random 12-byte nonce, and this
+    /// builder's slot object ID, SPKI binding, and `name` as the AAD.
+    pub fn add_sealed(mut self, name: &'a str, plaintext: &'a [u8]) -> Self {
+        self.entries.push((name, EntryInput::Sealed(plaintext)));
+        self
+    }
+
+    /// Validate, seal any sealed entries, and encode the complete `piv-data`
+    /// object.
+    ///
+    /// Returns [`Zeroizing<Vec<u8>>`] because plaintext entries (for example
+    /// `PivPinPolicy::Never` `c2sp.org/piv-hybrid` seeds) may contain raw
+    /// private key material.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PivDataError::InvalidPivData`] if no entries were added, any
+    /// entry name is invalid or duplicated, a sealed entry was added with
+    /// `sealing_key == None`, or any value exceeds 65,535 bytes; returns
+    /// [`PivDataError::Crypto`] if nonce generation or AES-256-GCM sealing
+    /// fails.
+    pub fn encode(
+        self,
+        sealing_key: Option<&SealingKey>,
+    ) -> Result<Zeroizing<Vec<u8>>, PivDataError> {
+        if self.entries.is_empty() {
+            return Err(PivDataError::InvalidPivData(
+                "piv-data object must contain at least one entry".into(),
+            ));
+        }
+
+        let mut seen_names = HashSet::with_capacity(self.entries.len());
+        let mut out = Zeroizing::new(Vec::with_capacity(PIV_DATA_MAGIC.len() + BINDING_LEN));
+        out.extend_from_slice(PIV_DATA_MAGIC);
+        out.extend_from_slice(&self.binding);
+
+        for (name, input) in self.entries {
+            let name_len = u8::try_from(name.len()).map_err(|_| {
+                PivDataError::InvalidPivData("piv-data entry name exceeds 255 bytes".into())
+            })?;
+            if name_len == 0 {
+                return Err(PivDataError::InvalidPivData(
+                    "piv-data entry name length must be non-zero".into(),
+                ));
+            }
+            let validated_name = parse_entry_name(name.as_bytes())?;
+            if !seen_names.insert(validated_name) {
+                return Err(PivDataError::InvalidPivData(format!(
+                    "duplicate piv-data entry name '{validated_name}'"
+                )));
+            }
+
+            let (entry_type, value_len, owned_sealed) = match input {
+                EntryInput::Plaintext(bytes) => {
+                    let val_len = u16::try_from(bytes.len()).map_err(|_| {
+                        PivDataError::InvalidPivData(format!(
+                            "piv-data value for entry '{validated_name}' exceeds 65535 bytes"
+                        ))
+                    })?;
+                    (ENTRY_TYPE_PLAINTEXT, val_len, None)
+                }
+                EntryInput::Sealed(plaintext) => {
+                    let key = sealing_key.ok_or_else(|| {
+                        PivDataError::InvalidPivData(format!(
+                            "missing sealing key for sealed piv-data entry '{validated_name}'"
+                        ))
+                    })?;
+                    let sealed = seal_piv_data_entry(
+                        self.object_id,
+                        &self.binding,
+                        validated_name,
+                        plaintext,
+                        key,
+                    )?;
+                    let val_len = u16::try_from(sealed.len()).map_err(|_| {
+                        PivDataError::InvalidPivData(format!(
+                            "sealed piv-data value for entry '{validated_name}' exceeds 65535 bytes"
+                        ))
+                    })?;
+                    (ENTRY_TYPE_SEALED, val_len, Some(sealed))
+                }
+            };
+
+            out.push(name_len);
+            out.extend_from_slice(validated_name.as_bytes());
+            out.push(entry_type);
+            out.extend_from_slice(&value_len.to_be_bytes());
+            match (input, owned_sealed) {
+                (EntryInput::Plaintext(bytes), None) => out.extend_from_slice(bytes),
+                (_, Some(sealed)) => out.extend_from_slice(&sealed),
+                (EntryInput::Sealed(_), None) => {
+                    unreachable!("sealed entry always produces bytes")
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// Seal a `piv-data` entry value using AES-256-GCM (`type = 0x01`).
+///
+/// The AAD is `object_id (3B BE) || binding (32B) || entry_name`.
+/// Returns `nonce (12B) || ciphertext || tag (16B)` wrapped in [`Zeroizing`].
+///
+/// # Errors
+///
+/// Returns [`PivDataError::InvalidPivData`] if `entry_name` is invalid or the
+/// sealed payload exceeds 65,535 bytes, or [`PivDataError::Crypto`] if
+/// AES-256-GCM encryption fails.
+fn seal_piv_data_entry(
+    object_id: [u8; 3],
+    binding: &[u8; BINDING_LEN],
+    entry_name: &str,
+    plaintext: &[u8],
+    sealing_key: &SealingKey,
+) -> Result<Zeroizing<Vec<u8>>, PivDataError> {
+    if entry_name.is_empty() || entry_name.len() > usize::from(u8::MAX) {
+        return Err(PivDataError::InvalidPivData(
+            "piv-data entry name length must be 1..=255 bytes".into(),
+        ));
+    }
+    let _ = parse_entry_name(entry_name.as_bytes())?;
+
+    let total_len = plaintext
+        .len()
+        .checked_add(SEALED_NONCE_LEN + SEALED_TAG_LEN)
+        .ok_or_else(|| PivDataError::InvalidPivData("sealed piv-data entry overflows".into()))?;
+    if u16::try_from(total_len).is_err() {
+        return Err(PivDataError::InvalidPivData(format!(
+            "sealed piv-data entry exceeds 65535 bytes ({total_len})"
+        )));
+    }
+
+    let mut nonce = [0u8; SEALED_NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|err| {
+        PivDataError::Crypto(format!(
+            "failed to generate random nonce for piv-data entry '{entry_name}': {err}"
+        ))
+    })?;
+
+    let aad = [object_id.as_slice(), binding, entry_name.as_bytes()].concat();
+    let cipher = Aes256Gcm::new(sealing_key.as_bytes().into());
+    let ct = cipher
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            PivDataError::Crypto(format!(
+                "AES-256-GCM seal failed for piv-data entry '{entry_name}'"
+            ))
+        })?;
+
+    let mut sealed = Zeroizing::new(Vec::with_capacity(SEALED_NONCE_LEN + ct.len()));
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ct);
+    Ok(sealed)
+}
+
+/// Encode a 64-byte ML-KEM-768 private seed `(d || z)` into RFC 9935 seed-only
+/// `OneAsymmetricKey` v1 PKCS#8 DER format (`id-alg-ml-kem-768`).
+///
+/// The returned DER buffer is zeroized on drop.
+///
+/// Note: `ml_kem::DecapsulationKey768::from_seed` takes `Seed` by value, and
+/// `ml_kem::Seed` (`hybrid_array::Array<u8, U64>`) does not implement
+/// `ZeroizeOnDrop`, so a transient 64-byte stack copy occurs at that crate
+/// boundary.
+///
+/// # Errors
+///
+/// Returns [`PivDataError::InvalidPivData`] if PKCS#8 encoding fails.
+pub fn encode_rfc9935_seed_der(
+    seed: &SecretBox<[u8; 64]>,
+) -> Result<Zeroizing<Vec<u8>>, PivDataError> {
+    let dk = DecapsulationKey768::from_seed(Seed::from(*seed.expose_secret()));
+    let doc = dk.to_pkcs8_der().map_err(|err| {
+        PivDataError::InvalidPivData(format!(
+            "encode RFC 9935 ML-KEM-768 PKCS#8 private key DER failed: {err}"
+        ))
+    })?;
+    Ok(Zeroizing::new(doc.as_bytes().to_vec()))
 }
 
 /// Parse an RFC 9935 seed-only `OneAsymmetricKey` v1 DER encoding for `id-alg-ml-kem-768`,
@@ -477,19 +737,19 @@ fn unseal_piv_data_entry(
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::InvalidPivData`] if PKCS#8 / RFC 9935 DER parsing fails or
-/// [`AgeError::Crypto`] if the derived encapsulation key does not match `expected_ek`.
-pub(crate) fn expand_and_verify_mlkem768_seed(
+/// Returns [`PivDataError::InvalidPivData`] if PKCS#8 / RFC 9935 DER parsing fails or
+/// [`PivDataError::Crypto`] if the derived encapsulation key does not match `expected_ek`.
+fn expand_and_verify_mlkem768_seed(
     der: &[u8],
     expected_ek: &EncapsulationKey768,
-) -> Result<DecapsulationKey768, AgeError> {
+) -> Result<DecapsulationKey768, PivDataError> {
     let dk = DecapsulationKey768::from_pkcs8_der(der).map_err(|err| {
-        AgeError::InvalidPivData(format!(
+        PivDataError::InvalidPivData(format!(
             "invalid RFC 9935 ML-KEM-768 PKCS#8 private key DER: {err}"
         ))
     })?;
     if dk.encapsulation_key() != expected_ek {
-        return Err(AgeError::Crypto(
+        return Err(PivDataError::Crypto(
             "expanded ML-KEM-768 seed does not match certificate encapsulation key".into(),
         ));
     }
@@ -501,16 +761,16 @@ pub(crate) fn expand_and_verify_mlkem768_seed(
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::InvalidPivData`] if a plaintext entry is used with a
+/// Returns [`PivDataError::InvalidPivData`] if a plaintext entry is used with a
 /// non-`Never` (or unknown) PIN policy, or if a sealed entry is used with
 /// `PivPinPolicy::Never`.
-pub(crate) fn check_hybrid_pin_policy(
+fn check_hybrid_pin_policy(
     entry: &PivDataEntry<'_>,
     pin_policy: Option<PivPinPolicy>,
-) -> Result<(), AgeError> {
+) -> Result<(), PivDataError> {
     let expected_sealed = pin_policy != Some(PivPinPolicy::Never);
     if entry.is_sealed() != expected_sealed {
-        return Err(AgeError::InvalidPivData(format!(
+        return Err(PivDataError::InvalidPivData(format!(
             "c2sp.org/piv-hybrid entry sealing ({}) is inconsistent with slot PIN policy ({pin_policy:?})",
             if entry.is_sealed() {
                 "sealed"
@@ -528,35 +788,26 @@ pub(crate) fn check_hybrid_pin_policy(
 ///
 /// # Errors
 ///
-/// Returns [`AgeError::InvalidPivData`] or [`AgeError::Crypto`] if PIN policy
+/// Returns [`PivDataError::InvalidPivData`] or [`PivDataError::Crypto`] if PIN policy
 /// consistency, unsealing, DER parsing, or encapsulation key verification fails.
-pub(crate) fn open_and_verify_hybrid_key(
+pub fn open_and_verify_hybrid_key(
     entry: &PivDataEntry<'_>,
     slot: Slot,
     binding: &[u8; BINDING_LEN],
     pin_policy: Option<PivPinPolicy>,
     sealing_key: Option<&SealingKey>,
     expected_ek: &EncapsulationKey768,
-) -> Result<DecapsulationKey768, AgeError> {
+) -> Result<DecapsulationKey768, PivDataError> {
     check_hybrid_pin_policy(entry, pin_policy)?;
     let der = entry.open(slot_data_object_tag(slot), binding, sealing_key)?;
     expand_and_verify_mlkem768_seed(der.expose_secret(), expected_ek)
 }
 
 #[cfg(test)]
-pub(crate) mod test_helpers {
-    use aes_gcm::{
-        Aes256Gcm, Nonce,
-        aead::{Aead, KeyInit, Payload},
-    };
+mod test_helpers {
+    use super::PIV_DATA_MAGIC;
 
-    use ml_kem::{DecapsulationKey768, Seed, pkcs8::EncodePrivateKey};
-
-    use super::{
-        super::tlv::encode_ber_tlv, PIV_DATA_MAGIC, SEALING_KEY_OUTER_TAG, SEALING_KEY_TAG,
-    };
-
-    pub(crate) fn build_piv_data(binding: &[u8; 32], entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    pub(super) fn build_piv_data(binding: &[u8; 32], entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(PIV_DATA_MAGIC);
         out.extend_from_slice(binding);
@@ -569,57 +820,15 @@ pub(crate) mod test_helpers {
         }
         out
     }
-
-    pub(crate) fn seal_for_test(
-        object_id: [u8; 3],
-        binding: &[u8; 32],
-        entry_name: &str,
-        nonce: [u8; 12],
-        plaintext: &[u8],
-        sealing_key: &[u8; 32],
-    ) -> Vec<u8> {
-        let mut aad = Vec::new();
-        aad.extend_from_slice(&object_id);
-        aad.extend_from_slice(binding);
-        aad.extend_from_slice(entry_name.as_bytes());
-
-        let cipher = Aes256Gcm::new_from_slice(sealing_key).unwrap();
-        let ct = cipher
-            .encrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-            .unwrap();
-        let mut sealed = Vec::with_capacity(12 + ct.len());
-        sealed.extend_from_slice(&nonce);
-        sealed.extend_from_slice(&ct);
-        sealed
-    }
-
-    pub(crate) fn build_rfc9935_seed_der(seed: &[u8; 64]) -> Vec<u8> {
-        DecapsulationKey768::from_seed(Seed::from(*seed))
-            .to_pkcs8_der()
-            .expect("encode RFC 9935 ML-KEM-768 PKCS#8 DER")
-            .as_bytes()
-            .to_vec()
-    }
-
-    pub(crate) fn build_iris_tlv(sealing_key: &[u8; 32]) -> Vec<u8> {
-        let inner = encode_ber_tlv(&[SEALING_KEY_TAG], sealing_key);
-        encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &inner)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use p256::{SecretKey, elliptic_curve::sec1::ToSec1Point};
 
-    use super::super::tlv::encode_ber_tlv;
-    use super::test_helpers::{build_piv_data, build_rfc9935_seed_der, seal_for_test};
+    use super::test_helpers::build_piv_data;
     use super::*;
+    use crate::tlv::encode_ber_tlv;
 
     /// Fixed 26-byte ASN.1 DER prefix for a normalized P-256 `SubjectPublicKeyInfo`
     /// (`id-ecPublicKey`, `namedCurve` `secp256r1`, uncompressed 65-byte point).
@@ -714,18 +923,18 @@ mod tests {
         let pk = test_p256_key(2);
         let binding = p256_spki_binding(&pk);
         let object_id = slot_data_object_tag(Slot::Retired(5));
-        let sealing_key = SealingKey::from_raw_for_test([0x42u8; 32]);
-        let nonce = [0x11u8; 12];
+        let sealing_key = SealingKey::from_bytes(SecretBox::new(Box::new([0x42u8; 32])));
         let plaintext = b"secret-ml-kem-768-seed-der-payload";
 
-        let sealed = seal_for_test(
+        let sealed = seal_piv_data_entry(
             object_id,
             &binding,
             PIV_HYBRID_ENTRY_NAME,
-            nonce,
             plaintext,
-            sealing_key.as_bytes(),
-        );
+            &sealing_key,
+        )
+        .unwrap();
+        let nonce: [u8; SEALED_NONCE_LEN] = sealed[..SEALED_NONCE_LEN].try_into().unwrap();
         let raw = build_piv_data(
             &binding,
             &[(PIV_HYBRID_ENTRY_NAME.as_bytes(), ENTRY_TYPE_SEALED, &sealed)],
@@ -747,7 +956,7 @@ mod tests {
         // Missing sealing key is rejected.
         assert!(matches!(
             entry.open(object_id, &binding, None),
-            Err(AgeError::InvalidPivData(_))
+            Err(PivDataError::InvalidPivData(_))
         ));
 
         // Correct key and AAD succeeds.
@@ -760,7 +969,7 @@ mod tests {
         let wrong_obj = slot_data_object_tag(Slot::Retired(6));
         assert!(matches!(
             entry.open(wrong_obj, &binding, Some(&sealing_key)),
-            Err(AgeError::Crypto(_))
+            Err(PivDataError::Crypto(_))
         ));
 
         // Wrong binding (AAD mismatch) fails.
@@ -768,7 +977,7 @@ mod tests {
         wrong_binding[0] ^= 0x01;
         assert!(matches!(
             entry.open(object_id, &wrong_binding, Some(&sealing_key)),
-            Err(AgeError::Crypto(_))
+            Err(PivDataError::Crypto(_))
         ));
 
         // Wrong entry name (AAD mismatch) fails.
@@ -781,14 +990,14 @@ mod tests {
                 &sealed[SEALED_NONCE_LEN..],
                 &sealing_key
             ),
-            Err(AgeError::Crypto(_))
+            Err(PivDataError::Crypto(_))
         ));
 
         // Wrong sealing key fails.
-        let wrong_key = SealingKey::from_raw_for_test([0x99u8; 32]);
+        let wrong_key = SealingKey::from_bytes(SecretBox::new(Box::new([0x99u8; 32])));
         assert!(matches!(
             entry.open(object_id, &binding, Some(&wrong_key)),
-            Err(AgeError::Crypto(_))
+            Err(PivDataError::Crypto(_))
         ));
     }
 
@@ -804,7 +1013,7 @@ mod tests {
             );
             assert!(matches!(
                 PivData::parse_bound(&raw, &binding),
-                Err(AgeError::InvalidPivData(_))
+                Err(PivDataError::InvalidPivData(_))
             ));
             assert_eq!(
                 classify_slot_data(Some(&raw), &binding),
@@ -991,8 +1200,8 @@ mod tests {
         let expected_key = [0xABu8; 32];
 
         // Minimal 0xE1 { 0xC1 <32B> } with short-form lengths.
-        let c1 = encode_ber_tlv(&[SEALING_KEY_TAG], &expected_key);
-        let minimal = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &c1);
+        let c1 = encode_ber_tlv(&[SEALING_KEY_TAG], &expected_key).unwrap();
+        let minimal = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &c1).unwrap();
         let parsed = SealingKey::from_tlv(&minimal).unwrap();
         assert_eq!(parsed.as_bytes(), &expected_key);
         let debug_repr = format!("{parsed:?}");
@@ -1002,17 +1211,17 @@ mod tests {
         // With unknown single-byte and BER high-tag-number tags inside 0xE1,
         // and a sibling 0xFE LRC tag outside 0xE1.
         let mut inner = Vec::new();
-        inner.extend_from_slice(&encode_ber_tlv(&[0xC2], &[1, 2, 3]));
+        inner.extend_from_slice(&encode_ber_tlv(&[0xC2], &[1, 2, 3]).unwrap());
         // 2-byte high-tag-number tag (0x9F 0x20).
-        inner.extend_from_slice(&encode_ber_tlv(&[0x9F, 0x20], &[0xDE, 0xAD]));
+        inner.extend_from_slice(&encode_ber_tlv(&[0x9F, 0x20], &[0xDE, 0xAD]).unwrap());
         // 3-byte high-tag-number tag (0xDF 0x81 0x01) with >127B value (0x81 length).
-        inner.extend_from_slice(&encode_ber_tlv(&[0xDF, 0x81, 0x01], &[0x55; 140]));
+        inner.extend_from_slice(&encode_ber_tlv(&[0xDF, 0x81, 0x01], &[0x55; 140]).unwrap());
         inner.extend_from_slice(&c1);
         // Another unknown tag with >255B value (0x82 length).
-        inner.extend_from_slice(&encode_ber_tlv(&[0xC9], &[0x77; 300]));
+        inner.extend_from_slice(&encode_ber_tlv(&[0xC9], &[0x77; 300]).unwrap());
 
-        let mut obj = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &inner);
-        obj.extend_from_slice(&encode_ber_tlv(&[0xFE], &[]));
+        let mut obj = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &inner).unwrap();
+        obj.extend_from_slice(&encode_ber_tlv(&[0xFE], &[]).unwrap());
 
         assert_eq!(
             SealingKey::from_tlv(&obj).unwrap().as_bytes(),
@@ -1031,35 +1240,39 @@ mod tests {
     #[test]
     fn sealing_key_from_tlv_rejects_invalid_inputs() {
         let key = [0xCDu8; 32];
-        let c1 = encode_ber_tlv(&[SEALING_KEY_TAG], &key);
+        let c1 = encode_ber_tlv(&[SEALING_KEY_TAG], &key).unwrap();
 
         // Empty object.
         assert!(SealingKey::from_tlv(&[]).is_err());
 
         // Missing 0xE1 outer container.
         assert!(SealingKey::from_tlv(&c1).is_err());
-        assert!(SealingKey::from_tlv(&encode_ber_tlv(&[0xFE], &[])).is_err());
+        assert!(SealingKey::from_tlv(&encode_ber_tlv(&[0xFE], &[]).unwrap()).is_err());
 
         // Duplicate 0xE1 outer containers.
-        let e1 = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &c1);
+        let e1 = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &c1).unwrap();
         let mut dup_e1 = e1.clone();
         dup_e1.extend_from_slice(&e1);
         assert!(SealingKey::from_tlv(&dup_e1).is_err());
 
         // Missing 0xC1 inside 0xE1.
-        let no_c1 = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &encode_ber_tlv(&[0xC2], &[1, 2]));
+        let no_c1 = encode_ber_tlv(
+            &[SEALING_KEY_OUTER_TAG],
+            &encode_ber_tlv(&[0xC2], &[1, 2]).unwrap(),
+        )
+        .unwrap();
         assert!(SealingKey::from_tlv(&no_c1).is_err());
 
         // Duplicate 0xC1 inside 0xE1.
         let mut dup_inner = c1.clone();
         dup_inner.extend_from_slice(&c1);
-        let dup_key_obj = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &dup_inner);
+        let dup_key_obj = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &dup_inner).unwrap();
         assert!(SealingKey::from_tlv(&dup_key_obj).is_err());
 
         // Non-32-byte 0xC1 values.
         for bad_len in [0usize, 16, 31, 33, 64] {
-            let bad_key_tlv = encode_ber_tlv(&[SEALING_KEY_TAG], &vec![0u8; bad_len]);
-            let bad_obj = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &bad_key_tlv);
+            let bad_key_tlv = encode_ber_tlv(&[SEALING_KEY_TAG], &vec![0u8; bad_len]).unwrap();
+            let bad_obj = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &bad_key_tlv).unwrap();
             assert!(SealingKey::from_tlv(&bad_obj).is_err());
         }
 
@@ -1071,18 +1284,19 @@ mod tests {
 
         // Truncated 0xE1 value and truncated high-tag-number tag.
         assert!(SealingKey::from_tlv(&e1[..e1.len() - 1]).is_err());
-        let trunc_high_tag = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &[0x9F, 0x81]);
+        let trunc_high_tag = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &[0x9F, 0x81]).unwrap();
         assert!(SealingKey::from_tlv(&trunc_high_tag).is_err());
 
         // Invalid high-tag-number with leading 0x80 continuation byte.
-        let bad_high_tag = encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &[0x9F, 0x80, 0x01, 0x00]);
+        let bad_high_tag =
+            encode_ber_tlv(&[SEALING_KEY_OUTER_TAG], &[0x9F, 0x80, 0x01, 0x00]).unwrap();
         assert!(SealingKey::from_tlv(&bad_high_tag).is_err());
     }
 
     #[test]
     fn rfc9935_seed_parse_expand_and_verify() {
         let seed_bytes = [0x37u8; 64];
-        let der = build_rfc9935_seed_der(&seed_bytes);
+        let der = encode_rfc9935_seed_der(&SecretBox::new(Box::new(seed_bytes))).unwrap();
 
         let dk_expected = DecapsulationKey768::from_seed(ml_kem::Seed::from(seed_bytes));
         let ek_expected = dk_expected.encapsulation_key().clone();
@@ -1097,33 +1311,33 @@ mod tests {
             .clone();
         assert!(matches!(
             expand_and_verify_mlkem768_seed(&der, &other_ek),
-            Err(AgeError::Crypto(_))
+            Err(PivDataError::Crypto(_))
         ));
 
         // Reject wrong lengths and malformed DER headers.
         assert!(matches!(
             expand_and_verify_mlkem768_seed(&der[..der.len() - 1], &ek_expected),
-            Err(AgeError::InvalidPivData(_))
+            Err(PivDataError::InvalidPivData(_))
         ));
         let mut extra = der.clone();
         extra.push(0x00);
         assert!(matches!(
             expand_and_verify_mlkem768_seed(&extra, &ek_expected),
-            Err(AgeError::InvalidPivData(_))
+            Err(PivDataError::InvalidPivData(_))
         ));
         // Wrong OID (ML-KEM-512 instead of ML-KEM-768)
         let mut wrong_oid = der.clone();
         wrong_oid[17] = 0x01;
         assert!(matches!(
             expand_and_verify_mlkem768_seed(&wrong_oid, &ek_expected),
-            Err(AgeError::InvalidPivData(_))
+            Err(PivDataError::InvalidPivData(_))
         ));
         // Wrong version (v2 = 1 instead of v1 = 0)
         let mut wrong_ver = der;
         wrong_ver[4] = 0x01;
         assert!(matches!(
             expand_and_verify_mlkem768_seed(&wrong_ver, &ek_expected),
-            Err(AgeError::InvalidPivData(_))
+            Err(PivDataError::InvalidPivData(_))
         ));
     }
 
@@ -1134,12 +1348,13 @@ mod tests {
         let slot = Slot::Retired(1);
         let object_id = slot_data_object_tag(slot);
         let seed_bytes = [0x5Au8; 64];
-        let der = build_rfc9935_seed_der(&seed_bytes);
+        let der = encode_rfc9935_seed_der(&SecretBox::new(Box::new(seed_bytes))).unwrap();
         let ek = DecapsulationKey768::from_seed(ml_kem::Seed::from(seed_bytes))
             .encapsulation_key()
             .clone();
 
-        let sealing_key = SealingKey::from_raw_for_test([0x11u8; SEALING_KEY_LEN]);
+        let sealing_key =
+            SealingKey::from_bytes(SecretBox::new(Box::new([0x11u8; SEALING_KEY_LEN])));
         let nonce = [0x22u8; SEALED_NONCE_LEN];
         let mut aad = Vec::new();
         aad.extend_from_slice(&object_id);
@@ -1199,7 +1414,7 @@ mod tests {
         ] {
             assert!(matches!(
                 open_and_verify_hybrid_key(plaintext_entry, slot, &binding, policy, None, &ek),
-                Err(AgeError::InvalidPivData(_))
+                Err(PivDataError::InvalidPivData(_))
             ));
         }
 
@@ -1213,7 +1428,7 @@ mod tests {
                 Some(&sealing_key),
                 &ek,
             ),
-            Err(AgeError::InvalidPivData(_))
+            Err(PivDataError::InvalidPivData(_))
         ));
         for policy in [
             Some(PivPinPolicy::Once),
@@ -1233,5 +1448,93 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn round_trips_sealing_key_tlv_encode_and_decode() {
+        let raw_key = [0xABu8; SEALING_KEY_LEN];
+        let key = SealingKey::from_bytes(SecretBox::new(Box::new(raw_key)));
+        let tlv = key.to_tlv();
+        let parsed = SealingKey::from_tlv(&tlv).expect("decode sealing key TLV");
+        assert_eq!(parsed.as_bytes(), &raw_key);
+    }
+
+    #[test]
+    fn round_trips_seal_encode_parse_and_unseal_hybrid_key() {
+        let slot = Slot::Retired(1);
+        let pk = test_p256_key(42);
+        let binding = p256_spki_binding(&pk);
+        let sealing_key =
+            SealingKey::from_bytes(SecretBox::new(Box::new([0x55u8; SEALING_KEY_LEN])));
+        let seed = SecretBox::new(Box::new([0x99u8; 64]));
+        let expected_ek = DecapsulationKey768::from_seed(Seed::from(*seed.expose_secret()))
+            .encapsulation_key()
+            .clone();
+
+        let seed_der = encode_rfc9935_seed_der(&seed).expect("encode RFC 9935 seed DER");
+        let raw = PivDataBuilder::new(slot, &pk)
+            .add_plaintext("meta", b"v1")
+            .add_sealed(PIV_HYBRID_ENTRY_NAME, &seed_der)
+            .encode(Some(&sealing_key))
+            .expect("encode piv-data");
+
+        let parsed = PivData::parse_bound(&raw, &binding)
+            .expect("parse bound piv-data")
+            .expect("binding matches");
+        assert_eq!(
+            parsed
+                .entry("meta")
+                .expect("meta entry")
+                .open(slot_data_object_tag(slot), &binding, None)
+                .unwrap()
+                .expose_secret(),
+            b"v1"
+        );
+        let entry = parsed.hybrid_entry().expect("hybrid entry present");
+        assert!(entry.is_sealed());
+        assert_eq!(entry.name(), PIV_HYBRID_ENTRY_NAME);
+
+        let dk = open_and_verify_hybrid_key(
+            entry,
+            slot,
+            &binding,
+            Some(PivPinPolicy::Once),
+            Some(&sealing_key),
+            &expected_ek,
+        )
+        .expect("open and verify hybrid key");
+        assert_eq!(dk.encapsulation_key(), &expected_ek);
+    }
+
+    #[test]
+    fn piv_data_builder_rejects_empty_duplicate_and_invalid_names() {
+        let slot = Slot::Retired(1);
+        let pk = test_p256_key(43);
+        assert!(PivDataBuilder::new(slot, &pk).encode(None).is_err());
+        assert!(
+            PivDataBuilder::new(slot, &pk)
+                .add_plaintext("", b"x")
+                .encode(None)
+                .is_err()
+        );
+        assert!(
+            PivDataBuilder::new(slot, &pk)
+                .add_plaintext("bad name", b"x")
+                .encode(None)
+                .is_err()
+        );
+        assert!(
+            PivDataBuilder::new(slot, &pk)
+                .add_plaintext("dup", b"1")
+                .add_plaintext("dup", b"2")
+                .encode(None)
+                .is_err()
+        );
+        assert!(
+            PivDataBuilder::new(slot, &pk)
+                .add_sealed("secret", b"payload")
+                .encode(None)
+                .is_err()
+        );
     }
 }

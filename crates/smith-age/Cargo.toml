@@ -5,7 +5,6 @@ edition.workspace = true
 description = "age plugin protocol frontend and C2SP tagged recipient cryptography for smith-agent"
 
 [dependencies]
-aes-gcm = { version = "0.11", features = ["zeroize"] }
 age-core = "0.13"
 hpke = { version = "0.15", default-features = false, features = [
     "alloc",
@@ -13,13 +12,13 @@ hpke = { version = "0.15", default-features = false, features = [
     "mlkem",
     "nistp",
 ] }
-ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
-p256 = { version = "0.14", features = ["ecdh", "pkcs8", "std"] }
+ml-kem = { version = "0.3", features = ["zeroize"] }
+p256 = { version = "0.14", features = ["ecdh", "std"] }
 rand = "0.10"
-sha2 = "0.11"
 sha3 = "0.12"
 smith-age-ipc = { path = "../smith-age-ipc", features = ["async"] }
 smith-core = { path = "../smith-core" }
+smith-piv-data = { path = "../smith-piv-data" }
 subtle = "2"
 tokio = { version = "1", default-features = false, features = [
     "io-util",
@@ -28,10 +27,10 @@ tokio = { version = "1", default-features = false, features = [
 ] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing = "0.1"
-x509-cert = "0.3"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+smith-piv-data = { path = "../smith-piv-data", features = ["cert-gen"] }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = [
     "macros",
