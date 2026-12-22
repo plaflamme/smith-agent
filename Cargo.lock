@@ -2198,6 +2198,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys",
+]
+
+[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2216,6 +2227,16 @@ dependencies = [
  "signature",
  "spki",
  "zeroize",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7166875aabc88ac462caab8975ae8ff94c01b918f155865ff1f86a654333a7b3"
+dependencies = [
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -2515,9 +2536,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "clap-verbosity-flag",
- "libc",
  "libsystemd",
- "prctl",
  "raunch",
  "smith-age",
  "smith-core",
@@ -2542,9 +2561,11 @@ dependencies = [
  "keyroost-openpgp",
  "keyroost-piv",
  "keyroost-transport",
+ "libc",
  "memmap2",
  "p256",
  "pcsc",
+ "prctl",
  "rsa",
  "secrecy",
  "sha2 0.11.3",
@@ -2604,6 +2625,22 @@ dependencies = [
  "ssh-agent-lib",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "smithctl"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "keyroost-transport",
+ "ml-kem",
+ "p256",
+ "rpassword",
+ "smith-age-ipc",
+ "smith-core",
+ "smith-piv-data",
+ "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

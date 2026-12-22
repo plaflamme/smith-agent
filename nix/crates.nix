@@ -89,6 +89,12 @@ in
       nativeBuildInputs = [ ];
       buildInputs = [ ];
     };
+    smithctl = mkCrate {
+      pname = "smithctl";
+      path = "crates/smithctl";
+      inherit cargoArtifacts;
+      extraArgs.meta.mainProgram = "smithctl";
+    };
   };
 
   rustdoc = craneLib.cargoDoc (

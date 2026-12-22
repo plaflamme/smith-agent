@@ -28,3 +28,55 @@ pub enum ConnectionMode {
     #[default]
     Shared,
 }
+
+/// Disables core dumps (`RLIMIT_CORE=0`) on Unix and marks the process
+/// non-dumpable (`PR_SET_DUMPABLE=0`) on Linux so secrets are not written to
+/// core files or inspected via ptrace by same-UID processes.
+#[cfg(unix)]
+pub fn harden_process_memory() {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, initialized `libc::rlimit` passed by const pointer
+    // for the duration of the `setrlimit` call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) } != 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "failed to disable core dumps (RLIMIT_CORE=0)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Err(errno) = prctl::set_dumpable(false) {
+        tracing::warn!(
+            error = %std::io::Error::from_raw_os_error(errno),
+            "failed to disable process dumpability (PR_SET_DUMPABLE=0)"
+        );
+    }
+}
+
+/// No-op on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn harden_process_memory() {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn harden_process_memory_disables_core_dumps() {
+        super::harden_process_memory();
+
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: `limit` points to writable stack storage for `libc::rlimit`.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, limit.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: `getrlimit` succeeded and initialized `limit`.
+        let limit = unsafe { limit.assume_init() };
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(prctl::get_dumpable(), Ok(false));
+    }
+}

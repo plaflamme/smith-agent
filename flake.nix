@@ -58,6 +58,7 @@
 
       overlay = final: prev: {
         smith-agent = self.packages.${final.stdenv.hostPlatform.system}.smith-agent;
+        smithctl = self.packages.${final.stdenv.hostPlatform.system}.smithctl;
         age-plugin-smith-agent = self.packages.${final.stdenv.hostPlatform.system}.age-plugin-smith-agent;
         age = prev.age.overrideAttrs (old: {
           passthru = (old.passthru or { }) // {
