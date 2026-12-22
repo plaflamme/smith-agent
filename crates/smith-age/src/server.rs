@@ -315,7 +315,10 @@ mod tests {
     use std::{
         os::unix::net::UnixStream as StdUnixStream,
         path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use age_core::{
@@ -343,7 +346,7 @@ mod tests {
             HybridKeyAgreeOutput,
             cert::build_hybrid_cert_for_test,
             data::{
-                p256_spki_binding, slot_data_object_tag,
+                SEALING_KEY_OBJECT_TAG, p256_spki_binding, slot_data_object_tag,
                 test_helpers::{
                     build_iris_tlv, build_piv_data, build_rfc9935_seed_der, seal_for_test,
                 },
@@ -399,12 +402,30 @@ mod tests {
         sealing_key_object: Option<Vec<u8>>,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum MockCall {
+        ReadCertificate {
+            serial: Serial,
+            slot: Slot,
+        },
+        ReadDataObject {
+            serial: Serial,
+            tag: [u8; 3],
+        },
+        HybridKeyAgree {
+            serial: Serial,
+            slot: Slot,
+            sealing_key_object_tag: Option<[u8; 3]>,
+        },
+    }
+
     struct MockAgeBackend {
         slots: Vec<MockSlot>,
         read_cert_calls: AtomicUsize,
         key_agree_calls: AtomicUsize,
         read_data_calls: AtomicUsize,
         hybrid_key_agree_calls: AtomicUsize,
+        call_log: Mutex<Vec<MockCall>>,
     }
 
     impl MockAgeBackend {
@@ -415,7 +436,12 @@ mod tests {
                 key_agree_calls: AtomicUsize::new(0),
                 read_data_calls: AtomicUsize::new(0),
                 hybrid_key_agree_calls: AtomicUsize::new(0),
+                call_log: Mutex::new(Vec::new()),
             }
+        }
+
+        fn take_calls(&self) -> Vec<MockCall> {
+            std::mem::take(&mut *self.call_log.lock().unwrap())
         }
     }
 
@@ -446,6 +472,10 @@ mod tests {
         ) -> BoxFuture<'_, Result<CardOperationOutcome<PivCertificateInfo>, smith_core::Error>>
         {
             self.read_cert_calls.fetch_add(1, Ordering::SeqCst);
+            self.call_log
+                .lock()
+                .unwrap()
+                .push(MockCall::ReadCertificate { serial, slot });
             let found = self
                 .slots
                 .iter()
@@ -499,6 +529,10 @@ mod tests {
         ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
         {
             self.read_data_calls.fetch_add(1, Ordering::SeqCst);
+            self.call_log
+                .lock()
+                .unwrap()
+                .push(MockCall::ReadDataObject { serial, tag });
             let found = self
                 .slots
                 .iter()
@@ -521,6 +555,14 @@ mod tests {
         ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>>
         {
             self.hybrid_key_agree_calls.fetch_add(1, Ordering::SeqCst);
+            self.call_log
+                .lock()
+                .unwrap()
+                .push(MockCall::HybridKeyAgree {
+                    serial,
+                    slot,
+                    sealing_key_object_tag,
+                });
             let peer_bytes = peer_public_key.to_vec();
             let found = self
                 .slots
@@ -1102,5 +1144,127 @@ mod tests {
                 .unwrap_or("")
                 .contains("piv-data object is malformed or unusable")
         );
+    }
+
+    async fn unwrap_once(
+        sock_path: PathBuf,
+        stub: Stub,
+        stanza: Stanza,
+    ) -> Result<FileKey, IpcError> {
+        tokio::task::spawn_blocking(move || {
+            let stream = StdUnixStream::connect(&sock_path).unwrap();
+            let mut client = Client::connect(stream).unwrap();
+            client.unwrap_stanza(&stub, &stanza, |_| {})
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn e2e_hybrid_pin_policies_and_call_order() {
+        let (slot_never, recip_never, stub_never) = make_hybrid_mock_slot(
+            61,
+            0x91,
+            5001,
+            Slot::Retired(1),
+            "never-pq",
+            false,
+            Some(PinPolicy::Never),
+        );
+        let (slot_once, recip_once, stub_once) = make_hybrid_mock_slot(
+            62,
+            0x92,
+            5001,
+            Slot::Retired(2),
+            "once-pq",
+            true,
+            Some(PinPolicy::Once),
+        );
+        let (slot_always, recip_always, stub_always) = make_hybrid_mock_slot(
+            63,
+            0x93,
+            5001,
+            Slot::Retired(3),
+            "always-pq",
+            true,
+            Some(PinPolicy::Always),
+        );
+        let (_other, recip_other, _other_stub) = make_hybrid_mock_slot(
+            64,
+            0x94,
+            5002,
+            Slot::Retired(1),
+            "other-pq",
+            true,
+            Some(PinPolicy::Always),
+        );
+
+        let backend = Arc::new(MockAgeBackend::new(vec![
+            slot_never,
+            slot_once,
+            slot_always,
+        ]));
+        let (_dir, sock_path, _tracker) = spawn_test_agent(Arc::clone(&backend));
+
+        let serial = Serial::new(5001).unwrap();
+        let fk = FileKey::init_with_mut(|b| b.copy_from_slice(&[0xA5u8; FILE_KEY_BYTES]));
+        let mut rng = rand::rng();
+        let stanza_other: Stanza = recip_other.wrap_file_key(&fk, &mut rng).into();
+
+        // 1. Tag mismatch must return TagMismatch with zero backend calls.
+        let mismatch_err = unwrap_once(sock_path.clone(), stub_always, stanza_other)
+            .await
+            .err()
+            .expect("expected tag mismatch");
+        assert!(matches!(
+            mismatch_err,
+            IpcError::Remote {
+                code: ErrorCode::TagMismatch,
+                ..
+            }
+        ));
+        assert_eq!(backend.take_calls(), []);
+
+        // 2. PIN=never (no Iris tag), PIN=once (Iris tag), PIN=always (atomic Iris tag).
+        let cases = [
+            (
+                Slot::Retired(1),
+                stub_never,
+                Stanza::from(recip_never.wrap_file_key(&fk, &mut rng)),
+                None,
+            ),
+            (
+                Slot::Retired(2),
+                stub_once,
+                Stanza::from(recip_once.wrap_file_key(&fk, &mut rng)),
+                Some(SEALING_KEY_OBJECT_TAG),
+            ),
+            (
+                Slot::Retired(3),
+                stub_always,
+                Stanza::from(recip_always.wrap_file_key(&fk, &mut rng)),
+                Some(SEALING_KEY_OBJECT_TAG),
+            ),
+        ];
+
+        for (slot, stub, stanza, expected_iris_tag) in cases {
+            let unwrapped = unwrap_once(sock_path.clone(), stub, stanza).await.unwrap();
+            assert_eq!(unwrapped.expose_secret(), fk.expose_secret());
+            assert_eq!(
+                backend.take_calls(),
+                vec![
+                    MockCall::ReadCertificate { serial, slot },
+                    MockCall::ReadDataObject {
+                        serial,
+                        tag: slot_data_object_tag(slot),
+                    },
+                    MockCall::HybridKeyAgree {
+                        serial,
+                        slot,
+                        sealing_key_object_tag: expected_iris_tag,
+                    },
+                ]
+            );
+        }
     }
 }
