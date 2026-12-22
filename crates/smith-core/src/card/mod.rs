@@ -56,8 +56,8 @@ mod worker;
 pub use discovery::{CardFilter, ReaderProbe, probe_readers};
 pub use openpgp::{OpenPgpCard, OpenPgpCardStatus, OpenPgpKeyInfo};
 pub use piv::{
-    PivCard, PivCertificateInfo, PivKeyAlg, PivKeyInfo, PivPinPolicy, PivPublicKey, PivSlot,
-    PivTouchPolicy, default_gpg_slots as default_piv_gpg_slots,
+    PivCard, PivCertificateInfo, PivHybridKeyAgreeOutput, PivKeyAlg, PivKeyInfo, PivPinPolicy,
+    PivPublicKey, PivSlot, PivTouchPolicy, default_gpg_slots as default_piv_gpg_slots,
     default_ssh_slots as default_piv_ssh_slots, parse_slot as parse_piv_slot,
 };
 pub use serial::Serial;

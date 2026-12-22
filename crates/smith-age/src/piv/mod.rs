@@ -233,28 +233,64 @@ impl AgePivBackend for PivCard {
 
     fn read_data_object(
         &self,
-        _serial: Serial,
-        _tag: [u8; 3],
+        serial: Serial,
+        tag: [u8; 3],
     ) -> BoxFuture<'_, Result<CardOperationOutcome<Option<SecretSlice<u8>>>, smith_core::Error>>
     {
-        Box::pin(async {
-            Err(smith_core::Error::Card(
-                "PIV data object reads are not yet implemented in smith-core".into(),
-            ))
+        Box::pin(async move {
+            match self.read_data_object(serial, &tag).await? {
+                CardOperationOutcome::Completed(opt) => {
+                    Ok(CardOperationOutcome::Completed(opt.map(|v| {
+                        SecretSlice::from(Box::<[u8]>::from(v.as_slice()))
+                    })))
+                }
+                CardOperationOutcome::UserCancelled => Ok(CardOperationOutcome::UserCancelled),
+                CardOperationOutcome::NotFound => Ok(CardOperationOutcome::NotFound),
+            }
         })
     }
 
     fn hybrid_key_agree(
         &self,
-        _serial: Serial,
-        _slot: Slot,
-        _peer_public_key: &[u8],
-        _sealing_key_object_tag: Option<[u8; 3]>,
+        serial: Serial,
+        slot: Slot,
+        peer_public_key: &[u8],
+        sealing_key_object_tag: Option<[u8; 3]>,
     ) -> BoxFuture<'_, Result<CardOperationOutcome<HybridKeyAgreeOutput>, smith_core::Error>> {
-        Box::pin(async {
-            Err(smith_core::Error::Card(
-                "PIV hybrid key agreement is not yet implemented in smith-core".into(),
-            ))
+        let peer_public_key = peer_public_key.to_vec();
+        Box::pin(async move {
+            match self
+                .hybrid_key_agree(
+                    slot,
+                    KeyAlg::EccP256,
+                    serial,
+                    &peer_public_key,
+                    sealing_key_object_tag.as_ref().map(<[u8; 3]>::as_slice),
+                )
+                .await?
+            {
+                CardOperationOutcome::Completed(out) => {
+                    if out.shared_secret.len() != 32 {
+                        return Err(smith_core::Error::Card(format!(
+                            "unexpected P-256 ECDH shared secret length: {} bytes",
+                            out.shared_secret.len()
+                        )));
+                    }
+                    let shared_secret = SecretBox::init_with_mut(|buf: &mut [u8; 32]| {
+                        buf.copy_from_slice(&out.shared_secret);
+                    });
+                    let sealing_key_object = out
+                        .sealing_key_object
+                        .map(|v| SecretSlice::from(Box::<[u8]>::from(v.as_slice())));
+                    Ok(CardOperationOutcome::Completed(HybridKeyAgreeOutput {
+                        shared_secret,
+                        sealing_key_object,
+                        pin_policy: out.pin_policy,
+                    }))
+                }
+                CardOperationOutcome::UserCancelled => Ok(CardOperationOutcome::UserCancelled),
+                CardOperationOutcome::NotFound => Ok(CardOperationOutcome::NotFound),
+            }
         })
     }
 

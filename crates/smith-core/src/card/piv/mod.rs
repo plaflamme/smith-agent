@@ -27,8 +27,9 @@ use crate::{
 };
 
 use ops::{
-    PivSlotSession, decrypt_in_session, key_agree_in_session, list_keys_in_session,
-    read_certificate_in_session, read_certificates_in_session, sign_raw_in_session,
+    PivSlotSession, decrypt_in_session, hybrid_key_agree_in_session, key_agree_in_session,
+    list_keys_in_session, read_certificate_in_session, read_certificates_in_session,
+    read_data_object_in_session, sign_raw_in_session,
 };
 use session::{BoundPivSession, PivSessionOpener, SystemPivOpener, resolve_piv_serial};
 use slots::dedup_slots;
@@ -51,11 +52,34 @@ pub struct PivCertificateInfo {
     pub touch_policy: Option<TouchPolicy>,
 }
 
+/// Output of an atomic PIV hybrid key agreement operation.
+#[derive(PartialEq, Eq)]
+pub struct PivHybridKeyAgreeOutput {
+    pub shared_secret: Zeroizing<Vec<u8>>,
+    pub sealing_key_object: Option<Zeroizing<Vec<u8>>>,
+    pub pin_policy: Option<PinPolicy>,
+}
+
+impl std::fmt::Debug for PivHybridKeyAgreeOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PivHybridKeyAgreeOutput")
+            .field("shared_secret", &"[REDACTED]")
+            .field(
+                "sealing_key_object",
+                &self.sealing_key_object.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("pin_policy", &self.pin_policy)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 struct PivConfig {
     slots: Vec<Slot>,
     pin_provider: Arc<dyn PinProvider>,
 }
+
+type DataObjectReply = WorkerReply<(Serial, CardOperationOutcome<Option<Zeroizing<Vec<u8>>>>)>;
 
 enum PivRequest {
     ListKeys {
@@ -72,6 +96,11 @@ enum PivRequest {
         expected_serial: Serial,
         reply: WorkerReply<(Serial, CardOperationOutcome<PivCertificateInfo>)>,
     },
+    ReadDataObject {
+        expected_serial: Serial,
+        tag: Vec<u8>,
+        reply: DataObjectReply,
+    },
     SignRaw {
         slot: Slot,
         key_alg: KeyAlg,
@@ -86,6 +115,14 @@ enum PivRequest {
         expected_serial: Serial,
         peer_public_key: Vec<u8>,
         reply: WorkerReply<(Serial, CardOperationOutcome<Zeroizing<Vec<u8>>>)>,
+    },
+    HybridKeyAgree {
+        slot: Slot,
+        key_alg: KeyAlg,
+        expected_serial: Serial,
+        peer_public_key: Vec<u8>,
+        sealing_key_object_tag: Option<Vec<u8>>,
+        reply: WorkerReply<(Serial, CardOperationOutcome<PivHybridKeyAgreeOutput>)>,
     },
     Decrypt {
         slot: Slot,
@@ -108,10 +145,16 @@ impl WorkerRequest<crate::Error> for PivRequest {
             Self::ReadCertificate { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
+            Self::ReadDataObject { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
             Self::SignRaw { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
             Self::KeyAgree { reply, .. } | Self::Decrypt { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::HybridKeyAgree { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
         }
@@ -122,6 +165,7 @@ fn is_piv_skippable_error(err: &crate::Error) -> bool {
     err.is_transport_error() || matches!(err, crate::Error::Transport(TransportError::NoPivApplet))
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_piv_request(
     session: &mut dyn PivSlotSession,
     serial: &mut Serial,
@@ -155,6 +199,15 @@ fn execute_piv_request(
             reply,
         } => {
             let result = read_certificate_in_session(session, slot, *serial, expected_serial)
+                .map(|outcome| (*serial, outcome));
+            reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
+        }
+        PivRequest::ReadDataObject {
+            expected_serial,
+            tag,
+            reply,
+        } => {
+            let result = read_data_object_in_session(session, &tag, *serial, expected_serial)
                 .map(|outcome| (*serial, outcome));
             reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
         }
@@ -193,6 +246,27 @@ fn execute_piv_request(
                 *serial,
                 expected_serial,
                 &peer_public_key,
+                config.pin_provider.as_ref(),
+            )
+            .map(|outcome| (*serial, outcome));
+            reply_and_check_fatal(reply, result, crate::Error::is_transport_error)
+        }
+        PivRequest::HybridKeyAgree {
+            slot,
+            key_alg,
+            expected_serial,
+            peer_public_key,
+            sealing_key_object_tag,
+            reply,
+        } => {
+            let result = hybrid_key_agree_in_session(
+                session,
+                slot,
+                key_alg,
+                *serial,
+                expected_serial,
+                &peer_public_key,
+                sealing_key_object_tag.as_deref(),
                 config.pin_provider.as_ref(),
             )
             .map(|outcome| (*serial, outcome));
@@ -478,6 +552,29 @@ impl PivCard {
             .await
     }
 
+    /// Read a PIV data object by `tag` from card `expected_serial`.
+    ///
+    /// Returns `Completed(None)` when the card is present but the data object does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communicating with PC/SC fails.
+    pub async fn read_data_object(
+        &self,
+        expected_serial: Serial,
+        tag: &[u8],
+    ) -> Result<CardOperationOutcome<Option<Zeroizing<Vec<u8>>>>, crate::Error> {
+        self.executor
+            .route_operation(expected_serial, |expected, reply| {
+                PivRequest::ReadDataObject {
+                    expected_serial: expected,
+                    tag: tag.to_vec(),
+                    reply,
+                }
+            })
+            .await
+    }
+
     /// Sign `prepared` input using the PIV key in `slot` on card `expected_serial`.
     ///
     /// # Errors
@@ -546,6 +643,35 @@ impl PivCard {
                 expected_serial: expected,
                 peer_public_key: peer_public_key.to_vec(),
                 reply,
+            })
+            .await
+    }
+
+    /// Atomically perform ECDH key agreement with `peer_public_key` using the PIV key in `slot`
+    /// on card `expected_serial`, and optionally read a PIN-protected sealing key data object
+    /// immediately after `key_agree` within the same authenticated PIV session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if communicating with PC/SC or verifying the PIN fails.
+    pub async fn hybrid_key_agree(
+        &self,
+        slot: Slot,
+        key_alg: KeyAlg,
+        expected_serial: Serial,
+        peer_public_key: &[u8],
+        sealing_key_object_tag: Option<&[u8]>,
+    ) -> Result<CardOperationOutcome<PivHybridKeyAgreeOutput>, crate::Error> {
+        self.executor
+            .route_operation(expected_serial, |expected, reply| {
+                PivRequest::HybridKeyAgree {
+                    slot,
+                    key_alg,
+                    expected_serial: expected,
+                    peer_public_key: peer_public_key.to_vec(),
+                    sealing_key_object_tag: sealing_key_object_tag.map(<[u8]>::to_vec),
+                    reply,
+                }
             })
             .await
     }
@@ -850,6 +976,13 @@ mod tests {
             } else {
                 Ok(None)
             }
+        }
+
+        fn read_data_object(
+            &mut self,
+            _tag: &[u8],
+        ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, TransportError> {
+            Ok(None)
         }
 
         fn slot_policy(&mut self, _slot: Slot) -> Option<(PinPolicy, keyroost_piv::TouchPolicy)> {
