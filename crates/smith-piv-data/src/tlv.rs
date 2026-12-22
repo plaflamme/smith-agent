@@ -1,7 +1,7 @@
-//! Minimal definite-form BER-TLV parser for PIV data objects (such as Cardholder
-//! Iris Images `0x5fc121`).
+//! Minimal definite-form BER-TLV parser and encoder for PIV data objects
+//! (such as Cardholder Iris Images `0x5fc121`).
 
-use crate::error::AgeError;
+use crate::error::PivDataError;
 
 /// A single parsed BER-TLV tag/value pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub(crate) const fn iter_ber_tlv(input: &[u8]) -> BerTlvIter<'_> {
 }
 
 impl<'a> Iterator for BerTlvIter<'a> {
-    type Item = Result<BerTlv<'a>, AgeError>;
+    type Item = Result<BerTlv<'a>, PivDataError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.rest.is_empty() {
@@ -41,43 +41,54 @@ impl<'a> Iterator for BerTlvIter<'a> {
     }
 }
 
-/// Parse a single BER-TLV element using definite-form length encoding
-/// (short form `<= 127`, or `0x81`/`0x82` + 1–2 big-endian length bytes).
-///
-/// Supports both single-byte tags and BER high-tag-number multi-byte tags.
-pub(crate) fn parse_ber_tlv(input: &[u8]) -> Result<(BerTlv<'_>, &'_ [u8]), AgeError> {
+/// Validate a single BER-TLV tag at the start of `input`, returning its byte length.
+fn parse_ber_tag(input: &[u8]) -> Result<usize, PivDataError> {
     if input.is_empty() {
-        return Err(AgeError::InvalidPivData("unexpected EOF in BER-TLV".into()));
+        return Err(PivDataError::InvalidPivData(
+            "unexpected EOF in BER-TLV tag".into(),
+        ));
     }
 
-    // Parse tag (single-byte or high-tag-number form).
-    let tag_len = if (input[0] & 0x1F) == 0x1F {
+    // Single-byte or high-tag-number form.
+    if (input[0] & 0x1F) == 0x1F {
         let mut idx = 1;
         loop {
             let Some(&byte) = input.get(idx) else {
-                return Err(AgeError::InvalidPivData(
+                return Err(PivDataError::InvalidPivData(
                     "truncated BER-TLV high-tag-number tag".into(),
                 ));
             };
             // Per X.690 §8.1.2.4.2, the first subsequent octet cannot be 0x80
             // (leading zero bits in base-128 encoding).
             if idx == 1 && byte == 0x80 {
-                return Err(AgeError::InvalidPivData(
+                return Err(PivDataError::InvalidPivData(
                     "invalid BER-TLV high-tag-number encoding".into(),
                 ));
             }
             idx += 1;
             if (byte & 0x80) == 0 {
-                break idx;
+                return Ok(idx);
             }
         }
-    } else {
-        1
-    };
+    }
+    Ok(1)
+}
+
+/// Parse a single BER-TLV element using definite-form length encoding
+/// (short form `<= 127`, or `0x81`/`0x82` + 1–2 big-endian length bytes).
+///
+/// Supports both single-byte tags and BER high-tag-number multi-byte tags.
+///
+/// # Errors
+///
+/// Returns [`PivDataError::InvalidPivData`] if the tag, length, or value is
+/// malformed, truncated, or uses an unsupported length encoding.
+pub(crate) fn parse_ber_tlv(input: &[u8]) -> Result<(BerTlv<'_>, &'_ [u8]), PivDataError> {
+    let tag_len = parse_ber_tag(input)?;
 
     let (tag, after_tag) = input.split_at(tag_len);
     let Some(&len_first) = after_tag.first() else {
-        return Err(AgeError::InvalidPivData(
+        return Err(PivDataError::InvalidPivData(
             "truncated BER-TLV length byte".into(),
         ));
     };
@@ -86,7 +97,7 @@ pub(crate) fn parse_ber_tlv(input: &[u8]) -> Result<(BerTlv<'_>, &'_ [u8]), AgeE
         0x00..=0x7F => (usize::from(len_first), 1),
         0x81 => {
             let Some(&b1) = after_tag.get(1) else {
-                return Err(AgeError::InvalidPivData(
+                return Err(PivDataError::InvalidPivData(
                     "truncated 1-byte BER-TLV length".into(),
                 ));
             };
@@ -94,19 +105,19 @@ pub(crate) fn parse_ber_tlv(input: &[u8]) -> Result<(BerTlv<'_>, &'_ [u8]), AgeE
         }
         0x82 => {
             let (Some(&b1), Some(&b2)) = (after_tag.get(1), after_tag.get(2)) else {
-                return Err(AgeError::InvalidPivData(
+                return Err(PivDataError::InvalidPivData(
                     "truncated 2-byte BER-TLV length".into(),
                 ));
             };
             (usize::from(u16::from_be_bytes([b1, b2])), 3)
         }
         0x80 => {
-            return Err(AgeError::InvalidPivData(
+            return Err(PivDataError::InvalidPivData(
                 "indefinite BER-TLV length is not supported".into(),
             ));
         }
         other => {
-            return Err(AgeError::InvalidPivData(format!(
+            return Err(PivDataError::InvalidPivData(format!(
                 "unsupported BER-TLV length prefix 0x{other:02x}"
             )));
         }
@@ -114,7 +125,7 @@ pub(crate) fn parse_ber_tlv(input: &[u8]) -> Result<(BerTlv<'_>, &'_ [u8]), AgeE
 
     let after_len = &after_tag[len_field_len..];
     if after_len.len() < val_len {
-        return Err(AgeError::InvalidPivData(format!(
+        return Err(PivDataError::InvalidPivData(format!(
             "truncated BER-TLV value: expected {val_len} bytes, got {}",
             after_len.len()
         )));
@@ -124,21 +135,52 @@ pub(crate) fn parse_ber_tlv(input: &[u8]) -> Result<(BerTlv<'_>, &'_ [u8]), AgeE
     Ok((BerTlv { tag, value }, rest))
 }
 
-#[cfg(test)]
-pub(crate) fn encode_ber_tlv(tag: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Encode a single BER-TLV element using definite-form length encoding
+/// (short form `<= 127`, or `0x81`/`0x82` + 1–2 big-endian length bytes).
+///
+/// # Errors
+///
+/// Returns [`PivDataError::InvalidPivData`] if `tag` is not a single
+/// well-formed BER-TLV tag or `value` exceeds 65,535 bytes.
+pub(crate) fn encode_ber_tlv(tag: &[u8], value: &[u8]) -> Result<Vec<u8>, PivDataError> {
+    let parsed_tag_len = parse_ber_tag(tag)?;
+    if parsed_tag_len != tag.len() {
+        return Err(PivDataError::InvalidPivData(
+            "BER-TLV tag contains trailing bytes".into(),
+        ));
+    }
+    let len_header_cap = if value.len() <= 0x7F {
+        1
+    } else if value.len() <= 0xFF {
+        2
+    } else {
+        3
+    };
+    let mut out = Vec::with_capacity(tag.len() + len_header_cap + value.len());
     out.extend_from_slice(tag);
     if value.len() <= 0x7F {
-        out.push(u8::try_from(value.len()).unwrap());
+        let len = u8::try_from(value.len()).map_err(|_| {
+            PivDataError::InvalidPivData("BER-TLV short length does not fit in u8".into())
+        })?;
+        out.push(len);
     } else if value.len() <= 0xFF {
+        let len = u8::try_from(value.len()).map_err(|_| {
+            PivDataError::InvalidPivData("BER-TLV 1-byte length does not fit in u8".into())
+        })?;
         out.push(0x81);
-        out.push(u8::try_from(value.len()).unwrap());
+        out.push(len);
     } else {
+        let len = u16::try_from(value.len()).map_err(|_| {
+            PivDataError::InvalidPivData(format!(
+                "BER-TLV value exceeds maximum 2-byte length (65535): got {}",
+                value.len()
+            ))
+        })?;
         out.push(0x82);
-        out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
     }
     out.extend_from_slice(value);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -148,10 +190,10 @@ mod tests {
     #[test]
     fn parses_short_long_and_high_tag_number_elements() {
         let mut buf = Vec::new();
-        buf.extend_from_slice(&encode_ber_tlv(&[0xC1], &[1, 2, 3]));
-        buf.extend_from_slice(&encode_ber_tlv(&[0x9F, 0x20], &[0xDE, 0xAD]));
-        buf.extend_from_slice(&encode_ber_tlv(&[0xDF, 0x81, 0x01], &[0x55; 140]));
-        buf.extend_from_slice(&encode_ber_tlv(&[0xC9], &[0x77; 300]));
+        buf.extend_from_slice(&encode_ber_tlv(&[0xC1], &[1, 2, 3]).unwrap());
+        buf.extend_from_slice(&encode_ber_tlv(&[0x9F, 0x20], &[0xDE, 0xAD]).unwrap());
+        buf.extend_from_slice(&encode_ber_tlv(&[0xDF, 0x81, 0x01], &[0x55; 140]).unwrap());
+        buf.extend_from_slice(&encode_ber_tlv(&[0xC9], &[0x77; 300]).unwrap());
 
         let items: Vec<BerTlv<'_>> = iter_ber_tlv(&buf).map(Result::unwrap).collect();
         assert_eq!(items.len(), 4);
@@ -194,5 +236,9 @@ mod tests {
         assert!(parse_ber_tlv(&[0x9F]).is_err());
         assert!(parse_ber_tlv(&[0x9F, 0x81]).is_err());
         assert!(parse_ber_tlv(&[0x9F, 0x80, 0x01, 0x00]).is_err());
+
+        // Empty tag or oversized value on encode.
+        assert!(encode_ber_tlv(&[], &[1]).is_err());
+        assert!(encode_ber_tlv(&[0xC1], &vec![0u8; 65_536]).is_err());
     }
 }

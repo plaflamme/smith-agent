@@ -3,15 +3,14 @@ use smith_core::{
     card::{CardOperationOutcome, PivCertificateInfo, PivSlot as Slot, Serial},
     secrecy::ExposeSecret,
 };
+use smith_piv_data::data::{
+    SlotDataStatus, classify_slot_data, p256_spki_binding, slot_data_object_tag,
+};
 use tracing::{debug, warn};
 
 use crate::{
     error::AgeError,
-    piv::{
-        ALL_PIV_SLOTS, AgePivBackend, ParsedPivCertificate,
-        data::{SlotDataStatus, classify_slot_data, p256_spki_binding, slot_data_object_tag},
-        slot_from_byte, slot_to_byte,
-    },
+    piv::{ALL_PIV_SLOTS, AgePivBackend, ParsedPivCertificate, slot_from_byte, slot_to_byte},
     tag::TaggedRecipient,
 };
 

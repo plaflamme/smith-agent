@@ -2470,16 +2470,15 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 name = "smith-age"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "age-core",
  "hpke",
  "ml-kem",
  "p256",
  "rand",
- "sha2 0.11.3",
  "sha3",
  "smith-age-ipc",
  "smith-core",
+ "smith-piv-data",
  "subtle",
  "tempfile",
  "tokio",
@@ -2565,6 +2564,21 @@ dependencies = [
  "smith-core",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "smith-piv-data"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "getrandom",
+ "ml-kem",
+ "p256",
+ "sha2 0.11.3",
+ "smith-core",
+ "subtle",
+ "x509-cert",
  "zeroize",
 ]
 

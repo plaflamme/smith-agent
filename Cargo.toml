@@ -6,6 +6,7 @@ members = [
     "crates/smith-agent",
     "crates/smith-age",
     "crates/smith-age-ipc",
+    "crates/smith-piv-data",
     "crates/age-plugin-smith-agent",
 ]
 resolver = "3"

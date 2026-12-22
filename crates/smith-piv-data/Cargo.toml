@@ -1,0 +1,27 @@
+[package]
+name = "smith-piv-data"
+version.workspace = true
+edition.workspace = true
+description = "C2SP piv-data and piv-hybrid BER-TLV, sealing, and X.509 certificate codec for smith-agent"
+
+[features]
+default = []
+cert-gen = ["x509-cert/builder", "p256/ecdsa"]
+
+[dependencies]
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+getrandom = { version = "0.4", features = ["std"] }
+ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
+p256 = { version = "0.14", features = ["pkcs8", "std"] }
+sha2 = "0.11"
+smith-core = { path = "../smith-core" }
+subtle = "2"
+x509-cert = "0.3"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
+x509-cert = { version = "0.3", features = ["builder"] }
+
+[lints]
+workspace = true

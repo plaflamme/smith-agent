@@ -89,6 +89,17 @@ impl From<smith_core::Error> for AgeError {
     }
 }
 
+impl From<smith_piv_data::PivDataError> for AgeError {
+    fn from(value: smith_piv_data::PivDataError) -> Self {
+        match value {
+            smith_piv_data::PivDataError::InvalidPivData(msg) => Self::InvalidPivData(msg),
+            smith_piv_data::PivDataError::InvalidCertificate(msg) => Self::InvalidCertificate(msg),
+            smith_piv_data::PivDataError::Crypto(msg) => Self::Crypto(msg),
+            other => Self::Crypto(other.to_string()),
+        }
+    }
+}
+
 impl From<smith_age_ipc::TagError> for AgeError {
     fn from(value: smith_age_ipc::TagError) -> Self {
         match value {
