@@ -32,6 +32,7 @@ smithctl age provision \
   [--touch-policy <never|always|cached>] \
   [--mgmt-alg <tdes|aes128|aes192|aes256>] \
   [--serial <SERIAL>] \
+  [--name <NAME>] \
   [--dry-run] \
   [--force]
 ```
@@ -44,6 +45,7 @@ smithctl age provision \
 | `--touch-policy <POLICY>` | `always` | PIV touch policy for the generated slot key (`never`, `always`, `cached`) |
 | `--mgmt-alg <ALG>` | Auto-detect | Override the slot `9B` management key algorithm (`tdes`, `aes128`, `aes192`, `aes256`) |
 | `--serial <SERIAL>` | Required if >1 card | Select the card matching this serial number (decimal or `0x`-prefixed hex) |
+| `--name <NAME>` | `age identity <hex tag>` | Common Name (`CN`) for the generated certificate subject (`CN=<name>,OU=<version>,O=smith-agent`). Defaults to `age identity <hex tag>` derived from the slot's public key. |
 | `--dry-run` | `false` | Print the provisioning plan without modifying the card or prompting for the management key (prompts for the PIN if needed to check `0x5FC121`) |
 | `--force` | `false` | Allow overwriting an existing key or certificate in the target slot |
 

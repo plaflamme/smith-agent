@@ -77,6 +77,10 @@ enum AgeCommand {
         #[arg(long)]
         serial: Option<Serial>,
 
+        /// Name for the generated certificate's CN field (defaults to `age identity <hex tag>`).
+        #[arg(long)]
+        name: Option<String>,
+
         /// Print the provisioning plan without modifying the card (prompts for PIN if needed to check 0x5FC121).
         #[arg(long)]
         dry_run: bool,
@@ -185,6 +189,7 @@ fn main() -> ExitCode {
                     touch_policy,
                     mgmt_alg,
                     serial,
+                    name,
                     dry_run,
                     force,
                 },
@@ -195,6 +200,7 @@ fn main() -> ExitCode {
             touch_policy: touch_policy.into_piv(),
             mgmt_alg_override: mgmt_alg.map(MgmtAlgArg::into_piv),
             serial_filter: serial,
+            name,
             dry_run,
             force,
         }),
@@ -295,6 +301,7 @@ mod tests {
                         touch_policy,
                         mgmt_alg,
                         serial,
+                        name,
                         dry_run,
                         force,
                     },
@@ -305,6 +312,7 @@ mod tests {
                 assert_eq!(touch_policy, TouchPolicyArg::Always);
                 assert_eq!(mgmt_alg, None);
                 assert_eq!(serial, None);
+                assert_eq!(name, None);
                 assert!(!dry_run);
                 assert!(!force);
             }
@@ -327,6 +335,8 @@ mod tests {
             "aes192",
             "--serial",
             "0x10",
+            "--name",
+            "Work Key",
             "--dry-run",
             "--force",
         ])
@@ -341,6 +351,7 @@ mod tests {
                         touch_policy,
                         mgmt_alg,
                         serial,
+                        name,
                         dry_run,
                         force,
                     },
@@ -351,6 +362,7 @@ mod tests {
                 assert_eq!(touch_policy, TouchPolicyArg::Cached);
                 assert_eq!(mgmt_alg, Some(MgmtAlgArg::Aes192));
                 assert_eq!(serial, Serial::new(0x10));
+                assert_eq!(name.as_deref(), Some("Work Key"));
                 assert!(dry_run);
                 assert!(force);
             }

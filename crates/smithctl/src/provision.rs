@@ -9,7 +9,8 @@ use keyroost_piv::{
 };
 use keyroost_transport::{PivSession, TransportError};
 use ml_kem::{DecapsulationKey768, Seed};
-use p256::ecdsa::DerSignature;
+use p256::{ecdsa::DerSignature, elliptic_curve::sec1::ToSec1Point};
+use sha2::{Digest, Sha256};
 use smith_age_ipc::tag::TaggedRecipient;
 use smith_core::{
     Error as CoreError,
@@ -28,6 +29,13 @@ use smith_piv_data::{
 };
 use x509_cert::{der::Encode, name::Name, serial_number::SerialNumber, time::Validity};
 use zeroize::Zeroizing;
+
+/// Organization (`O`) RDN value embedded in provisioned certificate subjects.
+const CERT_ORGANIZATION: &str = "smith-agent";
+
+/// Length in bytes of the short hex tag used in default certificate subjects
+/// (`age identity <8 lowercase hex chars>`), matching `age-plugin-yubikey`.
+const CERT_TAG_BYTES: usize = 4;
 
 /// Maximum number of `GET RESPONSE` (`0x61xx`) iterations before aborting.
 const MAX_GET_RESPONSE_ROUNDS: usize = 64;
@@ -124,7 +132,7 @@ pub enum SealingKeyAction {
 }
 
 /// Options for provisioning a single retired PIV slot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ProvisionOptions {
     pub slot: PivRetiredSlot,
     pub scheme: Scheme,
@@ -132,6 +140,7 @@ pub struct ProvisionOptions {
     pub touch_policy: PivTouchPolicy,
     pub mgmt_alg_override: Option<PivMgmtAlg>,
     pub serial_filter: Option<Serial>,
+    pub name: Option<String>,
     pub dry_run: bool,
     pub force: bool,
 }
@@ -492,6 +501,12 @@ pub fn format_dry_run_plan(
         "empty"
     };
 
+    let version = env!("CARGO_PKG_VERSION");
+    let subject_preview = options.name.as_deref().map_or_else(
+        || format!("CN=age identity <hex tag>,OU={version},O={CERT_ORGANIZATION}"),
+        |name| format!("CN={name},OU={version},O={CERT_ORGANIZATION}"),
+    );
+
     format!(
         "Dry run plan (no changes will be made):\n\
          \x20 Reader: {reader}\n\
@@ -499,6 +514,7 @@ pub fn format_dry_run_plan(
          \x20 Slot: {}\n\
          \x20 Slot state: {overwrite}\n\
          \x20 Scheme: {}\n\
+         \x20 Certificate subject: {subject_preview}\n\
          \x20 PIN policy: {}\n\
          \x20 Touch policy: {}\n\
          \x20 Management key algorithm: {mgmt_str}\n\
@@ -518,6 +534,10 @@ pub fn format_dry_run_plan(
 /// `--force`, TTY prompting fails, authentication fails, or any card write
 /// fails.
 pub fn run_provision(options: &ProvisionOptions) -> Result<(), String> {
+    if let Some(name) = options.name.as_deref() {
+        build_cert_subject_from_cn(name)?;
+    }
+
     let target = find_target_card(options)?;
     let needs_pin = options.pin_policy != PivPinPolicy::Never;
     let needs_sealing_key = options.scheme == Scheme::MlKem768P256TagV2 && needs_pin;
@@ -726,6 +746,10 @@ pub fn provision_slot_in_session<T: PivApduTransport + ?Sized>(
     pin_already_verified: bool,
     existing_sealing_key: Option<SealingKey>,
 ) -> Result<ProvisionResult, String> {
+    if let Some(name) = options.name.as_deref() {
+        build_cert_subject_from_cn(name)?;
+    }
+
     // Generate local ML-KEM-768 material before mutating the card.
     let (mlkem_ek, seed_der) = if options.scheme == Scheme::MlKem768P256TagV2 {
         let mut raw_seed = Zeroizing::new([0u8; 64]);
@@ -781,8 +805,14 @@ pub fn provision_slot_in_session<T: PivApduTransport + ?Sized>(
         eprintln!("Touch your security key to sign the slot certificate...");
     }
 
-    let cert_der = build_and_sign_cert(&mut admin, options.slot, &public_key, mlkem_ek.as_ref())
-        .map_err(post_keygen_err)?;
+    let cert_der = build_and_sign_cert(
+        &mut admin,
+        options.slot,
+        &public_key,
+        mlkem_ek.as_ref(),
+        options.name.as_deref(),
+    )
+    .map_err(post_keygen_err)?;
 
     // Write hybrid objects before the certificate so a failed data write never
     // leaves a certificate advertising an unstored ML-KEM-768 key.
@@ -809,14 +839,52 @@ pub fn provision_slot_in_session<T: PivApduTransport + ?Sized>(
     })
 }
 
+fn build_cert_subject_from_cn(common_name: &str) -> Result<Name, String> {
+    if common_name.trim().is_empty() {
+        return Err("certificate name must not be empty".into());
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let dn = format!("CN={common_name},OU={version},O={CERT_ORGANIZATION}");
+    let name = Name::from_str(&dn).map_err(|err| {
+        format!(
+            "invalid certificate name '{common_name}': {err} (escape RFC 4514 special characters such as ',', '+', '\\', '\"', '<', '>', or ';' with '\\')"
+        )
+    })?;
+    if name.iter_rdn().count() != 3 || name.iter().count() != 3 {
+        return Err(format!(
+            "invalid certificate name '{common_name}': escape RFC 4514 special characters such as ',' or '+' with '\\'"
+        ));
+    }
+    Ok(name)
+}
+
+fn default_cert_common_name(public_key: &p256::PublicKey, is_hybrid: bool) -> String {
+    // Match `age-plugin-yubikey`'s `Stub::short_tag()`:
+    // - hybrid: SHA-256 of the 65-byte uncompressed P-256 point
+    // - classical: SHA-256 of the 33-byte compressed P-256 point
+    let point = public_key.to_sec1_point(!is_hybrid);
+    let digest = Sha256::digest(point.as_bytes());
+    let mut tag_hex = String::with_capacity(CERT_TAG_BYTES * 2);
+    for byte in &digest[..CERT_TAG_BYTES] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tag_hex, "{byte:02x}");
+    }
+    format!("age identity {tag_hex}")
+}
+
 fn build_and_sign_cert<T: PivApduTransport + ?Sized>(
     admin: &mut PivAdminSession<'_, T>,
     slot: PivRetiredSlot,
     public_key: &p256::PublicKey,
     mlkem_ek: Option<&ml_kem::EncapsulationKey768>,
+    name_override: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let subject = Name::from_str(&format!("CN=age PIV slot {:02X}", slot.key_ref()))
-        .map_err(|err| format!("failed to build certificate subject: {err}"))?;
+    let subject = if let Some(name) = name_override {
+        build_cert_subject_from_cn(name)?
+    } else {
+        let cn = default_cert_common_name(public_key, mlkem_ek.is_some());
+        build_cert_subject_from_cn(&cn)?
+    };
     let mut serial_bytes = [0u8; 16];
     getrandom::fill(&mut serial_bytes).map_err(|err| format!("RNG failed: {err}"))?;
     serial_bytes[0] = (serial_bytes[0] & 0x7F) | 0x01;
@@ -1101,6 +1169,7 @@ mod tests {
             touch_policy: PivTouchPolicy::Always,
             mgmt_alg_override: Some(PivMgmtAlg::Aes192),
             serial_filter: None,
+            name: None,
             dry_run: true,
             force: false,
         };
@@ -1112,7 +1181,11 @@ mod tests {
             &DryRunSealingKey::WillCreate,
             &opts,
         );
+        let version = env!("CARGO_PKG_VERSION");
         assert!(plan_create.contains("occupied (would fail without --force)"));
+        assert!(plan_create.contains(&format!(
+            "Certificate subject: CN=age identity <hex tag>,OU={version},O=smith-agent"
+        )));
         assert!(plan_create.contains("Management key algorithm: AES-192"));
         assert!(plan_create.contains("Sealing key (0x5FC121): missing (will be provisioned)"));
 
@@ -1128,6 +1201,7 @@ mod tests {
 
         let opts_force = ProvisionOptions {
             scheme: Scheme::P256TagV2,
+            name: Some("Work YubiKey".into()),
             force: true,
             ..opts
         };
@@ -1140,6 +1214,9 @@ mod tests {
             &opts_force,
         );
         assert!(plan_force.contains("occupied (will overwrite due to --force)"));
+        assert!(plan_force.contains(&format!(
+            "Certificate subject: CN=Work YubiKey,OU={version},O=smith-agent"
+        )));
         assert!(plan_force.contains("Sealing key (0x5FC121): not required"));
     }
 
@@ -1154,6 +1231,7 @@ mod tests {
             touch_policy: PivTouchPolicy::Always,
             mgmt_alg_override: None,
             serial_filter: None,
+            name: None,
             dry_run: false,
             force: false,
         };
@@ -1185,6 +1263,15 @@ mod tests {
         let cert_der = unwrap_cert_der(&card.writes[2].1);
         let cert = x509_cert::Certificate::from_der(cert_der).unwrap();
         let parsed = ParsedPivCertificate::try_from(&cert).unwrap();
+        let expected_cn = default_cert_common_name(&parsed.public_key, true);
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(parsed.common_name.as_deref(), Some(expected_cn.as_str()));
+        assert_eq!(
+            parsed.subject.as_deref(),
+            Some(format!("CN={expected_cn},OU={version},O=smith-agent").as_str())
+        );
+        assert!(expected_cn.starts_with("age identity "));
+        assert_eq!(expected_cn.len(), "age identity ".len() + 8);
         let ek_pq = parsed
             .mlkem768_ek
             .expect("hybrid cert must carry ML-KEM-768");
@@ -1221,6 +1308,7 @@ mod tests {
             touch_policy: PivTouchPolicy::Never,
             mgmt_alg_override: None,
             serial_filter: None,
+            name: None,
             dry_run: false,
             force: false,
         };
@@ -1291,6 +1379,7 @@ mod tests {
             touch_policy: PivTouchPolicy::Never,
             mgmt_alg_override: None,
             serial_filter: None,
+            name: None,
             dry_run: false,
             force: false,
         };
@@ -1309,6 +1398,77 @@ mod tests {
         assert_eq!(result.sealing_key, SealingKeyAction::NotUsed);
         assert_eq!(card.writes.len(), 1);
         assert_eq!(card.writes[0].0, [0x5F, 0xC1, 0x0E]);
+
+        let cert_der = unwrap_cert_der(&card.writes[0].1);
+        let cert = x509_cert::Certificate::from_der(cert_der).unwrap();
+        let parsed = ParsedPivCertificate::try_from(&cert).unwrap();
+        let expected_cn = default_cert_common_name(&parsed.public_key, false);
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(parsed.common_name.as_deref(), Some(expected_cn.as_str()));
+        assert_eq!(
+            parsed.subject.as_deref(),
+            Some(format!("CN={expected_cn},OU={version},O=smith-agent").as_str())
+        );
+        assert_ne!(
+            expected_cn,
+            default_cert_common_name(&parsed.public_key, true)
+        );
+
+        // Custom --name overrides the default CN.
+        let mut card_named = MockProvisionCard::new(0x55);
+        let opts_named = ProvisionOptions {
+            name: Some("Backup Key".into()),
+            ..opts
+        };
+        provision_slot_in_session(
+            &mut card_named,
+            &opts_named,
+            PivMgmtAlg::Aes256,
+            &[0x42u8; 32],
+            Some(b"123456"),
+            false,
+            None,
+        )
+        .unwrap();
+        let named_cert_der = unwrap_cert_der(&card_named.writes[0].1);
+        let named_cert = x509_cert::Certificate::from_der(named_cert_der).unwrap();
+        let named_parsed = ParsedPivCertificate::try_from(&named_cert).unwrap();
+        assert_eq!(named_parsed.common_name.as_deref(), Some("Backup Key"));
+        assert_eq!(
+            named_parsed.subject.as_deref(),
+            Some(format!("CN=Backup Key,OU={version},O=smith-agent").as_str())
+        );
+
+        // Unescaped DN delimiters are rejected; escaped ones stay inside CN.
+        assert!(build_cert_subject_from_cn("Alice, Ops").is_err());
+        assert!(build_cert_subject_from_cn("Alice,O=Other").is_err());
+        let special_subject = build_cert_subject_from_cn(r"Alice\, Ops").unwrap();
+        assert_eq!(special_subject.iter_rdn().count(), 3);
+        assert_eq!(
+            special_subject.to_string(),
+            format!(r"CN=Alice\, Ops,OU={version},O=smith-agent")
+        );
+
+        // Empty --name fails before touching the card.
+        let mut card_empty = MockProvisionCard::new(0x66);
+        let opts_empty = ProvisionOptions {
+            name: Some("   ".into()),
+            ..opts
+        };
+        assert!(
+            provision_slot_in_session(
+                &mut card_empty,
+                &opts_empty,
+                PivMgmtAlg::Aes256,
+                &[0x42u8; 32],
+                Some(b"123456"),
+                false,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(card_empty.writes.len(), 0);
+        assert_eq!(card_empty.ins_log.len(), 0);
     }
 
     #[test]
