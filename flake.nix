@@ -133,6 +133,40 @@
                 ;
               inherit (crates) rustdoc;
             };
+            cache-roots = pkgs.linkFarm "smith-agent-cache-roots" [
+              {
+                name = "smith-agent";
+                path = smith-agent;
+              }
+              {
+                name = "smithctl";
+                path = config.packages.smithctl;
+              }
+              {
+                name = "age-plugin-smith-agent";
+                path = config.packages.age-plugin-smith-agent;
+              }
+              {
+                name = "docs";
+                path = config.packages.docs;
+              }
+              {
+                name = "cargo-artifacts";
+                path = crates.cargoArtifacts;
+              }
+              {
+                name = "clippy";
+                path = crates.checks.clippy;
+              }
+              {
+                name = "doc";
+                path = crates.checks.doc;
+              }
+              {
+                name = "keyroostctl";
+                path = keyroostctl;
+              }
+            ];
           };
 
           checks =
@@ -148,7 +182,12 @@
                   ;
               };
             in
-            crates.checks // (import ./nix/checks/e2e.nix ctx) // (removeAttrs config.packages [ "default" ]);
+            crates.checks
+            // (import ./nix/checks/e2e.nix ctx)
+            // (removeAttrs config.packages [
+              "default"
+              "cache-roots"
+            ]);
 
           apps = import ./nix/apps (
             inputs
