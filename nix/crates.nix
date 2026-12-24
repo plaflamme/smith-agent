@@ -76,6 +76,8 @@ let
     );
 in
 {
+  inherit cargoArtifacts;
+
   packages = {
     smith-agent = mkCrate {
       pname = "smith-agent";
