@@ -197,7 +197,7 @@ in
     for slot in ("82", "83"):
         cipher = f"{tmp_dir}/cipher-{slot}.age"
         run_user(f"age -e -i {tmp_dir}/id-{slot}.txt -o {cipher} {tmp_dir}/plaintext.txt")
-        header = run_user(f"head -n 6 {cipher}")
+        header = run_user(f"sed '/^--- /q' {cipher}")
         assert "mlkem768p256tagv2" in header, f"Missing mlkem768p256tagv2 stanza for slot {slot}:\n{header}"
 
         pinentry.set_responses("123456")
