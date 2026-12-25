@@ -1612,8 +1612,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-canokey"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "329a45385a33acb62124f93f6f9ab0cfe5030bcad644652ef0911eda4216accc"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1621,8 +1622,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-ctap"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7891fed51107c72cf65c458096356b5937303e47e23628d20db5c221c6634796"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1640,8 +1642,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-feitianotp"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9392ea30b2aeca1e4c947daaacada57f54ecab671e77ccc42e7f800a2898908c"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1649,8 +1652,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-hid"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02422292a5d6503cb3a4be5d5c4aed0bf42c50c0018c67bdd77bddff5b11ab04"
 dependencies = [
  "hidapi",
  "keyroost-proto",
@@ -1659,8 +1663,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-import"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64c8a329f8672530ca4ec6c10ea4e5174d03cea430cd6be1c9b5ab7aba6f7a73"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1668,8 +1673,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-oath"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67f38e94dc990bf476f0e301ecfd61b190f5fb12d109d79908b286607136f4d7"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1677,8 +1683,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-openpgp"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5fb6acd04d66f96de5ece295828a50c9cf1da6feb85dbdfeb63a3997a68680e"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1686,8 +1693,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-p12"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd0c9f650693828bd25eaf55e76fc9b453aab9824816c00d60e01878b9991e1e"
 dependencies = [
  "aes",
  "cbc",
@@ -1709,8 +1717,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-piv"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72e18936364749fa46f650fe5e9f37f01d9a14bb66b8e48b094cf30d6caedb5a"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1718,8 +1727,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-pivtest"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb894caf1d9897962e323bd2fcbc88f23e9f3eb7557226163b93a82458852dfb"
 dependencies = [
  "ed25519-dalek",
  "keyroost-piv",
@@ -1733,13 +1743,15 @@ dependencies = [
 
 [[package]]
 name = "keyroost-proto"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf03008cc5c8fe838615b805b5f4439f92675e8bbc773e3427a7f740271725d"
 
 [[package]]
 name = "keyroost-token2otp"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af5866f6d99e93754da1611ce2bb1f2310f71be48482aa65917d54d6cc7dc07f"
 dependencies = [
  "aes",
  "cbc",
@@ -1752,8 +1764,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-token2prog"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "468140db786bd148434092f772e7f6d906630d2f10bc8f387f29fa370a0bb1b0"
 dependencies = [
  "keyroost-proto",
  "zeroize",
@@ -1761,8 +1774,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-transport"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5dae7c0e92a5efea1c82f6f97816946b6ff8efe0ea4ba8e4ba08e68bc4443542"
 dependencies = [
  "aes",
  "cipher",
@@ -1791,8 +1805,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-vault"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7633b306f71cae2cdfe75ff8e861be79b93cd5a7a296002148c229ec18a87bf"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1807,8 +1822,9 @@ dependencies = [
 
 [[package]]
 name = "keyroost-windevtree"
-version = "0.17.0"
-source = "git+https://github.com/framefilter/keyroost?rev=6f5f8817630100451b7bafdf87818a63ba314b16#6f5f8817630100451b7bafdf87818a63ba314b16"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4020cb21ec87dbd72b3ee8d9f3ebf0a8f9f71943cf21775cbdbbdb28a6338262"
 dependencies = [
  "windows-sys",
 ]

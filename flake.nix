@@ -13,7 +13,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
-    keyroost.url = "github:framefilter/keyroost/v0.17.0";
+    keyroost.url = "github:framefilter/keyroost/v0.18.0";
     sftcrd.url = "github:plaflamme/sftcrd/v0.2.4";
     home-manager = {
       url = "github:nix-community/home-manager";

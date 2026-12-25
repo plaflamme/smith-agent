@@ -128,16 +128,16 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796034257,
-        "narHash": "sha256-M9pyk33ovB3+zURWjW+zec9PMBMy/jpN/VDXEU/LL24=",
+        "lastModified": 1798113789,
+        "narHash": "sha256-NLYUqOcTbHlVmmK0P91ysyMO7088zIf/UtvpqkZju7w=",
         "owner": "framefilter",
         "repo": "keyroost",
-        "rev": "026bcc6653dae70727b171d7c21cb3c35da89a26",
+        "rev": "fac10ba39774768939ba58683503407d53c8d9fb",
         "type": "github"
       },
       "original": {
         "owner": "framefilter",
-        "ref": "v0.17.0",
+        "ref": "v0.18.0",
         "repo": "keyroost",
         "type": "github"
       }
