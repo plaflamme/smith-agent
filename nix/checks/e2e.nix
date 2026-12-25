@@ -72,6 +72,7 @@ let
 
               environment.systemPackages = [
                 pkgs.gnupg
+                pkgs.gnused
                 pkgs.openssl
                 pkgs.openssh
                 pkgs.yubico-piv-tool

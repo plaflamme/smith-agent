@@ -266,6 +266,7 @@ let
               pkgs.python3
               pkgs.coreutils
               pkgs.diffutils
+              pkgs.gnused
               pkgs.age
               pkgs.gnupg
               pkgs.openssl
