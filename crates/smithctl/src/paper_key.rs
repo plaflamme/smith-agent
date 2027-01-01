@@ -10,9 +10,8 @@ use age::{
 };
 use bip39::Language;
 use printpdf::{
-    BuiltinFont, Color, IndirectFontRef, Line, Mm, PdfDocument, PdfLayerReference, Point, Polygon,
-    Rgb,
-    path::{PaintMode, WindingOrder},
+    BuiltinFont, Color, Line, LinePoint, Mm, Op, PaintMode, PdfDocument, PdfFontHandle, PdfPage,
+    PdfSaveOptions, Point, Polygon, PolygonRing, Pt, Rgb, TextItem, WindingOrder,
 };
 use qrcode::{EcLevel, QrCode};
 use sha2::{Digest, Sha256};
@@ -162,53 +161,90 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn draw_box(layer: &PdfLayerReference, x: f32, y_top: f32, w: f32, h: f32, fill: Rgb, border: Rgb) {
+fn draw_box(ops: &mut Vec<Op>, x: f32, y_top: f32, w: f32, h: f32, fill: Rgb, border: Rgb) {
     let y_bot = y_top - h;
     let points = vec![
-        (Point::new(Mm(x), Mm(y_bot)), false),
-        (Point::new(Mm(x + w), Mm(y_bot)), false),
-        (Point::new(Mm(x + w), Mm(y_top)), false),
-        (Point::new(Mm(x), Mm(y_top)), false),
+        LinePoint {
+            p: Point::new(Mm(x), Mm(y_bot)),
+            bezier: false,
+        },
+        LinePoint {
+            p: Point::new(Mm(x + w), Mm(y_bot)),
+            bezier: false,
+        },
+        LinePoint {
+            p: Point::new(Mm(x + w), Mm(y_top)),
+            bezier: false,
+        },
+        LinePoint {
+            p: Point::new(Mm(x), Mm(y_top)),
+            bezier: false,
+        },
     ];
-    let poly = Polygon {
-        rings: vec![points],
+    let polygon = Polygon {
+        rings: vec![PolygonRing { points }],
         mode: PaintMode::FillStroke,
         winding_order: WindingOrder::NonZero,
     };
-    layer.set_fill_color(Color::Rgb(fill));
-    layer.set_outline_color(Color::Rgb(border));
-    layer.set_outline_thickness(0.6);
-    layer.add_polygon(poly);
+    ops.push(Op::SetFillColor {
+        col: Color::Rgb(fill),
+    });
+    ops.push(Op::SetOutlineColor {
+        col: Color::Rgb(border),
+    });
+    ops.push(Op::SetOutlineThickness { pt: Pt(0.6) });
+    ops.push(Op::DrawPolygon { polygon });
 }
 
-fn draw_hline(layer: &PdfLayerReference, x: f32, y: f32, w: f32, color: Rgb, thickness: f32) {
+fn draw_hline(ops: &mut Vec<Op>, x: f32, y: f32, w: f32, color: Rgb, thickness: f32) {
     let line = Line {
         points: vec![
-            (Point::new(Mm(x), Mm(y)), false),
-            (Point::new(Mm(x + w), Mm(y)), false),
+            LinePoint {
+                p: Point::new(Mm(x), Mm(y)),
+                bezier: false,
+            },
+            LinePoint {
+                p: Point::new(Mm(x + w), Mm(y)),
+                bezier: false,
+            },
         ],
         is_closed: false,
     };
-    layer.set_outline_color(Color::Rgb(color));
-    layer.set_outline_thickness(thickness);
-    layer.add_line(line);
+    ops.push(Op::SetOutlineColor {
+        col: Color::Rgb(color),
+    });
+    ops.push(Op::SetOutlineThickness { pt: Pt(thickness) });
+    ops.push(Op::DrawLine { line });
 }
 
 fn draw_text(
-    layer: &PdfLayerReference,
-    font: &IndirectFontRef,
+    ops: &mut Vec<Op>,
+    font: BuiltinFont,
     size: f32,
     x: f32,
     y: f32,
     color: Rgb,
     text: &str,
 ) {
-    layer.set_fill_color(Color::Rgb(color));
-    layer.use_text(text, size, Mm(x), Mm(y), font);
+    ops.push(Op::SetFillColor {
+        col: Color::Rgb(color),
+    });
+    ops.push(Op::StartTextSection);
+    ops.push(Op::SetFont {
+        font: PdfFontHandle::Builtin(font),
+        size: Pt(size),
+    });
+    ops.push(Op::SetTextCursor {
+        pos: Point::new(Mm(x), Mm(y)),
+    });
+    ops.push(Op::ShowText {
+        items: vec![TextItem::Text(text.to_owned())],
+    });
+    ops.push(Op::EndTextSection);
 }
 
 fn draw_qr_code(
-    layer: &PdfLayerReference,
+    ops: &mut Vec<Op>,
     data: &str,
     x: f32,
     y_top: f32,
@@ -224,7 +260,7 @@ fn draw_qr_code(
 
     // White background quiet zone.
     draw_box(
-        layer,
+        ops,
         x,
         y_top,
         size_mm,
@@ -233,8 +269,10 @@ fn draw_qr_code(
         Rgb::new(0.8, 0.8, 0.8, None),
     );
 
-    layer.set_fill_color(Color::Rgb(Rgb::new(0.0, 0.0, 0.0, None)));
-    layer.set_outline_thickness(0.0);
+    ops.push(Op::SetFillColor {
+        col: Color::Rgb(Rgb::new(0.0, 0.0, 0.0, None)),
+    });
+    ops.push(Op::SetOutlineThickness { pt: Pt(0.0) });
     for row in 0..width {
         for col in 0..width {
             if code[(col, row)] == qrcode::Color::Dark {
@@ -243,20 +281,29 @@ fn draw_qr_code(
                 #[allow(clippy::cast_precision_loss)]
                 let my_bot = y_top - ((row + quiet + 1) as f32) * module_mm;
                 let points = vec![
-                    (Point::new(Mm(mx), Mm(my_bot)), false),
-                    (Point::new(Mm(mx + module_mm), Mm(my_bot)), false),
-                    (
-                        Point::new(Mm(mx + module_mm), Mm(my_bot + module_mm)),
-                        false,
-                    ),
-                    (Point::new(Mm(mx), Mm(my_bot + module_mm)), false),
+                    LinePoint {
+                        p: Point::new(Mm(mx), Mm(my_bot)),
+                        bezier: false,
+                    },
+                    LinePoint {
+                        p: Point::new(Mm(mx + module_mm), Mm(my_bot)),
+                        bezier: false,
+                    },
+                    LinePoint {
+                        p: Point::new(Mm(mx + module_mm), Mm(my_bot + module_mm)),
+                        bezier: false,
+                    },
+                    LinePoint {
+                        p: Point::new(Mm(mx), Mm(my_bot + module_mm)),
+                        bezier: false,
+                    },
                 ];
-                let poly = Polygon {
-                    rings: vec![points],
+                let polygon = Polygon {
+                    rings: vec![PolygonRing { points }],
                     mode: PaintMode::Fill,
                     winding_order: WindingOrder::NonZero,
                 };
-                layer.add_polygon(poly);
+                ops.push(Op::DrawPolygon { polygon });
             }
         }
     }
@@ -271,23 +318,10 @@ fn render_backup_pdf(
     private_key_sha256: &str,
     generated_passphrase: bool,
 ) -> Result<Vec<u8>, String> {
-    let (doc, page1, layer1) = PdfDocument::new(
-        "Age Key Offline Backup",
-        Mm(PAGE_WIDTH_MM),
-        Mm(PAGE_HEIGHT_MM),
-        "Layer 1",
-    );
-    let layer = doc.get_page(page1).get_layer(layer1);
-
-    let font_reg = doc
-        .add_builtin_font(BuiltinFont::Helvetica)
-        .map_err(|err| format!("failed to add font: {err}"))?;
-    let font_bold = doc
-        .add_builtin_font(BuiltinFont::HelveticaBold)
-        .map_err(|err| format!("failed to add font: {err}"))?;
-    let font_mono = doc
-        .add_builtin_font(BuiltinFont::Courier)
-        .map_err(|err| format!("failed to add font: {err}"))?;
+    let mut ops = Vec::new();
+    let font_reg = BuiltinFont::Helvetica;
+    let font_bold = BuiltinFont::HelveticaBold;
+    let font_mono = BuiltinFont::Courier;
 
     let black = Rgb::new(0.07, 0.07, 0.07, None);
     let dark_gray = Rgb::new(0.22, 0.22, 0.22, None);
@@ -299,8 +333,8 @@ fn render_backup_pdf(
 
     // Header
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         14.0,
         MARGIN_X_MM + 44.0,
         y,
@@ -308,13 +342,13 @@ fn render_backup_pdf(
         "Age Private Key — DO NOT SHARE",
     );
     y -= 2.5;
-    draw_hline(&layer, MARGIN_X_MM, y, CONTENT_WIDTH_MM, red, 1.5);
+    draw_hline(&mut ops, MARGIN_X_MM, y, CONTENT_WIDTH_MM, red, 1.5);
     y -= 5.5;
 
     // Introduction
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         9.0,
         MARGIN_X_MM,
         y,
@@ -323,8 +357,8 @@ fn render_backup_pdf(
     );
     y -= 4.0;
     draw_text(
-        &layer,
-        &font_reg,
+        &mut ops,
+        font_reg,
         8.5,
         MARGIN_X_MM,
         y,
@@ -333,8 +367,8 @@ fn render_backup_pdf(
     );
     y -= 3.6;
     draw_text(
-        &layer,
-        &font_reg,
+        &mut ops,
+        font_reg,
         8.5,
         MARGIN_X_MM,
         y,
@@ -345,8 +379,8 @@ fn render_backup_pdf(
 
     // Public Key block
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         9.0,
         MARGIN_X_MM,
         y,
@@ -358,7 +392,7 @@ fn render_backup_pdf(
     #[allow(clippy::cast_precision_loss)]
     let pk_box_h = (pk_lines.len() as f32) * 2.75 + 3.5;
     draw_box(
-        &layer,
+        &mut ops,
         MARGIN_X_MM,
         y,
         CONTENT_WIDTH_MM,
@@ -369,8 +403,8 @@ fn render_backup_pdf(
     let mut ly = y - 3.3;
     for line in &pk_lines {
         draw_text(
-            &layer,
-            &font_mono,
+            &mut ops,
+            font_mono,
             6.4,
             MARGIN_X_MM + 2.0,
             ly,
@@ -383,8 +417,8 @@ fn render_backup_pdf(
 
     // Public Key SHA-256
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         8.5,
         MARGIN_X_MM,
         y,
@@ -393,7 +427,7 @@ fn render_backup_pdf(
     );
     y -= 1.8;
     draw_box(
-        &layer,
+        &mut ops,
         MARGIN_X_MM,
         y,
         CONTENT_WIDTH_MM,
@@ -402,8 +436,8 @@ fn render_backup_pdf(
         box_border.clone(),
     );
     draw_text(
-        &layer,
-        &font_mono,
+        &mut ops,
+        font_mono,
         7.8,
         MARGIN_X_MM + 2.0,
         y - 4.0,
@@ -414,8 +448,8 @@ fn render_backup_pdf(
 
     // Armored encrypted private key block
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         9.0,
         MARGIN_X_MM,
         y,
@@ -427,7 +461,7 @@ fn render_backup_pdf(
     #[allow(clippy::cast_precision_loss)]
     let sk_box_h = (sk_lines.len() as f32) * 3.1 + 3.5;
     draw_box(
-        &layer,
+        &mut ops,
         MARGIN_X_MM,
         y,
         CONTENT_WIDTH_MM,
@@ -438,8 +472,8 @@ fn render_backup_pdf(
     let mut ly = y - 3.8;
     for line in &sk_lines {
         draw_text(
-            &layer,
-            &font_mono,
+            &mut ops,
+            font_mono,
             7.6,
             MARGIN_X_MM + 2.0,
             ly,
@@ -452,8 +486,8 @@ fn render_backup_pdf(
 
     // Private Key SHA-256
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         8.5,
         MARGIN_X_MM,
         y,
@@ -462,7 +496,7 @@ fn render_backup_pdf(
     );
     y -= 1.8;
     draw_box(
-        &layer,
+        &mut ops,
         MARGIN_X_MM,
         y,
         CONTENT_WIDTH_MM,
@@ -471,8 +505,8 @@ fn render_backup_pdf(
         box_border.clone(),
     );
     draw_text(
-        &layer,
-        &font_mono,
+        &mut ops,
+        font_mono,
         7.8,
         MARGIN_X_MM + 2.0,
         y - 4.0,
@@ -484,8 +518,8 @@ fn render_backup_pdf(
     // Two-column QR + Recovery Steps
     let qr_size_mm = 70.0;
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         8.5,
         MARGIN_X_MM,
         y,
@@ -493,7 +527,7 @@ fn render_backup_pdf(
         "Private Key (encrypted) QR Code",
     );
     draw_qr_code(
-        &layer,
+        &mut ops,
         armored_private_key,
         MARGIN_X_MM,
         y - 2.0,
@@ -503,8 +537,8 @@ fn render_backup_pdf(
     let rx = MARGIN_X_MM + qr_size_mm + 6.0;
     let mut ry = y;
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         9.0,
         rx,
         ry,
@@ -529,9 +563,9 @@ fn render_backup_pdf(
     ];
     for step in steps {
         let is_cmd = step.starts_with("   sha256sum") || step.starts_with("   age");
-        let font = if is_cmd { &font_mono } else { &font_reg };
+        let font = if is_cmd { font_mono } else { font_reg };
         let size = if is_cmd { 7.6 } else { 8.3 };
-        draw_text(&layer, font, size, rx, ry, dark_gray.clone(), step);
+        draw_text(&mut ops, font, size, rx, ry, dark_gray.clone(), step);
         ry -= 4.3;
     }
 
@@ -544,8 +578,8 @@ fn render_backup_pdf(
         "Passphrase:"
     };
     draw_text(
-        &layer,
-        &font_bold,
+        &mut ops,
+        font_bold,
         8.5,
         MARGIN_X_MM,
         y,
@@ -554,7 +588,7 @@ fn render_backup_pdf(
     );
     y -= 2.0;
     draw_box(
-        &layer,
+        &mut ops,
         MARGIN_X_MM,
         y,
         CONTENT_WIDTH_MM,
@@ -563,8 +597,11 @@ fn render_backup_pdf(
         box_border,
     );
 
-    doc.save_to_bytes()
-        .map_err(|err| format!("failed to render PDF bytes: {err}"))
+    let mut doc = PdfDocument::new("Age Key Offline Backup");
+    let page = PdfPage::new(Mm(PAGE_WIDTH_MM), Mm(PAGE_HEIGHT_MM), ops);
+    doc.with_pages(vec![page]);
+    let mut warnings = Vec::new();
+    Ok(doc.save(&PdfSaveOptions::default(), &mut warnings))
 }
 
 fn check_not_exists(path: &Path, force: bool) -> Result<(), String> {

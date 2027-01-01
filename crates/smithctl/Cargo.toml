@@ -18,7 +18,7 @@ keyroost-transport = { workspace = true }
 ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
 pcsc = "2.9"
-printpdf = "0.7"
+printpdf = "0.14"
 qrcode = { version = "0.14", default-features = false }
 rpassword = "7"
 sha2 = "0.11"
