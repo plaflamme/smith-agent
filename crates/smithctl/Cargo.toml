@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 age = { version = "0.13", features = ["armor"] }
-bip39 = "2"
+bip39 = "3"
 clap = { version = "4", features = ["derive"] }
 getrandom = { version = "0.4", features = ["std"] }
 keyroost-piv = { workspace = true }
@@ -19,8 +19,8 @@ ml-kem = { version = "0.3", features = ["pkcs8", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "std"] }
 pcsc = "2.9"
 printpdf = "0.14"
-qrcode = { version = "0.14", default-features = false }
-rpassword = "7"
+qrcode = { version = "0.15", default-features = false }
+rpassword = "8"
 sha2 = "0.11"
 smith-age-ipc = { path = "../smith-age-ipc" }
 smith-core = { path = "../smith-core" }
